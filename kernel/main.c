@@ -1485,12 +1485,22 @@ static void m11_userspace_demo(uint64_t heap_baseline) {
         panic("m11: fputest did not exit cleanly");
     }
 
+    if (run_quietly(&(struct process_spec){
+            .path = "/BIN/BADCALL.ELF",
+            .name = "badcall",
+            .argv = (const char *const[]){"/BIN/BADCALL.ELF"},
+            .argc = 1,
+        }) != 0) {
+        panic("m11: badcall did not exit cleanly");
+    }
+
     /* mmaptest: parent + COW child + two contained-fault children.
-     * fputest: parent + three arithmetic children. */
-    if (process_count() != processes + 8) {
+     * fputest: parent + three arithmetic children.
+     * badcall: one process, no children. */
+    if (process_count() != processes + 9) {
         panic("m11: unexpected process count from the memory tests");
     }
-    if (syscall_exit_count() != exits + 6) {
+    if (syscall_exit_count() != exits + 7) {
         panic("m11: unexpected exit count from the memory tests");
     }
     if (user_fault_count() != faults + 2 ||
@@ -1514,6 +1524,8 @@ static void m11_userspace_demo(uint64_t heap_baseline) {
             "2 contained faults, 0 leaked frames\n");
     kprintf("FPU test    : SSE arithmetic, live XMM across switches, MXCSR "
             "isolated between 4 processes\n");
+    kprintf("Bad calls   : null/wild pointers, wrapped lengths, bad "
+            "descriptors and misaligned mappings refused\n");
 }
 
 /*

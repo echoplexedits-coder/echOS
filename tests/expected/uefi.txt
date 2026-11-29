@@ -134,7 +134,7 @@ PROCESSTEST: child sees 2 processes, parent blocked
 PROCESSTEST: process table and memory counters are consistent
 DIRTEST: root has 5 entries
 DIRTEST: root entries, types, sizes and long names correct
-DIRTEST: /BIN has 21 entries
+DIRTEST: /BIN has 22 entries
 DIRTEST: empty directory lists nothing and stops cleanly
 DIRTEST: nested directory has DEEP.TXT (27 bytes), /LEVEL1 has 1 entries
 DIRTEST: enumeration and every error path correct
@@ -180,5 +180,7 @@ FPUTEST: concurrent children kept their own rounding modes
 FPUTEST: OK
 User memory : mmap/demand/COW/mprotect/munmap from ring 3, 2 contained faults, 0 leaked frames
 FPU test    : SSE arithmetic, live XMM across switches, MXCSR isolated between 4 processes
+BADCALL: 25 malformed calls refused, kernel intact
+Bad calls   : null/wild pointers, wrapped lengths, bad descriptors and misaligned mappings refused
 Milestone 11: allocator, COW, priorities, sync, FPU and the user memory interface verified
 

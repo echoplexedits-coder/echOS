@@ -22,11 +22,11 @@ BIN="$OUT/bin"
 # interrupt taken in ring 3 lands on the same stack, so user code must not keep
 # live data below rsp.
 #
-# -mgeneral-regs-only is not cosmetic: the kernel does not enable SSE and does
-# not save XMM state across context switches, so a program that let the
-# compiler use SSE would take #UD in ring 3 (and would lose its live XMM values
-# to a preemptive switch even if it were enabled). Restricting user code to the
-# general-purpose registers keeps the ABI the scheduler can actually preserve.
+# The kernel now enables SSE and saves a full FXSAVE area per thread, but
+# general user programs keep -mgeneral-regs-only: it keeps their ABI to the
+# general-purpose registers and means they still run on a CPU where the kernel
+# detected no SSE support and left floating point disabled. Programs that want
+# floating point are built with CFLAGS_FP and must accept that requirement.
 CFLAGS_COMMON="-std=c17 -O2 -g -Wall -Wextra \
         -ffreestanding -fno-builtin -fno-stack-protector \
         -fno-pic -no-pie -mno-red-zone -mcmodel=small \
@@ -65,6 +65,7 @@ sources="user/bin/hello.c \
          user/bin/orphantest.c \
          user/bin/mmaptest.c \
          user/bin/fputest.c \
+         user/bin/badcall.c \
          user/bin/shell.c"
 
 runtime="user/runtime/crt0.S \

@@ -1252,6 +1252,9 @@ int64_t process_map_anon(struct process *process, uint64_t hint,
         return -ECHOS_EINVAL;
     }
     const uint64_t page = VMM_PAGE_SIZE;
+    if (length > VMA_LIMIT - VMA_BASE) {
+        return -ECHOS_EINVAL; /* larger than the whole user mapping window */
+    }
     uint64_t rounded = (length + page - 1) & ~(page - 1);
     if (rounded < length) {
         return -ECHOS_EINVAL; /* length wrapped */

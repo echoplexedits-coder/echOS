@@ -211,18 +211,19 @@ else
 fi
 
 # Descriptor, dispatch and lifecycle errors must be reported, not swallowed.
-# The kernel's own counter reports 28 refused calls (asserted verbatim in the
-# expected file); 13 of them are interesting enough to print, and those must
+# The kernel's own counter reports 29 refused calls (asserted verbatim in the
+# expected file); 23 of them are interesting enough to print, and those must
 # carry the documented error codes: the Milestone 8 four (closed descriptor
-# read, missing-path open, write open on the read-only volume, unknown syscall)
-# plus EBADF/EEXEC/ENOTDIR/ENOEXEC/EINVAL from directory and exec failures and
-# EPIPE from a pipe whose reader is gone. Both counts are pinned, so a newly
+# read, missing-path open, write open on the read-only volume, unknown syscall),
+# EBADF/EEXEC/ENOTDIR/ENOEXEC/EINVAL from directory and exec failures, EPIPE
+# from a pipe whose reader is gone, and the ten malformed pointers, lengths and
+# descriptors BADCALL deliberately passes. Both counts are pinned, so a newly
 # swallowed refusal fails the test.
 refusals=$(printf '%s\n' "$plain_log" | grep -c '^Syscall     : ' || true)
-if [ "$refusals" -eq 13 ]; then
-    echo "  ok    13 refused calls printed their error codes (28 refused in total)"
+if [ "$refusals" -eq 23 ]; then
+    echo "  ok    23 refused calls printed their error codes (29 refused in total)"
 else
-    echo "  FAIL  $refusals refused calls logged (expected 13; 28 refused in total)"
+    echo "  FAIL  $refusals refused calls logged (expected 23; 29 refused in total)"
     fail=1
 fi
 for detail in 'refused (-9' 'refused (2, ok)' 'refused (3, ok)' 'refused (4, bad magic)' 'refused (-32)'; do
@@ -237,13 +238,13 @@ done
 # Exit statuses are the applications' own. The Milestone 9 suite creates 89
 # processes, 6 of which die of their own fault, so 83 reach SYS_EXIT; 55 of
 # those use status 0. Milestone 11 adds two self-checking programs (mmaptest and
-# fputest) that also exit 0 on success, hence 57. A program whose self-check
+# fputest) that also exit 0 on success, hence 58. A program whose self-check
 # failed exits 1, which the next check catches separately.
 clean_exits=$(printf '%s\n' "$plain_log" | grep -c -F 'exited with code 0' || true)
-if [ "$clean_exits" -eq 57 ]; then
-    echo "  ok    57 processes exited with code 0"
+if [ "$clean_exits" -eq 58 ]; then
+    echo "  ok    58 processes exited with code 0"
 else
-    echo "  FAIL  $clean_exits processes exited with code 0 (expected 57)"
+    echo "  FAIL  $clean_exits processes exited with code 0 (expected 58)"
     fail=1
 fi
 

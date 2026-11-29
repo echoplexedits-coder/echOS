@@ -307,6 +307,7 @@ are listed as blockers rather than claimed.
 | Priority scheduling and statistics | TESTED | boot demo: priority 29 runs before 2; equal priorities stay round-robin |
 | Process groups, sessions, per-process priority | TESTED | `getpgrp`/`setpgid`/`getprio`/`setprio`; fork inherits group, session and priority |
 | Syscalls 19–32 and user wrappers | TESTED | `mmaptest`, `fputest`, shell and existing suites exercise every new call, including invalid-input refusals |
+| Malformed-user-program containment | TESTED | `BADCALL`: 25 malformed calls (null/wild pointers, wrapped lengths, bad descriptors, misaligned mappings) are refused with their documented errno; the process continues, maps and unmaps a page, and exits 0 |
 
 Limitations introduced or still present:
 

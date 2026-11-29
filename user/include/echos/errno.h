@@ -26,6 +26,7 @@
 #define EINVAL  ECHOS_EINVAL
 #define EPIPE   ECHOS_EPIPE
 #define ENOSYS  ECHOS_ENOSYS
+#define ESRCH   ECHOS_ESRCH
 #define ENOTSUP ECHOS_ENOTSUP
 
 /* Last error of this process, set by the wrappers in <echos/unistd.h>. */

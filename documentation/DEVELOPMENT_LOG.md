@@ -13,8 +13,8 @@ lazily, and ring 3 can `mmap`/`munmap`/`mprotect` and read allocator and
 address-space statistics. The scheduler gained priorities, per-thread FXSAVE
 state keeps x87/SSE registers private, and mutex/spinlock/semaphore/condvar/
 wait-queue primitives are exercised by kernel threads. Syscalls 19–32 and the
-user wrappers were added; `MMAPTEST.ELF` and `FPUTEST.ELF` are new native
-programs.
+user wrappers were added; `MMAPTEST.ELF`, `FPUTEST.ELF` and the malformed-call
+test `BADCALL.ELF` are new native programs.
 
 ### Bugs found and fixed by the tests
 
@@ -31,6 +31,9 @@ programs.
 - The COW leak check took its baseline after the address spaces existed, so
   the two PML4 frames freed at teardown looked like a leak. The baseline now
   precedes creation and the accounting is exact.
+- `mmap` with a length near `SIZE_MAX` was rejected as `ENOMEM` after the
+  window search failed; a length larger than the entire user mapping window is
+  now refused as `EINVAL` up front. `BADCALL.ELF` pins that distinction.
 
 ### Commands run
 
