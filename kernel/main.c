@@ -1,0 +1,1421 @@
+/*
+ * EchOS — kernel entry (Milestone 7).
+ *
+ * Responsibilities at this stage:
+ *   - validate the Limine base revision
+ *   - take the framebuffer, memory map, firmware type and HHDM from Limine
+ *   - bring up serial logging and the framebuffer text console
+ *   - build the physical frame allocator from the boot memory map and
+ *     reserve every Limine structure the kernel keeps reading
+ *   - build and activate the kernel's own page tables (VMM)
+ *   - bring up the kernel heap, ACPI tables and the PCI bus
+ *   - find the AHCI disk, mount its FAT32 volume and verify a file through
+ *     the VFS
+ *   - install the GDT/TSS and the IDT, remap the PICs, start the PIT
+ *   - enable interrupts and confirm that IRQ0 really delivers timer ticks
+ *   - start the preemptive scheduler and run kernel threads on it
+ *
+ * There is still no user mode, syscall interface or input consumer: those
+ * arrive in later milestones (see documentation/STATUS.md).
+ */
+
+#include <limine.h>
+
+#include <echos/types.h>
+#include <echos/io.h>
+#include <echos/serial.h>
+#include <echos/console.h>
+#include <echos/kprintf.h>
+#include <echos/panic.h>
+#include <echos/gdt.h>
+#include <echos/idt.h>
+#include <echos/pic.h>
+#include <echos/pit.h>
+#include <echos/apic.h>
+#include <echos/pmm.h>
+#include <echos/vmm.h>
+#include <echos/bootinfo.h>
+#include <echos/heap.h>
+#include <echos/acpi.h>
+#include <echos/pci.h>
+#include <echos/ps2.h>
+#include <echos/block.h>
+#include <echos/thread.h>
+#include <echos/scheduler.h>
+#include <echos/process.h>
+#include <echos/syscall.h>
+#include <echos/ahci.h>
+#include <echos/fat32.h>
+#include <echos/vfs.h>
+#include <echos/console_input.h>
+#include <echos/pipe.h>
+
+#define ECHOS_NAME    "EchOS"
+#define ECHOS_VERSION "0.1"
+
+/* Timer demo: wait until this many ticks have been delivered. */
+#define TIMER_TEST_TICKS 100
+#define TIMER_FREQUENCY  100
+
+/* Pattern written through the VMM self-test mapping. */
+#define VMM_TEST_MAGIC 0x4543484f534d344dULL /* "ECHOSM4M" */
+
+/* ------------------------------------------------------------------------- */
+/* Limine requests                                                           */
+/* ------------------------------------------------------------------------- */
+
+/* Base revision 6 is the current revision of the Limine boot protocol. */
+__attribute__((used, section(".limine_requests")))
+static volatile uint64_t echos_base_revision[] = LIMINE_BASE_REVISION(6);
+
+__attribute__((used, section(".limine_requests_start")))
+static volatile uint64_t limine_requests_start_marker[] = LIMINE_REQUESTS_START_MARKER;
+
+/*
+ * The request structures live in kernel/boot/bootinfo.c, which also reserves
+ * their responses and strings in the frame allocator. Only the revision
+ * markers stay here.
+ */
+
+__attribute__((used, section(".limine_requests_end")))
+static volatile uint64_t limine_requests_end_marker[] = LIMINE_REQUESTS_END_MARKER;
+
+/* ------------------------------------------------------------------------- */
+/* Boot information gathered from Limine                                     */
+/* ------------------------------------------------------------------------- */
+
+struct boot_report {
+    const char *bootloader_name;
+    const char *bootloader_version;
+    const char *firmware;
+    uint64_t    usable_bytes;
+    uint64_t    ram_bytes;
+    uint64_t    memmap_entries;
+    uint64_t    fb_width;
+    uint64_t    fb_height;
+    uint64_t    fb_pitch;
+    uint64_t    fb_bytes;
+    uint64_t    fb_virtual;
+    uint64_t    fb_physical;
+    uint16_t    fb_bpp;
+    uint64_t    hhdm_offset;
+    uint64_t    kernel_phys;
+    uint64_t    kernel_virt;
+};
+
+static struct boot_report report;
+static const char *kernel_cmdline;
+static struct fat32_volume storage_volume;
+static bool storage_mounted;
+static bool storage_verified;
+
+extern uint8_t __kernel_end[];
+
+static bool cmdline_contains(const char *needle) {
+    if (kernel_cmdline == NULL || needle == NULL) {
+        return false;
+    }
+    for (const char *haystack = kernel_cmdline; *haystack != '\0'; haystack++) {
+        const char *h = haystack;
+        const char *n = needle;
+        while (*h != '\0' && *n != '\0' && *h == *n) {
+            h++;
+            n++;
+        }
+        if (*n == '\0') {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void cpuid(uint32_t leaf, uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d) {
+    __asm__ volatile("cpuid" : "=a"(*a), "=b"(*b), "=c"(*c), "=d"(*d)
+                             : "a"(leaf), "c"(0));
+}
+
+static const char *firmware_name(uint64_t type) {
+    switch (type) {
+        case LIMINE_FIRMWARE_TYPE_X86BIOS: return "BIOS";
+        case LIMINE_FIRMWARE_TYPE_EFI32:   return "UEFI (32-bit)";
+        case LIMINE_FIRMWARE_TYPE_EFI64:   return "UEFI (64-bit)";
+        default:                           return "unknown";
+    }
+}
+
+static void gather_boot_report(void) {
+    report.bootloader_name    = "Limine";
+    report.bootloader_version = "unknown";
+
+    if (bootloader_info_request.response != NULL) {
+        const struct limine_bootloader_info_response *info = bootloader_info_request.response;
+        if (info->name != NULL) {
+            report.bootloader_name = info->name;
+        }
+        if (info->version != NULL) {
+            report.bootloader_version = info->version;
+        }
+    }
+
+    report.firmware = firmware_name(
+        firmware_type_request.response != NULL
+            ? firmware_type_request.response->firmware_type
+            : (uint64_t)-1);
+
+    if (memmap_request.response != NULL) {
+        const struct limine_memmap_response *mm = memmap_request.response;
+        for (uint64_t i = 0; i < mm->entry_count; i++) {
+            const struct limine_memmap_entry *entry = mm->entries[i];
+            if (entry == NULL) {
+                continue;
+            }
+            if (entry->type == LIMINE_MEMMAP_USABLE) {
+                report.usable_bytes += entry->length;
+                /* Top of usable RAM: the only honest estimate of installed
+                 * memory, since reserved entries also cover MMIO apertures
+                 * far above the RAM. */
+                uint64_t end = entry->base + entry->length;
+                if (end > report.ram_bytes) {
+                    report.ram_bytes = end;
+                }
+            }
+        }
+        report.memmap_entries = mm->entry_count;
+    }
+
+    if (hhdm_request.response != NULL) {
+        report.hhdm_offset = hhdm_request.response->offset;
+    }
+
+    if (cmdline_request.response != NULL) {
+        kernel_cmdline = cmdline_request.response->cmdline;
+    }
+
+    if (exec_address_request.response != NULL) {
+        report.kernel_phys = exec_address_request.response->physical_base;
+        report.kernel_virt = exec_address_request.response->virtual_base;
+    }
+
+    if (framebuffer_request.response != NULL &&
+        framebuffer_request.response->framebuffer_count > 0) {
+        const struct limine_framebuffer *fb = framebuffer_request.response->framebuffers[0];
+        if (fb != NULL) {
+            report.fb_width   = fb->width;
+            report.fb_height  = fb->height;
+            report.fb_pitch   = fb->pitch;
+            report.fb_bpp     = fb->bpp;
+            report.fb_bytes   = fb->pitch * fb->height;
+            report.fb_virtual = (uint64_t)fb->address;
+            /* Limine hands out framebuffer addresses inside the HHDM. */
+            if (report.fb_virtual >= report.hhdm_offset) {
+                report.fb_physical = report.fb_virtual - report.hhdm_offset;
+            }
+        }
+    }
+}
+
+static void print_banner(void) {
+    kprintf("=================================\n");
+    kprintf("%s v%s\n", ECHOS_NAME, ECHOS_VERSION);
+    kprintf("Bootloader: Limine\n");
+    kprintf("Architecture: x86_64\n");
+    kprintf("Firmware: Detected\n");
+    kprintf("Memory: Detected\n");
+    kprintf("Framebuffer: Detected\n\n");
+    kprintf("Kernel initialization complete.\n\n");
+    kprintf("%s is running.\n", ECHOS_NAME);
+}
+
+static void print_boot_report(void) {
+    uint32_t a = 0, b = 0, c = 0, d = 0;
+    char vendor[13];
+
+    cpuid(0, &a, &b, &c, &d);
+    vendor[0]  = (char)(b & 0xFF);
+    vendor[1]  = (char)((b >> 8) & 0xFF);
+    vendor[2]  = (char)((b >> 16) & 0xFF);
+    vendor[3]  = (char)((b >> 24) & 0xFF);
+    vendor[4]  = (char)(d & 0xFF);
+    vendor[5]  = (char)((d >> 8) & 0xFF);
+    vendor[6]  = (char)((d >> 16) & 0xFF);
+    vendor[7]  = (char)((d >> 24) & 0xFF);
+    vendor[8]  = (char)(c & 0xFF);
+    vendor[9]  = (char)((c >> 8) & 0xFF);
+    vendor[10] = (char)((c >> 16) & 0xFF);
+    vendor[11] = (char)((c >> 24) & 0xFF);
+    vendor[12] = '\0';
+
+    kprintf("----- boot report -----\n");
+    kprintf("Bootloader  : %s %s\n", report.bootloader_name, report.bootloader_version);
+    kprintf("Firmware    : %s\n", report.firmware);
+    kprintf("CPU         : %s\n", vendor);
+    kprintf("Memory      : %llu MiB usable / %llu MiB RAM"
+            " (%llu memory map entries)\n",
+            report.usable_bytes / (1024 * 1024),
+            (report.ram_bytes + (1 << 20) - 1) >> 20,
+            report.memmap_entries);
+    kprintf("Framebuffer : %llux%llu %u bpp, %llu KiB\n",
+            report.fb_width, report.fb_height, (unsigned)report.fb_bpp,
+            report.fb_bytes / 1024);
+    kprintf("HHDM offset : %p\n", (void *)report.hhdm_offset);
+    kprintf("Kernel      : virtual %p physical %p\n",
+            (void *)report.kernel_virt, (void *)report.kernel_phys);
+    kprintf("TSS         : RSP0 %p, double-fault IST1 %p\n",
+            (void *)tss_kernel_stack(), (void *)tss_double_fault_stack());
+    kprintf("Allocator   : %llu frames free of %llu, VMM CR3 %p\n",
+            pmm_free_frame_count(), pmm_total_frames(), (void *)vmm_cr3());
+    kprintf("Input       : PS/2 keyboard IRQ1, mouse IRQ12, PIC cascade open\n");
+    kprintf("Storage/FS  : %s\n",
+            storage_verified
+                ? "FAT32 at / (read-only), /HELLO.TXT verified"
+                : (storage_mounted ? "FAT32 at / (read-only)"
+                                   : "no mounted filesystem"));
+}
+
+static void storage_self_test(void) {
+    struct block_device *disk = block_at(0);
+    if (disk == NULL) {
+        kprintf("VFS         : no block device attached\n");
+        return;
+    }
+
+    if (!fat32_mount(&storage_volume, disk)) {
+        kprintf("FAT32       : no FAT32 volume on %s\n", disk->name);
+        return;
+    }
+    kprintf("FAT32       : volume %s, %u-byte sectors, %u-byte clusters, "
+            "%u clusters\n",
+            storage_volume.label[0] != '\0' ? storage_volume.label : "(none)",
+            storage_volume.bytes_per_sector, storage_volume.cluster_bytes,
+            storage_volume.cluster_count);
+
+    if (!vfs_mount("/", &storage_volume, fat32_vfs_ops())) {
+        kprintf("VFS         : could not mount FAT32 at /\n");
+        return;
+    }
+    storage_mounted = true;
+
+    char buffer[128];
+    int64_t bytes = vfs_read_file("/HELLO.TXT", buffer, sizeof(buffer));
+    static const char expected[] = "EchOS FAT32 read-only test\n";
+    uint64_t expected_length = sizeof(expected) - 1;
+
+    if (bytes < 0 || (uint64_t)bytes != expected_length) {
+        kprintf("VFS test    : /HELLO.TXT read failed\n");
+        return;
+    }
+    for (uint64_t i = 0; i < expected_length; i++) {
+        if (buffer[i] != expected[i]) {
+            kprintf("VFS test    : /HELLO.TXT content mismatch\n");
+            return;
+        }
+    }
+
+    storage_verified = true;
+    kprintf("VFS test    : /HELLO.TXT %llu bytes, contents match\n",
+            (uint64_t)bytes);
+}
+
+static void heap_self_test(void) {
+    uint64_t free_before = heap_free_bytes();
+
+    uint64_t *a = kmalloc(sizeof(uint64_t));
+    uint64_t *b = kmalloc(64);
+    uint64_t *c = kmalloc(1000);
+    if (a == NULL || b == NULL || c == NULL) {
+        panic("heap self-test: allocation failed");
+    }
+    if ((uint64_t)a % HEAP_ALIGNMENT != 0 || (uint64_t)b % HEAP_ALIGNMENT != 0 ||
+        (uint64_t)c % HEAP_ALIGNMENT != 0) {
+        panic("heap self-test: allocation is not 16-byte aligned");
+    }
+    if (a == b || b == c || a == c) {
+        panic("heap self-test: allocator returned the same block twice");
+    }
+
+    *a = 0x4543484f53484541ULL; /* "ECHOSHEA" */
+    for (uint64_t i = 0; i < 64 / sizeof(uint64_t); i++) {
+        b[i] = 0xB0B0B0B0B0B0B0B0ULL + i;
+    }
+    for (uint64_t i = 0; i < 1000; i++) {
+        ((uint8_t *)c)[i] = (uint8_t)(i * 7);
+    }
+
+    /* Free in a different order; the two smallest blocks must coalesce. */
+    kfree(b);
+    kfree(a);
+    uint64_t *d = kmalloc(80);
+    if (d == NULL) {
+        panic("heap self-test: could not reuse freed memory");
+    }
+    if (d != a) {
+        panic("heap self-test: freed blocks did not coalesce into the fit");
+    }
+    *d = 0x4543484f53484544ULL; /* "ECHOSHED" */
+
+    for (uint64_t i = 0; i < 1000; i++) {
+        if (((uint8_t *)c)[i] != (uint8_t)(i * 7)) {
+            panic("heap self-test: allocation corrupted by a neighbour");
+        }
+    }
+
+    kfree(d);
+    kfree(c);
+
+    if (heap_used_bytes() != 0 || heap_alloc_count() != 0) {
+        panic("heap self-test: allocations leaked");
+    }
+    if (heap_free_bytes() != free_before) {
+        panic("heap self-test: free space was not coalesced back");
+    }
+
+    kprintf("Heap test   : read back OK, %llu bytes free of %llu mapped\n",
+            heap_free_bytes(), heap_mapped_bytes());
+}
+
+static void memory_self_test(void) {
+    uint64_t frame = pmm_alloc_frame();
+    if (frame == 0) {
+        panic("PMM self-test: no free frame");
+    }
+    if (!vmm_map_page(VMM_TEST_BASE, frame, VMM_WRITABLE | VMM_NO_EXECUTE)) {
+        panic("VMM self-test: could not map an allocated frame");
+    }
+
+    volatile uint64_t *window = (volatile uint64_t *)VMM_TEST_BASE;
+    *window = VMM_TEST_MAGIC;
+    uint64_t readback = *window;
+    uint64_t translated = vmm_virt_to_phys(VMM_TEST_BASE);
+
+    vmm_unmap_page(VMM_TEST_BASE);
+    pmm_free_frame(frame);
+
+    if (readback != VMM_TEST_MAGIC || translated != frame) {
+        panic("VMM self-test: mapped page did not read back");
+    }
+
+    kprintf("VMM test    : frame %p at %p, read back OK\n",
+            (void *)frame, (void *)VMM_TEST_BASE);
+}
+
+/*
+ * Milestone 7 demo. Three threads share one CPU:
+ *
+ *   - two spinners that never call thread_yield(), so any interleaving
+ *     between them can only come from the timer preempting them;
+ *   - one sleeper that blocks for a while and must be woken by IRQ0.
+ *
+ * The boot test asserts the resulting order, which a cooperative scheduler
+ * cannot produce.
+ */
+#define THREAD_ITERATIONS  3
+#define THREAD_SPIN_TICKS  12   /* ticks a spinner burns between prints */
+#define SLEEP_ITERATIONS   2
+#define SLEEP_MILLISECONDS 40
+
+static void spinner_thread(void *argument) {
+    int id = (int)(uintptr_t)argument;
+
+    for (int i = 0; i < THREAD_ITERATIONS; i++) {
+        kprintf("Thread %d : iteration %d\n", id, i);
+
+        /* Busy-wait on the timer without yielding. If this thread is not
+         * preempted, the other spinner never gets to print at all. */
+        uint64_t start = timer_ticks();
+        while (timer_ticks() - start < THREAD_SPIN_TICKS) {
+            __asm__ volatile("" : : : "memory");
+        }
+    }
+
+    kprintf("Thread %d : done\n", id);
+    thread_exit();
+}
+
+static void sleeper_thread(void *argument) {
+    (void)argument;
+
+    for (int i = 0; i < SLEEP_ITERATIONS; i++) {
+        uint64_t before = timer_ticks();
+        kprintf("Sleeper %d : blocked\n", i);
+        thread_sleep_ms(SLEEP_MILLISECONDS);
+        kprintf("Sleeper %d : woke after %llu ticks\n", i,
+                timer_ticks() - before);
+    }
+
+    kprintf("Sleeper    : done\n");
+    thread_exit();
+}
+
+/*
+ * Milestone 8, native applications.
+ *
+ * The order below is the design, not a convenience:
+ *
+ *   1. The loader's own tests run first, before a single process exists, so a
+ *      parser bug is a clean panic instead of a crash with a process in the
+ *      way. They never touch the disk: the images are built in memory.
+ *   2. Each application then runs to completion on its own, and the kernel
+ *      asserts its exit status. A program that printed nothing and exited with
+ *      the wrong code cannot pass silently.
+ *   3. Two copies of the spinner run concurrently. They map the same virtual
+ *      addresses in different address spaces and print different messages from
+ *      their own stacks, so the log shows preemption across CR3 switches and
+ *      address-space isolation at the same time.
+ *   4. Refusals: a missing path, a text file, a truncated header and a segment
+ *      that points outside its file. Each must come back with the documented
+ *      error and leave no space, frame or descriptor behind.
+ *   5. The churn loop repeats the whole load/enter/exit/reap cycle -- normal
+ *      exits, faults and refused loads -- and then compares every counter with
+ *      the baseline taken before it. Nothing resets those counters; a leak in
+ *      any of them makes the boot test fail here.
+ */
+
+#define APP_CHURN_RUNS   10
+#define FAULT_CHURN_RUNS 5
+#define REJECT_CHURN_RUNS 15
+
+static void wait_for_threads(void) {
+    while (thread_live_count() > 1) {
+        /*
+         * The idle thread is the only context that can turn raw keystrokes
+         * into lines while another thread is blocked on the console. Without
+         * this poll a program reading stdin would wait forever for a line the
+         * interrupt handler deliberately does not assemble.
+         */
+        console_input_poll();
+        __asm__ volatile("hlt");
+        thread_yield();
+    }
+    /*
+     * A thread counts as finished the moment it calls thread_exit(); its
+     * control block and stack stay on the zombie list until a later
+     * schedule() frees them. Reap explicitly here, from the idle thread, so the
+     * process slot, address space and descriptors are gone before the caller
+     * inspects the process -- that is the whole point of the leak checks.
+     */
+    scheduler_reap_all();
+}
+
+static const char *process_error_text(enum process_error error) {
+    switch (error) {
+        case PROCESS_OK: return "ok";
+        case PROCESS_ERR_ARGUMENT: return "bad process specification";
+        case PROCESS_ERR_NOT_FOUND: return "no such file";
+        case PROCESS_ERR_NOT_FILE: return "not a regular file";
+        case PROCESS_ERR_ELF: return "not a loadable ELF";
+        case PROCESS_ERR_STACK: return "arguments do not fit the stack";
+        case PROCESS_ERR_MEMORY: return "out of memory";
+        case PROCESS_ERR_NO_SLOT: return "no free process slot";
+    }
+    return "unknown";
+}
+
+/*
+ * Create a process or panic with the reason. Used only where the kernel itself
+ * would be broken if the load failed; the rejection tests call
+ * process_create() directly so they can check the error.
+ */
+static struct process *create_or_panic(const struct process_spec *spec) {
+    enum process_error error = PROCESS_OK;
+    enum elf_status elf = ELF_OK;
+    struct process *process = process_create(spec, &error, &elf);
+    if (process == NULL) {
+        kprintf("Process     : %s could not be loaded: %s (%s)\n", spec->path,
+                process_error_text(error), elf_status_name(elf));
+        panic("user: an application could not be loaded");
+    }
+    return process;
+}
+
+/* Run one process to completion and require its exit status. */
+static void run_application(const struct process_spec *spec,
+                            uint64_t expected_status) {
+    struct process *process = create_or_panic(spec);
+    uint32_t pid = process_pid(process);
+    uint64_t space = process_space(process);
+    uint64_t entry = process_entry_point(process);
+    uint64_t stack = process_stack_pointer(process);
+
+    kprintf("Process %u   : %s, cr3 %p, entry %p, rsp %p\n", pid, spec->path,
+            (void *)space, (void *)entry, (void *)stack);
+
+    if (!process_start(process)) {
+        panic("user: could not create the thread for a process");
+    }
+    wait_for_threads();
+
+    if (process_live(process)) {
+        panic("user: a finished process was not reaped");
+    }
+    if (!process_finished(process)) {
+        panic("user: a reaped process has no exit status");
+    }
+    uint64_t status = process_exit_status(process);
+    if (status != expected_status) {
+        kprintf("Process %u   : exit status %llu, expected %llu\n", pid, status,
+                expected_status);
+        panic("user: unexpected application exit status");
+    }
+    if (status == PROCESS_STATUS_FAULTED) {
+        kprintf("Process %u   : killed by a user-mode exception, only that "
+                "process\n",
+                pid);
+    } else {
+        kprintf("Process %u   : exited with status %llu\n", pid, status);
+    }
+}
+
+/* Same as run_application() without the per-run log lines. */
+static uint64_t run_quietly(const struct process_spec *spec) {
+    struct process *process = create_or_panic(spec);
+    if (!process_start(process)) {
+        panic("churn: could not create the thread for a process");
+    }
+    wait_for_threads();
+    if (process_live(process)) {
+        panic("churn: a finished process was not reaped");
+    }
+    return process_exit_status(process);
+}
+
+static void application_demo(void) {
+    static const char *const hello_argv[] = {"/BIN/HELLO.ELF"};
+    static const char *const argvtest_argv[] = {"/BIN/ARGVTEST.ELF", "alpha",
+                                                "beta"};
+    static const char *const filetest_argv[] = {"/BIN/FILETEST.ELF",
+                                                "/HELLO.TXT"};
+    static const char *const process_argv[] = {"/BIN/PROCESS.ELF"};
+    static const char *const faulttest_argv[] = {"/BIN/FAULTTEST.ELF"};
+
+    static const struct process_spec hello = {
+        .path = "/BIN/HELLO.ELF",
+        .name = "hello",
+        .argv = hello_argv,
+        .argc = 1,
+    };
+    static const struct process_spec argvtest = {
+        .path = "/BIN/ARGVTEST.ELF",
+        .name = "argvtest",
+        .argv = argvtest_argv,
+        .argc = 3,
+    };
+    static const struct process_spec filetest = {
+        .path = "/BIN/FILETEST.ELF",
+        .name = "filetest",
+        .argv = filetest_argv,
+        .argc = 2,
+    };
+    static const struct process_spec process_info = {
+        .path = "/BIN/PROCESS.ELF",
+        .name = "process",
+        .argv = process_argv,
+        .argc = 1,
+    };
+    static const struct process_spec faulttest = {
+        .path = "/BIN/FAULTTEST.ELF",
+        .name = "faulttest",
+        .argv = faulttest_argv,
+        .argc = 1,
+    };
+
+    kprintf("User mode   : ELF64 loaded from FAT32 through the VFS, entered in "
+            "ring 3, int 0x%02x (DPL 3)\n",
+            (unsigned)SYS_SYSCALL_VECTOR);
+
+    run_application(&hello, 0);
+    run_application(&argvtest, 0);
+    run_application(&filetest, 0);
+    run_application(&process_info, 7);
+    run_application(&faulttest, PROCESS_STATUS_FAULTED);
+}
+
+/*
+ * Two processes, one executable, the same virtual layout. The kernel resolves
+ * the entry point and the initial stack pointer through each process's own
+ * page tables before either starts: the addresses match, the frames must not.
+ */
+static void isolation_demo(void) {
+    static const char *const first_argv[] = {"/BIN/SPINNER.ELF",
+                                             "process A private page\n"};
+    static const char *const second_argv[] = {"/BIN/SPINNER.ELF",
+                                              "process B private page\n"};
+    static const struct process_spec first_spec = {
+        .path = "/BIN/SPINNER.ELF",
+        .name = "spinner-a",
+        .argv = first_argv,
+        .argc = 2,
+    };
+    static const struct process_spec second_spec = {
+        .path = "/BIN/SPINNER.ELF",
+        .name = "spinner-b",
+        .argv = second_argv,
+        .argc = 2,
+    };
+
+    struct process *first = create_or_panic(&first_spec);
+    struct process *second = create_or_panic(&second_spec);
+
+    uint64_t first_space = process_space(first);
+    uint64_t second_space = process_space(second);
+    uint64_t entry = process_entry_point(first);
+    uint64_t stack = process_stack_pointer(first);
+
+    if (first_space == second_space) {
+        panic("isolation: two processes share one address space");
+    }
+    if (stack != process_stack_pointer(second) ||
+        entry != process_entry_point(second)) {
+        panic("isolation: the two processes were given different layouts");
+    }
+
+    uint64_t first_code = vmm_space_translate(first_space, entry);
+    uint64_t second_code = vmm_space_translate(second_space, entry);
+    uint64_t first_stack = vmm_space_translate(first_space, stack);
+    uint64_t second_stack = vmm_space_translate(second_space, stack);
+    if (first_code == 0 || second_code == 0 || first_stack == 0 ||
+        second_stack == 0) {
+        panic("isolation: a probe address is not mapped");
+    }
+    if (first_code == second_code || first_stack == second_stack) {
+        panic("isolation: two processes share a physical page");
+    }
+
+    kprintf("Isolation   : %llu spaces, %p -> frames %p / %p, rsp %p -> frames "
+            "%p / %p\n",
+            vmm_user_space_count(), (void *)entry, (void *)first_code,
+            (void *)second_code, (void *)stack, (void *)first_stack,
+            (void *)second_stack);
+
+    if (!process_start(first) || !process_start(second)) {
+        panic("isolation: could not start the spinner processes");
+    }
+    wait_for_threads();
+
+    for (int i = 0; i < 2; i++) {
+        struct process *process = (i == 0) ? first : second;
+        if (process_live(process) || !process_finished(process) ||
+            process_exit_status(process) != 0) {
+            panic("isolation: a spinner did not exit cleanly");
+        }
+    }
+    kprintf("Isolation   : both spinners exited 0 after spinning in ring 3\n");
+}
+
+/*
+ * Loads that must be refused. Each one is a different layer of the path: the
+ * VFS cannot resolve the path, the VFS finds a directory, the file is not an
+ * ELF, and the ELF header is well-formed but truncates or lies about its
+ * segments.
+ */
+struct rejection_case {
+    const char *path;
+    enum process_error error;
+    enum elf_status elf;
+};
+
+static void rejection_demo(void) {
+    static const struct rejection_case cases[] = {
+        {"/BIN/MISSING.ELF", PROCESS_ERR_NOT_FOUND, ELF_OK},
+        {"/", PROCESS_ERR_NOT_FILE, ELF_OK},
+        {"/BIN/NOTELF.TXT", PROCESS_ERR_ELF, ELF_ERR_MAGIC},
+        {"/BIN/BADTRUNC.ELF", PROCESS_ERR_ELF, ELF_ERR_TRUNCATED},
+        {"/BIN/BADSEG.ELF", PROCESS_ERR_ELF, ELF_ERR_SEGMENT_RANGE},
+    };
+    const uint64_t count = sizeof(cases) / sizeof(cases[0]);
+    uint64_t spaces = vmm_user_space_count();
+    uint64_t frames = vmm_user_frame_count();
+
+    for (uint64_t i = 0; i < count; i++) {
+        const char *argv[1] = {cases[i].path};
+        struct process_spec spec = {
+            .path = cases[i].path,
+            .name = "rejected",
+            .argv = argv,
+            .argc = 1,
+        };
+        enum process_error error = PROCESS_OK;
+        enum elf_status elf = ELF_OK;
+        struct process *process = process_create(&spec, &error, &elf);
+        if (process != NULL) {
+            panic("reject: an unusable file was loaded as a process");
+        }
+        if (error != cases[i].error) {
+            kprintf("Reject      : %s reported \"%s\", expected \"%s\"\n",
+                    cases[i].path, process_error_text(error),
+                    process_error_text(cases[i].error));
+            panic("reject: wrong process error");
+        }
+        if (cases[i].elf != ELF_OK && elf != cases[i].elf) {
+            kprintf("Reject      : %s reported ELF \"%s\", expected \"%s\"\n",
+                    cases[i].path, elf_status_name(elf),
+                    elf_status_name(cases[i].elf));
+            panic("reject: wrong ELF status");
+        }
+        kprintf("Reject      : %s -> %s (%s)\n", cases[i].path,
+                process_error_text(error), elf_status_name(elf));
+    }
+
+    if (vmm_user_space_count() != spaces || vmm_user_frame_count() != frames) {
+        panic("reject: a refused load left an address space behind");
+    }
+    kprintf("Reject      : %llu refusals, no address space, frame or descriptor "
+            "left behind\n",
+            count);
+}
+
+/*
+ * The mandatory stability test. Every counter is read before the loop and
+ * compared after it; apart from the process and thread totals (which count
+ * events, not resources), nothing may change.
+ */
+static void churn_demo(uint64_t heap_baseline) {
+    static const char *const hello_argv[] = {"/BIN/HELLO.ELF"};
+    static const char *const fault_argv[] = {"/BIN/FAULTTEST.ELF"};
+    static const struct process_spec hello = {
+        .path = "/BIN/HELLO.ELF",
+        .name = "churn-hello",
+        .argv = hello_argv,
+        .argc = 1,
+    };
+    static const struct process_spec faulttest = {
+        .path = "/BIN/FAULTTEST.ELF",
+        .name = "churn-fault",
+        .argv = fault_argv,
+        .argc = 1,
+    };
+    static const char *const rejected_paths[] = {
+        "/BIN/MISSING.ELF",
+        "/BIN/NOTELF.TXT",
+        "/BIN/BADTRUNC.ELF",
+    };
+
+    uint64_t spaces = vmm_user_space_count();
+    uint64_t frames = vmm_user_frame_count();
+    uint64_t faults = user_fault_count();
+    uint64_t loads = 0;
+    uint64_t failed = 0;
+    uint64_t expected_faults = faults + FAULT_CHURN_RUNS;
+
+    for (uint32_t i = 0; i < APP_CHURN_RUNS; i++) {
+        if (run_quietly(&hello) != 0) {
+            panic("churn: hello did not exit with status 0");
+        }
+        loads++;
+    }
+
+    for (uint32_t i = 0; i < FAULT_CHURN_RUNS; i++) {
+        if (run_quietly(&faulttest) != PROCESS_STATUS_FAULTED) {
+            panic("churn: faulttest was not recorded as faulted");
+        }
+    }
+
+    for (uint32_t i = 0; i < REJECT_CHURN_RUNS; i++) {
+        const char *path = rejected_paths[i % 3];
+        const char *argv[1] = {path};
+        struct process_spec spec = {
+            .path = path,
+            .name = "churn-reject",
+            .argv = argv,
+            .argc = 1,
+        };
+        if (process_create(&spec, NULL, NULL) != NULL) {
+            panic("churn: a broken executable was loaded");
+        }
+        failed++;
+    }
+
+    if (vmm_user_space_count() != spaces) {
+        panic("churn: address spaces leaked");
+    }
+    if (vmm_user_frame_count() != frames) {
+        panic("churn: user frames leaked");
+    }
+    if (heap_used_bytes() != heap_baseline) {
+        panic("churn: kernel heap leaked");
+    }
+    if (process_live_count() != 0) {
+        panic("churn: a process slot was never released");
+    }
+    if (thread_live_count() != 1) {
+        panic("churn: a thread outlived its process");
+    }
+    if (fd_total_open_files() != 0) {
+        panic("churn: a file descriptor leaked");
+    }
+    if (user_fault_count() != expected_faults) {
+        panic("churn: fault count does not match the faulting runs");
+    }
+
+    kprintf("Churn       : %llu loads, %llu faults, %llu refused loads; heap "
+            "%llu, spaces %llu, frames %llu, live processes %llu, threads "
+            "%llu, open fds %llu\n",
+            loads, FAULT_CHURN_RUNS, failed, heap_used_bytes(),
+            vmm_user_space_count(), vmm_user_frame_count(), process_live_count(),
+            thread_live_count(), fd_total_open_files());
+}
+
+/*
+ * Milestone 9: the process lifecycle, end to end.
+ *
+ * Every line below is a real ELF program doing the work from ring 3: fork
+ * copies address spaces, exec replaces an image transactionally, wait blocks
+ * in the scheduler, pipes carry 2000 bytes through a 1024-byte buffer, sleepers
+ * wake in deadline order, the directory tree is enumerated through the VFS,
+ * and a parent exits leaving an orphan that the kernel adopts.
+ *
+ * The shell commands run the same shell binary the interactive test types
+ * into, in its -c mode, so a broken parser or a broken syscall fails here
+ * first. The last command is deliberately unknown: the shell must fork, fail
+ * to exec, report it and exit with 127.
+ */
+#define LIFECYCLE_CHURN_RUNS 3
+
+static void run_named_application(const char *path, const char *name,
+                                  uint64_t expected_status) {
+    const char *argv[1] = {path};
+    const struct process_spec spec = {
+        .path = path,
+        .name = name,
+        .argv = argv,
+        .argc = 1,
+    };
+    run_application(&spec, expected_status);
+}
+
+static void run_shell_command(const char *command, uint64_t expected_status) {
+    const char *argv[3] = {"SHELL.ELF", "-c", command};
+    const struct process_spec spec = {
+        .path = "/BIN/SHELL.ELF",
+        .name = "shell",
+        .argv = argv,
+        .argc = 3,
+    };
+    run_application(&spec, expected_status);
+}
+
+/* Kernel-side directory walk: the same VFS interface the shell's ls uses. */
+static void directory_demo(void) {
+    struct vfs_node root;
+    if (!vfs_lookup("/", &root) || root.type != VFS_NODE_DIRECTORY) {
+        panic("dir: the root of the mounted volume is not a directory");
+    }
+
+    struct vfs_dirent entry;
+    uint64_t count = 0;
+    bool saw_bin = false;
+    bool saw_hello = false;
+    bool saw_long = false;
+    while (vfs_readdir(&root, count, &entry)) {
+        if (entry.type == VFS_NODE_DIRECTORY &&
+            entry.name[0] == 'B' && entry.name[1] == 'I' &&
+            entry.name[2] == 'N' && entry.name[3] == '\0') {
+            saw_bin = true;
+        }
+        if (entry.type == VFS_NODE_FILE && entry.name[0] == 'H' &&
+            entry.name[1] == 'E' && entry.name[2] == 'L' &&
+            entry.name[3] == 'L' && entry.name[4] == 'O' &&
+            entry.name[5] == '.' && entry.name[6] == 'T' &&
+            entry.name[7] == 'X' && entry.name[8] == 'T' &&
+            entry.name[9] == '\0') {
+            saw_hello = true;
+            if (entry.size != 27) {
+                kprintf("Dir check   : /HELLO.TXT is %llu bytes\n",
+                        entry.size);
+                panic("dir: /HELLO.TXT has the wrong size");
+            }
+        }
+        if (entry.name[0] == 'L' && entry.name[1] == 'O' &&
+            entry.name[2] == 'N' && entry.name[3] == 'G') {
+            saw_long = true;
+        }
+        count++;
+    }
+    if (!saw_bin || !saw_hello || !saw_long) {
+        panic("dir: an expected root entry was not enumerated");
+    }
+
+    /* Past the end is end of directory, again and again. */
+    if (vfs_readdir(&root, count, &entry) ||
+        vfs_readdir(&root, count + 100, &entry)) {
+        panic("dir: enumeration did not stop at the end of the directory");
+    }
+
+    struct vfs_node empty;
+    if (!vfs_lookup("/EMPTY", &empty) || empty.type != VFS_NODE_DIRECTORY) {
+        panic("dir: /EMPTY is missing or not a directory");
+    }
+    if (vfs_readdir(&empty, 0, &entry)) {
+        panic("dir: the empty directory listed an entry");
+    }
+
+    struct vfs_node deep;
+    if (!vfs_lookup("/LEVEL1/LEVEL2/DEEP.TXT", &deep) ||
+        deep.type != VFS_NODE_FILE || deep.size == 0) {
+        panic("dir: the nested test file is missing");
+    }
+
+    kprintf("Dir check   : %llu root entries, /EMPTY empty, nested file %llu "
+            "bytes, long name found\n",
+            count, deep.size);
+}
+
+static void lifecycle_demo(void) {
+    kprintf("Lifecycle   : fork, exec, wait, pipes, sleep, process info and "
+            "directories from ring 3\n");
+
+    run_named_application("/BIN/FORKTEST.ELF", "forktest", 0);
+    run_named_application("/BIN/EXECTEST.ELF", "exectest", 0);
+    run_named_application("/BIN/WAITTEST.ELF", "waittest", 0);
+    run_named_application("/BIN/PIPETEST.ELF", "pipetest", 0);
+    run_named_application("/BIN/SLEEPTEST.ELF", "sleeptest", 0);
+    run_named_application("/BIN/PROCESSTEST.ELF", "processtest", 0);
+    run_named_application("/BIN/DIRTEST.ELF", "dirtest", 0);
+    run_named_application("/BIN/ORPHANTEST.ELF", "orphantest", 0);
+
+    directory_demo();
+
+    run_shell_command("help", 0);
+    run_shell_command("echo milestone nine", 0);
+    run_shell_command("pwd", 0);
+    run_shell_command("ls /", 0);
+    run_shell_command("ls /LEVEL1/LEVEL2", 0);
+    run_shell_command("cat /HELLO.TXT", 0);
+    run_shell_command("ps", 0);
+    run_shell_command("mem", 0);
+    run_shell_command("uptime", 0);
+    run_shell_command("cd /BIN", 0);
+    run_shell_command("hello", 0);
+    run_shell_command("ls", 0);
+    run_shell_command("nosuchcommand", 127);
+}
+
+/*
+ * Repeated lifecycle work, with every counter compared to its baseline: fork
+ * families, orphans, pipes and exec all allocate and free address spaces,
+ * frames, threads, descriptors and pipe buffers. Nothing resets a counter, so
+ * a leak in any of them fails here.
+ */
+static void lifecycle_churn_demo(uint64_t heap_baseline) {
+    uint64_t spaces = vmm_user_space_count();
+    uint64_t frames = vmm_user_frame_count();
+    uint64_t pipes = pipe_live_count();
+    uint64_t created = 0;
+
+    for (uint32_t i = 0; i < LIFECYCLE_CHURN_RUNS; i++) {
+        created += 5; /* forktest: itself + 4 children */
+        if (run_quietly(&(struct process_spec){
+                .path = "/BIN/FORKTEST.ELF",
+                .name = "churn-fork",
+                .argv = (const char *const[]){"/BIN/FORKTEST.ELF"},
+                .argc = 1,
+            }) != 0) {
+            panic("churn: forktest did not exit cleanly");
+        }
+
+        created += 2; /* orphantest: itself + 1 child */
+        if (run_quietly(&(struct process_spec){
+                .path = "/BIN/ORPHANTEST.ELF",
+                .name = "churn-orphan",
+                .argv = (const char *const[]){"/BIN/ORPHANTEST.ELF"},
+                .argc = 1,
+            }) != 0) {
+            panic("churn: orphantest did not exit cleanly");
+        }
+
+        created += 2; /* pipetest: itself + 1 producer */
+        if (run_quietly(&(struct process_spec){
+                .path = "/BIN/PIPETEST.ELF",
+                .name = "churn-pipe",
+                .argv = (const char *const[]){"/BIN/PIPETEST.ELF"},
+                .argc = 1,
+            }) != 0) {
+            panic("churn: pipetest did not exit cleanly");
+        }
+    }
+
+    if (vmm_user_space_count() != spaces) {
+        panic("churn: lifecycle address spaces leaked");
+    }
+    if (vmm_user_frame_count() != frames) {
+        panic("churn: lifecycle user frames leaked");
+    }
+    if (pipe_live_count() != pipes) {
+        panic("churn: a pipe buffer leaked");
+    }
+    if (heap_used_bytes() != heap_baseline) {
+        panic("churn: lifecycle kernel heap leaked");
+    }
+    if (process_live_count() != 0 || thread_live_count() != 1) {
+        panic("churn: a lifecycle process or thread was not reaped");
+    }
+    if (fd_total_open_files() != 0) {
+        panic("churn: a lifecycle file descriptor leaked");
+    }
+    if (scheduler_blocked_count() != 0) {
+        panic("churn: a thread is still blocked after every process ended");
+    }
+
+    kprintf("Lifecycle   : %u churn rounds, %llu processes, 0 leaked spaces, "
+            "frames, pipes, descriptors or heap\n",
+            (unsigned)LIFECYCLE_CHURN_RUNS, created);
+}
+
+/*
+ * Entry 5 (`echos.shell=1`): boot straight into the interactive shell.
+ *
+ * The idle thread keeps assembling console lines and reaping finished
+ * processes while the shell waits for input; the shell itself is an ordinary
+ * ELF64 program, exactly the one the -c commands above ran. The boot test
+ * types into it through the QEMU monitor and checks the serial log.
+ */
+static void interactive_shell(void) {
+    const char *argv[1] = {"SHELL.ELF"};
+    const struct process_spec spec = {
+        .path = "/BIN/SHELL.ELF",
+        .name = "shell",
+        .argv = argv,
+        .argc = 1,
+    };
+
+    struct process *shell = create_or_panic(&spec);
+    uint32_t pid = process_pid(shell);
+    if (!process_start(shell)) {
+        panic("shell: could not start the interactive shell");
+    }
+    kprintf("Shell      : interactive session started (pid %u)\n", pid);
+
+    bool reported = false;
+    for (;;) {
+        console_input_poll();
+        __asm__ volatile("hlt");
+        thread_yield();
+        scheduler_reap_all();
+        if (!reported && !process_live(shell)) {
+            kprintf("Shell      : session ended, exit status %llu\n",
+                    process_exit_status(shell));
+            reported = true;
+        }
+    }
+}
+
+void kmain(void) {
+    serial_init();
+
+    if (!LIMINE_BASE_REVISION_SUPPORTED(echos_base_revision)) {
+        panic("Limine base revision 6 is not supported by this bootloader");
+    }
+
+    gather_boot_report();
+
+    if (framebuffer_request.response != NULL &&
+        framebuffer_request.response->framebuffer_count > 0) {
+        console_init(framebuffer_request.response->framebuffers[0]);
+    }
+    if (!console_ready()) {
+        kprintf("WARNING: no usable 32-bit linear framebuffer; "
+                "output is serial only\n");
+    }
+
+    gdt_init();
+    kprintf("GDT         : loaded (CS 0x08, DS 0x10, user segments, TSS 0x28)\n");
+
+    idt_init();
+    kprintf("IDT         : 256 vectors installed (0-31 exceptions, 32-47 IRQ, IST1)\n");
+
+    /*
+     * Physical frames first: the VMM takes its page-table frames from the
+     * allocator, the same allocator that will serve the rest of the kernel.
+     */
+    uint64_t kernel_physical_end =
+        report.kernel_phys + ((uint64_t)__kernel_end - report.kernel_virt);
+    pmm_init(memmap_request.response, report.hhdm_offset,
+              report.kernel_phys, kernel_physical_end);
+
+    struct bootinfo_stats bootinfo = bootinfo_reserve(report.hhdm_offset);
+    pmm_report();
+    kprintf("Bootinfo    : %llu structures reserved (%llu bytes)\n",
+            bootinfo.structures, bootinfo.bytes);
+
+    if (!vmm_init(memmap_request.response, report.hhdm_offset,
+                  report.kernel_phys, report.kernel_virt)) {
+        panic("could not build the kernel page tables");
+    }
+
+    /*
+     * The framebuffer lives in an MMIO aperture, so the new tables need an
+     * explicit mapping for the address the console is already using.
+     */
+    if (report.fb_bytes != 0 && report.fb_virtual != 0 &&
+        report.fb_physical != 0) {
+        if (!vmm_map_fixed(report.fb_virtual, report.fb_physical,
+                           report.fb_bytes,
+                           VMM_WRITABLE | VMM_WRITE_THROUGH |
+                               VMM_CACHE_DISABLE | VMM_NO_EXECUTE)) {
+            panic("failed to map the framebuffer");
+        }
+    }
+
+    /* From here on the kernel runs on its own page tables. */
+    vmm_activate();
+    kprintf("VMM         : 4-level paging, CR3 %p (%llu tables, NX %s)\n",
+            (void *)vmm_cr3(), vmm_page_table_count(),
+            vmm_nx_enabled() ? "on" : "off");
+
+    memory_self_test();
+
+    if (!heap_init()) {
+        panic("could not map the kernel heap");
+    }
+    heap_self_test();
+
+    acpi_init();
+    pci_init();
+    ahci_init();
+    storage_self_test();
+
+    if (apic_init()) {
+        kprintf("APIC        : enabled (xAPIC id %u, LINT0 ExtINT)\n",
+                (unsigned)apic_id());
+    } else {
+        kprintf("APIC        : not available (no local APIC)\n");
+    }
+
+    pic_init();
+    kprintf("PIC         : remapped to 0x20-0x2F, mask %p\n",
+            (void *)(uintptr_t)pic_get_mask());
+
+    pit_init(TIMER_FREQUENCY);
+    kprintf("PIT         : channel 0, %u Hz (divisor %u, mode 3)\n",
+            timer_frequency(),
+            PIT_BASE_FREQUENCY / (timer_frequency() ? timer_frequency() : 1));
+
+    ps2_init();
+    if (!ps2_self_test()) {
+        panic("PS/2 driver self-test failed");
+    }
+    kprintf("PS/2 test   : scancode translation and mouse packet decode OK\n");
+
+    print_banner();
+    print_boot_report();
+
+    interrupts_enable();
+    kprintf("Interrupts  : enabled\n");
+
+    uint64_t start = timer_ticks();
+    while (timer_ticks() - start < TIMER_TEST_TICKS) {
+        __asm__ volatile("hlt");
+    }
+    uint64_t elapsed = timer_ticks() - start;
+
+    kprintf("Timer ticks : %llu at %u Hz (%llu ms of measured uptime)\n",
+            timer_ticks(), timer_frequency(), timer_uptime_ms());
+    kprintf("Tick check  : %llu ticks observed (target %u) - IRQ0 active\n",
+            elapsed, (unsigned)TIMER_TEST_TICKS);
+    kprintf("Spurious IRQ: %llu\n", spurious_interrupt_count());
+    kprintf("Input IRQs  : keyboard %llu, mouse %llu\n",
+            ps2_keyboard_irqs(), ps2_mouse_irqs());
+
+    if (cmdline_contains("echos.selftest=exception")) {
+        kprintf("SELFTEST    : writing to unmapped address 0x00000000dead0000\n");
+        *(volatile uint64_t *)0x00000000dead0000ULL = 0;
+        kprintf("SELFTEST    : FAILED - the write did not fault\n");
+    }
+
+    if (cmdline_contains("echos.selftest=input")) {
+        ps2_set_trace(true);
+        kprintf("SELFTEST    : input tracing enabled\n");
+    }
+
+    if (cmdline_contains("echos.selftest=vector48")) {
+        kprintf("SELFTEST    : raising unexpected vector 48\n");
+        __asm__ volatile("int $48");
+        kprintf("SELFTEST    : FAILED - vector 48 returned instead of panicking\n");
+    }
+
+    kprintf("Kernel idle: interrupts enabled, timer running.\n");
+
+    /*
+     * The running context becomes thread 0 (the idle thread). It is not on the
+     * ready queue until the first preemption puts it there, but it is never
+     * put back incorrectly either: whenever it is switched away from it is
+     * re-queued, so a worker that is running always implies the idle thread
+     * can be resumed.
+     */
+    scheduler_init();
+
+    /* Heap in use once the idle control block exists and before any worker
+     * is created. Every thread stack allocated below must be returned to
+     * this value once the workers have been reaped. */
+    uint64_t heap_baseline = heap_used_bytes();
+
+    thread_create("spinner0", spinner_thread, (void *)(uintptr_t)0);
+    thread_create("spinner1", spinner_thread, (void *)(uintptr_t)1);
+    thread_create("sleeper", sleeper_thread, NULL);
+
+    kprintf("Scheduler : %llu threads created, %llu ready, %u-tick slice, "
+            "preemptive\n",
+            thread_count(), scheduler_ready_count(),
+            (unsigned)SCHED_SLICE_TICKS);
+    kprintf("Scheduler : idle thread waiting for the workers\n");
+
+    while (thread_live_count() > 1) {
+        /* Sleep until the next interrupt, then hand the CPU straight back:
+         * an idle thread has no work to justify a full time slice. Console
+         * input is assembled here, in thread context, never in IRQ1. */
+        console_input_poll();
+        __asm__ volatile("hlt");
+        thread_yield();
+    }
+
+    kprintf("Scheduler : all threads finished, %llu created, %llu reaped, "
+            "%llu ready\n",
+            thread_count(), scheduler_reap_all(), scheduler_ready_count());
+
+    /*
+     * A thread stack is 8 KiB, so a thread that is not reaped shows up here as
+     * thousands of bytes still in use. This check turns "reaping works" from a
+     * claim in the docs into something the boot test can fail on.
+     */
+    if (heap_used_bytes() != heap_baseline) {
+        panic("scheduler: finished thread stacks were not reclaimed");
+    }
+    kprintf("Scheduler : thread stacks reclaimed, heap back to %llu bytes\n",
+            heap_baseline);
+
+    /*
+     * Milestone 8. The loader's own tests come first, before a process exists,
+     * so a parser failure is a clean panic. The applications and the churn loop
+     * then run the whole path from the disk: VFS, FAT32, ELF validation, page
+     * tables, ring 3, syscalls, exit or fault, reap, reclaim.
+     */
+    elf_self_test();
+    application_demo();
+    isolation_demo();
+    rejection_demo();
+    churn_demo(heap_baseline);
+
+    /*
+     * Exact totals for the Milestone 8 workload, asserted at the point where
+     * that workload ends so adding Milestone 9 programs cannot blur them:
+     *   exit   16 = HELLO, ARGVTEST, FILETEST, PROCESS, 2 x SPINNER, 10 churn
+     *   open    7 = FILETEST 1 + FAULTTEST 6
+     *   read    2 = FILETEST's data read and its end-of-file read
+     *   close   1 = FILETEST closes its descriptor once
+     *   getpid  7 = PROCESS 1 + FAULTTEST 6
+     *   reject  4 = FILETEST's EBADF, ENOENT and ENOTSUP + PROCESS's ENOSYS
+     */
+    if (syscall_exit_count() != 16 || syscall_open_count() != 7 ||
+        syscall_read_count() != 2 || syscall_close_count() != 1 ||
+        syscall_getpid_count() != 7 || syscall_reject_count() != 4) {
+        panic("user: unexpected syscall counts");
+    }
+    if (user_fault_count() != 6 || process_kill_count() != 6) {
+        panic("user: unexpected contained fault count");
+    }
+    if (process_count() != 22) {
+        panic("user: unexpected process count");
+    }
+
+    kprintf("Scheduler : %llu threads created, %llu reaped, %llu ready after "
+            "the Milestone 8 tests\n",
+            thread_count(), scheduler_reap_all(), scheduler_ready_count());
+
+    /*
+     * Milestone 9. The lifecycle programs fork whole families, exec images,
+     * block in wait, push 2000 bytes through 1024-byte pipes, sleep, enumerate
+     * directories and orphan children; the shell then runs the same commands
+     * the interactive test types. Every program is required to exit with the
+     * status the test expects, and the churn repeats the allocating paths.
+     */
+    lifecycle_demo();
+    lifecycle_churn_demo(heap_baseline);
+
+    kprintf("Scheduler : %llu threads created, %llu reaped, %llu ready after "
+            "the lifecycle tests\n",
+            thread_count(), scheduler_reap_all(), scheduler_ready_count());
+
+    /*
+     * The counters that are the same on every boot come first, so the boot test
+     * can assert the line verbatim; the ones that depend on scheduling (getticks
+     * polling, and therefore the total and the write count) come last.
+     */
+    kprintf("Syscalls    : %llu exit, %llu open, %llu read, %llu close, %llu "
+            "getpid, %llu rejected, %llu write, %llu total, %llu getticks\n",
+            syscall_exit_count(), syscall_open_count(),
+            syscall_read_count(), syscall_close_count(),
+            syscall_getpid_count(), syscall_reject_count(),
+            syscall_write_count(), syscall_count(), syscall_getticks_count());
+
+    /*
+     * Exact totals for the whole boot (Milestone 9 included):
+     *   89 processes = the 22 above + 25 lifecycle programs + 15 shell
+     *                  processes (13 -c runs, two of them forking a child)
+     *                  + 27 churn programs (every one of them exited normally)
+     *   83 exits     = 89 processes - the 6 killed by their own fault; a faulted
+     *                  process never reaches SYS_EXIT, so the identity is
+     *                  asserted directly below rather than trusted as a number
+     *   9 opens      = the 7 above + DIRTEST's /HELLO.TXT + the shell's cat
+     * read, close, getpid, write and the rejected count are reported, not
+     * asserted: they depend on how much data the pipe and file tests move, and
+     * the Milestone 8 exact values were already checked above.
+     */
+    if (process_count() != 89) {
+        panic("lifecycle: unexpected process count");
+    }
+    if (syscall_exit_count() + process_kill_count() != process_count()) {
+        panic("lifecycle: a process neither exited nor faulted");
+    }
+    if (syscall_exit_count() != 83 || syscall_open_count() != 9) {
+        panic("lifecycle: unexpected syscall counts");
+    }
+    if (user_fault_count() != 6 || process_kill_count() != 6) {
+        panic("lifecycle: the lifecycle tests added a contained fault");
+    }
+
+    /*
+     * Nothing above may leave a resource behind: a space, a frame, a kernel
+     * heap block, a live process slot, a thread or an open file. These are the
+     * same checks the churn loop makes, repeated here as the last word before
+     * the kernel goes idle.
+     */
+    if (heap_used_bytes() != heap_baseline) {
+        panic("user: finished processes leaked kernel heap");
+    }
+    if (vmm_user_space_count() != 0 || vmm_user_frame_count() != 0) {
+        panic("user: address spaces outlived their processes");
+    }
+    if (process_live_count() != 0 || thread_live_count() != 1 ||
+        fd_total_open_files() != 0) {
+        panic("user: a process, thread or descriptor was not released");
+    }
+    if (pipe_live_count() != 0 || scheduler_blocked_count() != 0) {
+        panic("lifecycle: a pipe buffer or blocked thread outlived its owner");
+    }
+    kprintf("User test   : %llu processes created, %llu reaped cleanly, %llu "
+            "killed by their own fault, %llu refused\n",
+            process_count(), process_count() - process_kill_count(),
+            process_kill_count(),
+            (uint64_t)5 + (uint64_t)REJECT_CHURN_RUNS +
+                (uint64_t)LIFECYCLE_CHURN_RUNS * 3);
+    kprintf("User test   : same virtual page in every space, separate frames, "
+            "heap back to %llu bytes, 0 spaces, 0 frames, 0 open fds, 0 "
+            "pipes, 0 blocked threads\n",
+            heap_baseline);
+
+    /*
+     * `make test-shell` boots entry 5, which asks for an interactive session
+     * instead of stopping here. Normal boots still idle with interrupts on.
+     */
+    if (cmdline_contains("echos.shell=1")) {
+        interactive_shell();
+    }
+
+    kprintf("Kernel idle: scheduler complete, timer running.\n");
+    for (;;) {
+        /* Still consume typed input and reap anything that finishes. */
+        console_input_poll();
+        __asm__ volatile("hlt");
+        thread_yield();
+        scheduler_reap_all();
+    }
+}

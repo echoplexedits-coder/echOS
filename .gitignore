@@ -1,0 +1,14 @@
+# Build output
+build/
+*.iso
+*.elf
+*.o
+
+# Downloaded / built host tools (recreated by `make tools` and scripts/bootstrap-toolchain.sh)
+tools/
+boot/limine/*.bin
+boot/limine/*.sys
+boot/limine/*.EFI
+
+# Local toolchain prefix (if installed inside the tree)
+.echos-tools/

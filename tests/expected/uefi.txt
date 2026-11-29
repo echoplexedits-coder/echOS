@@ -1,0 +1,156 @@
+# Required EchOS boot output under UEFI: the same kernel must produce the same
+# banner, the same interrupt/timer subsystem output and the same native
+# application results as on BIOS. Timer tick counts and the scheduler-dependent
+# syscall totals are range-checked by scripts/boot-test.sh instead.
+=================================
+EchOS v0.1
+Bootloader: Limine
+Architecture: x86_64
+Firmware: Detected
+Memory: Detected
+Framebuffer: Detected
+Kernel initialization complete.
+EchOS is running.
+GDT         : loaded
+IDT         : 256 vectors installed
+PMM         : 
+Bootinfo    : 
+VMM         : 4-level paging, CR3 0x
+VMM test    : frame 0x
+Heap        : 
+Heap test   : 
+ACPI        : 
+ACPI APIC   : 
+PCI         : 
+AHCI        : 
+Disk        : 
+FAT32       : 
+VFS test    : /HELLO.TXT 27 bytes, contents match
+PS/2        : 
+PS/2 test   : 
+PIC         : remapped to 0x20-0x2F
+PIT         : channel 0, 100 Hz
+Interrupts  : enabled
+APIC        : enabled
+Tick check
+Scheduler : 3 threads created, 3 ready, 10-tick slice, preemptive
+Thread 0 : iteration 0
+Thread 1 : iteration 0
+Sleeper 0 : blocked
+Sleeper 0 : woke after
+Thread 0 : done
+Thread 1 : done
+Sleeper    : done
+Scheduler : all threads finished, 3 created, 3 reaped, 0 ready
+Scheduler : thread stacks reclaimed, heap back to
+# ELF64 loader self-tests: 32 malformed images refused with their documented
+# status, three valid images mapped into real address spaces with the expected
+# permissions, and every refusal leaving no space or frame behind.
+ELF test    : 32 invalid images rejected, 3 valid images loaded, page permissions checked
+ELF test    : shared pages, W+X unions, partial loads and non-empty spaces all refused safely
+# Native applications, loaded from /BIN on the FAT32 volume through the VFS.
+User mode   : ELF64 loaded from FAT32 through the VFS, entered in ring 3, int 0x80 (DPL 3)
+Process 1   : /BIN/HELLO.ELF, cr3 0x
+HELLO: hello from a native EchOS ELF64 program
+HELLO: entered at the ELF entry point, running in ring 3
+User exit   : thread "hello" exited with code 0 after
+Process 1   : exited with status 0
+Process 2   : /BIN/ARGVTEST.ELF, cr3 0x
+ARGVTEST: argc = 3
+ARGVTEST: argv[1] at 0x
+ARGVTEST: argv[2] at 0x
+ARGVTEST: getenv("ECHOS") = 1
+ARGVTEST: getenv("PATH") = /BIN
+ARGVTEST: getenv("TERM") = none
+ARGVTEST: auxv AT_PAGESZ = 4096
+ARGVTEST: auxv AT_PHNUM = 3 AT_PHENT = 56
+ARGVTEST: 3 environment entries, NULL-terminated
+Process 2   : exited with status 0
+Process 3   : /BIN/FILETEST.ELF, cr3 0x
+FILETEST: opened /HELLO.TXT
+FILETEST: read EchOS FAT32 read-only test
+FILETEST: total bytes 27
+FILETEST: read of the closed descriptor failed, errno 9
+FILETEST: missing path failed, errno 2
+FILETEST: read-only open refused, errno 95
+Process 3   : exited with status 0
+Process 4   : /BIN/PROCESS.ELF, cr3 0x
+PROCESS: pid 4, started at tick
+PROCESS: summed 1..200000 = 20000100000
+PROCESS: unknown syscall 999 returned -38
+PROCESS: exiting with status 7
+Process 4   : exited with status 7
+# A controlled ring 3 page fault: only the faulting process dies.
+Process 5   : /BIN/FAULTTEST.ELF, cr3 0x
+FAULTTEST: alive at tick
+FAULTTEST: holding descriptor 3, faulting now
+EXCEPTION 14: Page fault
+  from user mode
+User fault  : thread "faulttest" killed by Page fault at rip
+Process 5   : killed by a user-mode exception, only that process
+# Two copies of one executable: the same virtual addresses, different frames.
+Isolation   : 2 spaces, 0x0000000000400184 -> frames
+process A private page
+process B private page
+Isolation   : both spinners exited 0 after spinning in ring 3
+# Refusals: a missing path, a directory, a text file, a truncated header and a
+# segment that points outside its file.
+Reject      : /BIN/MISSING.ELF -> no such file (ok)
+Reject      : / -> not a regular file (ok)
+Reject      : /BIN/NOTELF.TXT -> not a loadable ELF (bad magic)
+Reject      : /BIN/BADTRUNC.ELF -> not a loadable ELF (truncated header)
+Reject      : /BIN/BADSEG.ELF -> not a loadable ELF (segment outside the file)
+Reject      : 5 refusals, no address space, frame or descriptor left behind
+# The leak test: 10 loads, 5 faulting loads and 15 refused loads, after which
+# every counter must be back to where it was before the loop.
+
+# ---------------------------------------------------------------- Milestone 9
+# The process lifecycle suite. Every line is emitted by the kernel or by the
+# ring 3 application that performed the operation; PIDs and tick counts are
+# range-checked by scripts/boot-test.sh instead of being pinned here.
+Lifecycle   : fork, exec, wait, pipes, sleep, process info and directories from ring 3
+FORKTEST: parent sees child pid
+FORKTEST: child pid
+FORKTEST: collected pid
+FORKTEST: 3 children forked and collected, memory private, statuses intact
+EXECTEST: running as pid
+EXECTEST: exec /BIN/MISSING.ELF refused with errno 2, still running
+EXECTEST: exec /BIN refused with errno 21, still running
+EXECTEST: exec /BIN/NOTELF.TXT refused with errno 8, still running
+EXECTEST: exec HELLO.ELF refused with errno 22, still running
+EXECTEST: exec kept pid
+EXECTEST: exec is transactional, keeps identity, and reports every failure
+WAITTEST: blocking wait collected pid
+WAITTEST: collected the zombie child
+WAITTEST: blocking wait, zombies, ECHILD and multi-child order all correct
+PIPETEST: ordering and partial reads correct
+PIPETEST: end of file after the write end closed
+PIPETEST: EPIPE when the reader is gone
+PIPETEST: 2000 bytes through a 1024-byte pipe, blocking both ways
+SLEEPTEST: sleep_ticks(0) returned after 0 ticks
+SLEEPTEST: sleep_ms(50) took
+SLEEPTEST: durations, rounding, zero sleep, yield and wake order correct
+PROCESSTEST: child sees 2 processes, parent blocked
+PROCESSTEST: process table and memory counters are consistent
+DIRTEST: root has 5 entries
+DIRTEST: root entries, types, sizes and long names correct
+DIRTEST: /BIN has 19 entries
+DIRTEST: empty directory lists nothing and stops cleanly
+DIRTEST: nested directory has DEEP.TXT (27 bytes), /LEVEL1 has 1 entries
+DIRTEST: enumeration and every error path correct
+ORPHANTEST: parent
+ORPHANTEST: child
+Dir check   : 5 root entries, /EMPTY empty, nested file 27 bytes, long name found
+# The same shell binary the interactive test types into, driven with -c so the
+# boot log proves each built-in and the external exec path without a monitor.
+Built-ins:
+milestone nine
+Syscall     : exec "/BIN/NOSUCHCOMMAND.ELF" refused (2, ok)
+shell: /BIN/NOSUCHCOMMAND.ELF: cannot execute (2)
+shell: process
+Lifecycle   : 3 churn rounds, 27 processes, 0 leaked spaces, frames, pipes, descriptors or heap
+Scheduler : 92 threads created, 92 reaped, 0 ready after the lifecycle tests
+Syscalls    : 83 exit, 9 open,
+, 28 rejected,
+User test   : 89 processes created, 83 reaped cleanly, 6 killed by their own fault, 29 refused
+User test   : same virtual page in every space, separate frames, heap back to

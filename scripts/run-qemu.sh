@@ -1,0 +1,79 @@
+#!/bin/sh
+# EchOS — boot the ISO in QEMU.
+#
+# Usage: scripts/run-qemu.sh <bios|uefi>
+#
+# Environment:
+#   ECHOS_SERIAL   QEMU serial backend (default: "mon:stdio")
+#   ECHOS_DISPLAY  QEMU display backend (default: QEMU's own default)
+#   ECHOS_MEMORY   guest RAM (default: 512M)
+#   ECHOS_TOOLS    optional local toolchain prefix
+#   ECHOS_ISO      ISO image to boot (default: build/echos.iso)
+#   ECHOS_MONITOR  explicit QEMU monitor backend, e.g. unix:PATH,server,nowait
+#                  (used by scripts/test-input.sh to inject input)
+#   ECHOS_DISK     SATA disk image to attach (default: build/testdisk.img
+#                  when it exists; set to "none" to boot without a disk)
+set -eu
+
+cd "$(dirname "$0")/.."
+. scripts/toolenv.sh
+
+MODE="${1:-bios}"
+ISO="${ECHOS_ISO:-build/echos.iso}"
+SERIAL="${ECHOS_SERIAL:-mon:stdio}"
+MEMORY="${ECHOS_MEMORY:-512M}"
+
+if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then
+    echo "error: qemu-system-x86_64 not found — see scripts/bootstrap-toolchain.sh" >&2
+    exit 1
+fi
+if [ ! -f "$ISO" ]; then
+    echo "error: $ISO not found — run 'make iso' first" >&2
+    exit 1
+fi
+
+set -- -M q35 -m "$MEMORY" -cdrom "$ISO" -boot d -serial "$SERIAL"
+
+DISK="${ECHOS_DISK:-build/testdisk.img}"
+if [ "$DISK" != "none" ] && [ -f "$DISK" ]; then
+    set -- "$@" \
+        -drive "file=$DISK,format=raw,if=none,id=echosdisk" \
+        -device "ide-hd,drive=echosdisk"
+fi
+
+if [ -n "${ECHOS_MONITOR:-}" ]; then
+    set -- "$@" -monitor "$ECHOS_MONITOR"
+fi
+
+if [ -n "${ECHOS_DISPLAY:-}" ]; then
+    set -- "$@" -display "$ECHOS_DISPLAY"
+fi
+
+# Firmware/ROM search path for a rootless toolchain prefix.
+if [ -f "$ECHOS_TOOLS/share/qemu/bios-256k.bin" ]; then
+    set -- "$@" -L "$ECHOS_TOOLS/share/qemu"
+fi
+
+case "$MODE" in
+    bios)
+        exec qemu-system-x86_64 "$@"
+        ;;
+    uefi)
+        OVMF_CODE="$ECHOS_TOOLS/usr/share/OVMF/OVMF_CODE_4M.fd"
+        OVMF_VARS="$ECHOS_TOOLS/usr/share/OVMF/OVMF_VARS_4M.fd"
+        if [ ! -f "$OVMF_CODE" ] || [ ! -f "$OVMF_VARS" ]; then
+            echo "error: OVMF firmware not found under $ECHOS_TOOLS/usr/share/OVMF" >&2
+            echo "       install the 'ovmf' package or run scripts/bootstrap-toolchain.sh" >&2
+            exit 1
+        fi
+        mkdir -p build
+        cp "$OVMF_VARS" build/OVMF_VARS.fd
+        exec qemu-system-x86_64 "$@" \
+            -drive if=pflash,format=raw,unit=0,readonly=on,file="$OVMF_CODE" \
+            -drive if=pflash,format=raw,unit=1,file=build/OVMF_VARS.fd
+        ;;
+    *)
+        echo "error: unknown mode '$MODE' (expected bios or uefi)" >&2
+        exit 2
+        ;;
+esac

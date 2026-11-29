@@ -1,0 +1,487 @@
+/*
+ * EchOS — scheduler (Milestone 7).
+ *
+ * Round-robin over a single ready queue, driven two ways:
+ *
+ *   - cooperatively, when a thread calls schedule() through thread_yield(),
+ *     thread_exit() or thread_sleep_ms();
+ *   - preemptively, when IRQ0 uses up the current thread's slice.
+ *
+ * The timer is the only source of asynchrony, so every update of the queue
+ * lists runs with interrupts disabled (irq_save_disable). Switching stacks is
+ * only ever started from schedule(), never from a signal or an NMI.
+ *
+ * A thread that exits is not freed at once: the switch away from it happens on
+ * its own stack. Dead threads go on a zombie list and are freed by a later
+ * schedule() (or by scheduler_reap_all()) from a different stack.
+ */
+
+#include <echos/scheduler.h>
+#include <echos/thread.h>
+#include <echos/process.h>
+#include <echos/heap.h>
+#include <echos/irq.h>
+#include <echos/pit.h>
+#include <echos/types.h>
+#include <echos/kprintf.h>
+#include <echos/panic.h>
+#include <echos/vmm.h>
+#include <echos/gdt.h>
+
+static struct thread *ready_head = NULL;
+static struct thread *ready_tail = NULL;
+static struct thread *sleep_list = NULL;
+static struct thread *zombies = NULL;
+
+/*
+ * Threads waiting for a condition rather than a deadline. A single list is
+ * enough for a handful of processes, and it means a wakeup only has to scan
+ * threads that are actually blocked -- it can never move a running or ready
+ * thread onto the ready queue twice.
+ */
+static struct thread *wait_list = NULL;
+static uint64_t wait_count = 0;
+
+static bool resched_pending = false;
+static uint32_t slice_counter = 0;
+static uint64_t reaped_total = 0;
+
+/* Append to the ready queue. Caller holds the interrupt lock. */
+static void ready_append(struct thread *thread) {
+    thread->next = NULL;
+    thread->state = THREAD_READY;
+    if (ready_tail != NULL) {
+        ready_tail->next = thread;
+    } else {
+        ready_head = thread;
+    }
+    ready_tail = thread;
+}
+
+/*
+ * Put a thread at the head of the ready queue. Used for threads woken from
+ * sleep: they have already waited for their deadline, so queueing them behind
+ * a full round of running threads would add a whole round of latency to every
+ * sleep.
+ */
+static void ready_push_front(struct thread *thread) {
+    thread->next = ready_head;
+    thread->state = THREAD_READY;
+    ready_head = thread;
+    if (ready_tail == NULL) {
+        ready_tail = thread;
+    }
+}
+
+/* Unlink a thread from the middle of the ready queue. Caller holds the lock. */
+static void ready_remove(struct thread *thread) {
+    struct thread **link = &ready_head;
+    while (*link != NULL) {
+        if (*link == thread) {
+            *link = thread->next;
+            thread->next = NULL;
+            if (ready_tail == thread) {
+                ready_tail = NULL;
+                for (struct thread *node = ready_head; node != NULL;
+                     node = node->next) {
+                    ready_tail = node;
+                }
+            }
+            if (thread->state == THREAD_READY) {
+                thread->state = THREAD_RUNNING;
+            }
+            return;
+        }
+        link = &(*link)->next;
+    }
+}
+
+static uint64_t ready_count(void) {
+    uint64_t count = 0;
+    for (struct thread *node = ready_head; node != NULL; node = node->next) {
+        count++;
+    }
+    return count;
+}
+
+/*
+ * Free the stacks of finished threads. `live_stack` is the stack we are
+ * currently executing on (the thread that just died); it must survive this
+ * call because its frames are still in use until the switch completes.
+ */
+static void reap_zombies(uint64_t live_stack) {
+    struct thread **link = &zombies;
+    while (*link != NULL) {
+        struct thread *zombie = *link;
+        if (zombie->stack_base != NULL &&
+            (uint64_t)(uintptr_t)zombie->stack_base == live_stack) {
+            link = &zombie->next;
+            continue;
+        }
+        *link = zombie->next;
+        zombie->next = NULL;
+
+        uint64_t space = zombie->space;
+        void (*on_reap)(void *) = zombie->on_reap;
+        void *owner = zombie->owner;
+
+        kfree(zombie->stack_base);
+        kfree(zombie);
+        reaped_total++;
+
+        /*
+         * The address space is deliberately *not* destroyed here. It belongs to
+         * the owner (a process), which is the only thing that knows the right
+         * order -- descriptors first, then the tables -- and destroying it in
+         * both places would free it twice. The hook is the single cleanup
+         * point, and it runs after this thread's stack and control block are
+         * gone, so the CPU is no longer executing on either.
+         *
+         * A thread that carries a space but no hook would leak that space
+         * silently, so it is treated as a kernel bug rather than ignored.
+         */
+        if (space != 0 && on_reap == NULL) {
+            panic("scheduler: a thread with an address space has no reap hook");
+        }
+        if (on_reap != NULL) {
+            on_reap(owner);
+        }
+    }
+}
+
+void scheduler_init(void) {
+    struct thread *idle = kcalloc(1, sizeof(struct thread));
+    if (idle == NULL) {
+        return;
+    }
+
+    idle->id = 0;
+    idle->state = THREAD_RUNNING;
+    idle->name = "idle";
+    idle->stack_base = NULL;
+    idle->stack_size = 0;
+
+    current_thread = idle;
+    ready_head = NULL;
+    ready_tail = NULL;
+    sleep_list = NULL;
+    zombies = NULL;
+    resched_pending = false;
+    slice_counter = 0;
+}
+
+void scheduler_tick(void) {
+    uint64_t now = timer_ticks();
+
+    /* Return every sleeper whose deadline has passed to the ready queue. */
+    struct thread **link = &sleep_list;
+    while (*link != NULL) {
+        struct thread *sleeper = *link;
+        if (now >= sleeper->wake_tick) {
+            *link = sleeper->sleep_next;
+            sleeper->sleep_next = NULL;
+            /*
+             * A sleeper that is still the running thread (it idled until the
+             * timer fired) is not on any queue: mark it ready and let
+             * scheduler_block_current() notice on its next iteration.
+             */
+            if (sleeper == current_thread) {
+                sleeper->state = THREAD_READY;
+            } else {
+                ready_push_front(sleeper);
+                /* Do not make a woken thread wait for the rest of the
+                 * current slice: switch at the end of this tick. */
+                resched_pending = true;
+            }
+        } else {
+            link = &sleeper->sleep_next;
+        }
+    }
+
+    if (++slice_counter >= SCHED_SLICE_TICKS) {
+        slice_counter = 0;
+        resched_pending = true;
+    }
+}
+
+bool scheduler_needs_resched(void) {
+    return resched_pending;
+}
+
+uint64_t scheduler_ready_count(void) {
+    uint64_t flags = irq_save_disable();
+    uint64_t count = ready_count();
+    irq_restore(flags);
+    return count;
+}
+
+void scheduler_enqueue(struct thread *thread) {
+    if (thread == NULL) {
+        return;
+    }
+    uint64_t flags = irq_save_disable();
+    ready_append(thread);
+    irq_restore(flags);
+}
+
+void schedule(void) {
+    struct thread *prev = current_thread;
+    if (prev == NULL) {
+        return;
+    }
+
+    uint64_t flags = irq_save_disable();
+
+    /*
+     * Reap before deciding whether there is anything to run. A finished
+     * thread's reap hook is what wakes whoever is waiting for it (a parent in
+     * waitpid, a pipe reader, a console reader); if that wake is skipped here
+     * because the ready queue currently looks empty, the only thread that
+     * could have run it is already dead and the system deadlocks. The stack we
+     * are executing on is excluded, so this never frees the current stack.
+     */
+    reap_zombies((uint64_t)(uintptr_t)prev->stack_base);
+
+    if (ready_head == NULL) {
+        /* Nothing else to run: keep going. Cooperative callers rely on this
+         * (a yield with no competitor must not do anything). A wake from the
+         * reap above puts the woken thread at the back of the queue, so this
+         * check happens after it, not before. */
+        resched_pending = false;
+        irq_restore(flags);
+        return;
+    }
+
+    struct thread *next = ready_head;
+    ready_head = next->next;
+    if (ready_head == NULL) {
+        ready_tail = NULL;
+    }
+    next->next = NULL;
+    next->state = THREAD_RUNNING;
+
+    if (prev->state == THREAD_DEAD) {
+        prev->next = zombies;
+        zombies = prev;
+    } else if (prev->state != THREAD_BLOCKED) {
+        /* RUNNING or READY: either way it belongs back on the queue. */
+        ready_append(prev);
+    }
+    /* A BLOCKED thread stays off every queue; IRQ0 will bring it back. */
+
+    /*
+     * Keep the process bookkeeping in step with the scheduler. A process whose
+     * thread was preempted is not running any more, so it is READY; the thread
+     * that is about to run belongs to a RUNNING process. A thread that blocked
+     * on purpose (wait, sleep, pipe, console) already marked its process
+     * BLOCKED and keeps that state until it is woken, and a dead thread's
+     * process keeps its state until process_release() decides between ZOMBIE
+     * and REAPED -- so neither is touched here.
+     */
+    if (prev != next) {
+        if (prev->owner != NULL && prev->state == THREAD_READY) {
+            process_mark_ready((struct process *)prev->owner);
+        }
+        if (next->owner != NULL) {
+            process_mark_running((struct process *)next->owner);
+        }
+    }
+
+    current_thread = next;
+    resched_pending = false;
+    slice_counter = 0;
+
+    /* The early reap above already freed everything but the current stack;
+     * a thread that just died is still excluded here, and will be freed by the
+     * next schedule() from another stack. */
+
+    /*
+     * Run the next thread on its own address space and its own kernel stack.
+     * RSP0 matters as soon as a thread can enter ring 3: the CPU switches to
+     * it on every ring 3 -> ring 0 transition, including syscalls and timer
+     * interrupts, so it must name the stack belonging to the thread that is
+     * about to run.
+     *
+     * CR3 itself is the record of which space is loaded -- comparing against
+     * it means the scheduler cannot hold a stale idea of the current space and
+     * skip a reload that was needed.
+     */
+    if (next->space != vmm_current_space()) {
+        vmm_switch_space(next->space);
+    }
+    if (next->stack_base != NULL) {
+        tss_set_kernel_stack((uint64_t)(uintptr_t)(next->stack_base +
+                                                   next->stack_size));
+    } else {
+        tss_reset_kernel_stack();
+    }
+
+    if (prev != next) {
+        context_switch(prev, next);
+    }
+
+    irq_restore(flags);
+}
+
+void scheduler_preempt(void) {
+    if (current_thread == NULL || !resched_pending) {
+        return;
+    }
+    /*
+     * Only a running thread may be preempted. A thread that is already ready
+     * (woken by this very tick while it idled) or blocked is not on the ready
+     * queue, so switching away from it here would lose it.
+     */
+    if (current_thread->state != THREAD_RUNNING || ready_head == NULL) {
+        resched_pending = false;
+        return;
+    }
+    schedule();
+}
+
+void scheduler_block_current(uint64_t wake_tick) {
+    struct thread *self = current_thread;
+    if (self == NULL) {
+        return;
+    }
+
+    uint64_t flags = irq_save_disable();
+
+    self->state = THREAD_BLOCKED;
+    self->wake_tick = wake_tick;
+    self->sleep_next = sleep_list;
+    sleep_list = self;
+
+    /*
+     * Sleep until the timer wakes us. With other threads runnable we switch
+     * away; with nothing runnable we idle, because the tick that wakes us is
+     * the only thing that can make progress here.
+     */
+    for (;;) {
+        if (self->state != THREAD_BLOCKED) {
+            break;
+        }
+        if (ready_head != NULL) {
+            schedule();
+        } else {
+            __asm__ volatile("sti; hlt" : : : "memory");
+        }
+    }
+
+    self->state = THREAD_RUNNING;
+    irq_restore(flags);
+}
+
+/*
+ * Park the current thread on `channel` until someone wakes it. The caller has
+ * already decided, under the same interrupt-disabled section that calls this,
+ * that the condition is not met -- so there is no window in which a wakeup
+ * could be lost between the check and the block.
+ */
+void scheduler_block(uint64_t channel) {
+    struct thread *self = current_thread;
+    if (self == NULL) {
+        return;
+    }
+    if (channel == 0) {
+        panic("scheduler: a wait channel may not be 0");
+    }
+
+    uint64_t flags = irq_save_disable();
+
+    self->state = THREAD_BLOCKED;
+    self->wait_channel = channel;
+    self->wait_next = wait_list;
+    wait_list = self;
+    wait_count++;
+
+    for (;;) {
+        if (self->state != THREAD_BLOCKED) {
+            break;
+        }
+        if (ready_head != NULL) {
+            schedule();
+        } else {
+            /* Nothing runnable: sleep until the next interrupt, which may be
+             * the one that wakes us (console input or a child's exit). */
+            __asm__ volatile("sti; hlt" : : : "memory");
+            __asm__ volatile("cli" : : : "memory");
+        }
+    }
+
+    if (self->wait_channel != 0) {
+        /* The waker does not always get to remove us (a thread woken while it
+         * idles stays on the list until now); make the state consistent. */
+        struct thread **link = &wait_list;
+        while (*link != NULL) {
+            if (*link == self) {
+                *link = self->wait_next;
+                if (wait_count != 0) {
+                    wait_count--;
+                }
+                break;
+            }
+            link = &(*link)->wait_next;
+        }
+        self->wait_next = NULL;
+        self->wait_channel = 0;
+    }
+
+    /*
+     * If we were woken while idling inside this very function, the waker put
+     * us on the ready queue -- but we are the current thread and are about to
+     * keep running, so that queue entry would schedule us a second time.
+     */
+    if (self->state == THREAD_READY) {
+        ready_remove(self);
+    }
+
+    self->state = THREAD_RUNNING;
+    irq_restore(flags);
+}
+
+uint64_t scheduler_wake_all(uint64_t channel) {
+    if (channel == 0) {
+        return 0;
+    }
+
+    uint64_t flags = irq_save_disable();
+    uint64_t woken = 0;
+    struct thread **link = &wait_list;
+    while (*link != NULL) {
+        struct thread *thread = *link;
+        if (thread->wait_channel != channel) {
+            link = &thread->wait_next;
+            continue;
+        }
+        *link = thread->wait_next;
+        thread->wait_next = NULL;
+        thread->wait_channel = 0;
+        if (wait_count != 0) {
+            wait_count--;
+        }
+        if (thread->state == THREAD_BLOCKED) {
+            /* A thread waiting on this channel cannot be on the ready queue or
+             * sleeping: blocked threads are on exactly one of the two lists. */
+            ready_append(thread);
+            resched_pending = true;
+            woken++;
+        }
+    }
+    irq_restore(flags);
+    return woken;
+}
+
+uint64_t scheduler_blocked_count(void) {
+    uint64_t flags = irq_save_disable();
+    uint64_t count = wait_count;
+    irq_restore(flags);
+    return count;
+}
+
+uint64_t scheduler_reap_all(void) {
+    uint64_t flags = irq_save_disable();
+    reap_zombies(0); /* called from the idle thread: nothing to exclude */
+    irq_restore(flags);
+    return reaped_total;
+}

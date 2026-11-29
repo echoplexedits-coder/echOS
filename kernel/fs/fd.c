@@ -1,0 +1,326 @@
+/*
+ * EchOS — per-process file descriptor table.
+ *
+ * Small, static and deliberately boring: a fixed array of slots in the process
+ * slot, a lowest-free-slot allocator, and a read path that forwards to the
+ * VFS, to a pipe, or to the console input queue.
+ *
+ * Ownership is explicit. A file descriptor owns a VFS node (immutable, so
+ * copying it is free); a pipe descriptor owns one reference to a pipe end,
+ * which fork() duplicates and close() drops exactly once. The process reap
+ * path calls fd_table_reset(), so a process that exits, faults or fails to
+ * start cannot leak a descriptor or a pipe reference.
+ */
+
+#include <echos/fd.h>
+#include <echos/vfs.h>
+#include <echos/pipe.h>
+#include <echos/console_input.h>
+#include <echos/kprintf.h>
+#include <echos/types.h>
+#include <echos/abi.h>
+
+/*
+ * Files open across every process. It exists so the boot test can prove that a
+ * process which exited, faulted or was refused mid-load never leaves a
+ * descriptor behind: the number must return to zero after every run.
+ */
+static uint64_t open_files;
+
+void fd_table_init(struct fd_table *table) {
+    if (table == NULL) {
+        return;
+    }
+    for (uint64_t i = 0; i < ECHOS_FD_MAX; i++) {
+        table->entries[i].kind = FD_UNUSED;
+        table->entries[i].offset = 0;
+        table->entries[i].dir_index = 0;
+        table->entries[i].pipe = NULL;
+    }
+    table->entries[ECHOS_FD_STDIN].kind = FD_CONSOLE_IN;
+    table->entries[ECHOS_FD_STDOUT].kind = FD_CONSOLE_OUT;
+    table->entries[ECHOS_FD_STDERR].kind = FD_CONSOLE_OUT;
+    table->open_count = 3;
+}
+
+static void fd_release_entry(struct file_descriptor *descriptor) {
+    switch (descriptor->kind) {
+        case FD_FILE:
+            if (open_files != 0) {
+                open_files--;
+            }
+            break;
+        case FD_PIPE_READ:
+            pipe_drop_reader(descriptor->pipe);
+            break;
+        case FD_PIPE_WRITE:
+            pipe_drop_writer(descriptor->pipe);
+            break;
+        default:
+            break;
+    }
+    descriptor->kind = FD_UNUSED;
+    descriptor->offset = 0;
+    descriptor->dir_index = 0;
+    descriptor->pipe = NULL;
+}
+
+void fd_table_reset(struct fd_table *table) {
+    if (table == NULL) {
+        return;
+    }
+    for (uint64_t i = 0; i < ECHOS_FD_MAX; i++) {
+        if (table->entries[i].kind != FD_UNUSED) {
+            fd_release_entry(&table->entries[i]);
+        }
+    }
+    fd_table_init(table);
+}
+
+void fd_table_clone(const struct fd_table *source,
+                    struct fd_table *destination) {
+    if (source == NULL || destination == NULL) {
+        return;
+    }
+    for (uint64_t i = 0; i < ECHOS_FD_MAX; i++) {
+        destination->entries[i] = source->entries[i];
+        switch (source->entries[i].kind) {
+            case FD_FILE:
+                open_files++;
+                break;
+            case FD_PIPE_READ:
+                pipe_add_reader(source->entries[i].pipe);
+                break;
+            case FD_PIPE_WRITE:
+                pipe_add_writer(source->entries[i].pipe);
+                break;
+            default:
+                break;
+        }
+    }
+    destination->open_count = source->open_count;
+}
+
+uint64_t fd_total_open_files(void) {
+    return open_files;
+}
+
+/* Lowest free slot, or -1. */
+static int fd_alloc(struct fd_table *table) {
+    for (uint64_t i = 0; i < ECHOS_FD_MAX; i++) {
+        if (table->entries[i].kind == FD_UNUSED) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+int fd_open(struct fd_table *table, const struct vfs_node *node) {
+    if (table == NULL || node == NULL) {
+        return -ECHOS_EINVAL;
+    }
+    if (node->type != VFS_NODE_FILE) {
+        return -ECHOS_EISDIR;
+    }
+
+    int slot = fd_alloc(table);
+    if (slot < 0) {
+        return -ECHOS_ENOMEM; /* descriptor table full */
+    }
+    struct file_descriptor *descriptor = &table->entries[slot];
+    descriptor->kind = FD_FILE;
+    descriptor->node = *node;
+    descriptor->offset = 0;
+    descriptor->dir_index = 0;
+    descriptor->pipe = NULL;
+    table->open_count++;
+    open_files++;
+    return slot;
+}
+
+int fd_opendir(struct fd_table *table, const struct vfs_node *node) {
+    if (table == NULL || node == NULL) {
+        return -ECHOS_EINVAL;
+    }
+    if (node->type != VFS_NODE_DIRECTORY) {
+        return -ECHOS_ENOTDIR;
+    }
+
+    int slot = fd_alloc(table);
+    if (slot < 0) {
+        return -ECHOS_ENOMEM;
+    }
+    struct file_descriptor *descriptor = &table->entries[slot];
+    descriptor->kind = FD_DIRECTORY;
+    descriptor->node = *node;
+    descriptor->offset = 0;
+    descriptor->dir_index = 0;
+    descriptor->pipe = NULL;
+    table->open_count++;
+    return slot;
+}
+
+int fd_pipe(struct fd_table *table, int *fds) {
+    if (table == NULL || fds == NULL) {
+        return -ECHOS_EINVAL;
+    }
+
+    int read_slot = fd_alloc(table);
+    if (read_slot < 0) {
+        return -ECHOS_ENOMEM;
+    }
+    int write_slot = -1;
+    for (uint64_t i = 0; i < ECHOS_FD_MAX; i++) {
+        if (table->entries[i].kind == FD_UNUSED && (int)i != read_slot) {
+            write_slot = (int)i;
+            break;
+        }
+    }
+    if (write_slot < 0) {
+        return -ECHOS_ENOMEM;
+    }
+
+    struct pipe *pipe = pipe_alloc();
+    if (pipe == NULL) {
+        return -ECHOS_ENOMEM;
+    }
+    pipe_add_reader(pipe);
+    pipe_add_writer(pipe);
+
+    struct file_descriptor *read_end = &table->entries[read_slot];
+    read_end->kind = FD_PIPE_READ;
+    read_end->offset = 0;
+    read_end->dir_index = 0;
+    read_end->pipe = pipe;
+
+    struct file_descriptor *write_end = &table->entries[write_slot];
+    write_end->kind = FD_PIPE_WRITE;
+    write_end->offset = 0;
+    write_end->dir_index = 0;
+    write_end->pipe = pipe;
+
+    table->open_count += 2;
+    fds[0] = read_slot;
+    fds[1] = write_slot;
+    return 0;
+}
+
+struct file_descriptor *fd_lookup(struct fd_table *table, int64_t fd) {
+    if (table == NULL || fd < 0 || fd >= ECHOS_FD_MAX) {
+        return NULL;
+    }
+    struct file_descriptor *descriptor = &table->entries[fd];
+    if (descriptor->kind == FD_UNUSED) {
+        return NULL;
+    }
+    return descriptor;
+}
+
+int fd_close(struct fd_table *table, int64_t fd) {
+    struct file_descriptor *descriptor = fd_lookup(table, (int64_t)fd);
+    if (descriptor == NULL) {
+        return -ECHOS_EBADF;
+    }
+    fd_release_entry(descriptor);
+    if (table->open_count != 0) {
+        table->open_count--;
+    }
+    return 0;
+}
+
+int64_t fd_read(struct file_descriptor *descriptor, void *buffer,
+                uint64_t length) {
+    if (descriptor == NULL || buffer == NULL) {
+        return -ECHOS_EBADF;
+    }
+    if (length == 0) {
+        return 0; /* a zero-length read is a successful no-op */
+    }
+
+    switch (descriptor->kind) {
+        case FD_CONSOLE_IN:
+            return console_input_read(buffer, length);
+        case FD_PIPE_READ:
+            return pipe_read(descriptor->pipe, buffer, length);
+        case FD_FILE:
+            break;
+        case FD_DIRECTORY:
+            return -ECHOS_EISDIR;
+        default:
+            return -ECHOS_EBADF;
+    }
+
+    size_t bytes_read = 0;
+    if (!vfs_read(&descriptor->node, descriptor->offset, buffer,
+                  (size_t)length, &bytes_read)) {
+        return -ECHOS_EIO;
+    }
+    descriptor->offset += bytes_read;
+    return (int64_t)bytes_read; /* 0 means end of file */
+}
+
+int64_t fd_write(struct file_descriptor *descriptor, const void *buffer,
+                 uint64_t length) {
+    if (descriptor == NULL || buffer == NULL) {
+        return -ECHOS_EBADF;
+    }
+    if (length == 0) {
+        return 0;
+    }
+
+    switch (descriptor->kind) {
+        case FD_CONSOLE_OUT: {
+            /*
+             * The console writes text, so the copy stops at the first NUL
+             * inside the range and the return value is what actually reached
+             * the console -- never a count of bytes that were dropped.
+             */
+            const char *source = buffer;
+            uint64_t written = 0;
+            while (written < length && source[written] != '\0') {
+                written++;
+            }
+            if (written != 0) {
+                char chunk[length + 1];
+                for (uint64_t i = 0; i < written; i++) {
+                    chunk[i] = source[i];
+                }
+                chunk[written] = '\0';
+                kprintf("%s", chunk);
+            }
+            return (int64_t)written;
+        }
+        case FD_PIPE_WRITE:
+            return pipe_write(descriptor->pipe, buffer, length);
+        default:
+            return -ECHOS_EBADF;
+    }
+}
+
+bool fd_readdir(struct file_descriptor *descriptor, struct vfs_dirent *entry) {
+    if (descriptor == NULL || entry == NULL ||
+        descriptor->kind != FD_DIRECTORY) {
+        return false;
+    }
+    if (!vfs_readdir(&descriptor->node, descriptor->dir_index, entry)) {
+        return false;
+    }
+    descriptor->dir_index++;
+    return true;
+}
+
+bool fd_readable(const struct file_descriptor *descriptor) {
+    return descriptor != NULL &&
+           (descriptor->kind == FD_CONSOLE_IN ||
+            descriptor->kind == FD_PIPE_READ || descriptor->kind == FD_FILE ||
+            descriptor->kind == FD_DIRECTORY);
+}
+
+bool fd_writable(const struct file_descriptor *descriptor) {
+    return descriptor != NULL && (descriptor->kind == FD_CONSOLE_OUT ||
+                                  descriptor->kind == FD_PIPE_WRITE);
+}
+
+uint64_t fd_open_count(const struct fd_table *table) {
+    return (table != NULL) ? table->open_count : 0;
+}

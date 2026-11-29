@@ -1,0 +1,762 @@
+/*
+ * EchOS — system call dispatcher.
+ *
+ * Everything here runs with interrupts disabled, on the calling thread's
+ * kernel stack, with CR3 still holding that thread's address space. That last
+ * point is what makes copy-in/copy-out a plain read and write: the user pages a
+ * syscall names are mapped in the space the kernel is already running on, and
+ * nothing can change the tables while the gate is open.
+ *
+ * Nothing from ring 3 is trusted. A pointer is validated page by page against
+ * the caller's own page tables before a byte of it is touched, lengths are
+ * bounded before they are used, file descriptors are only ever looked up in the
+ * caller's own table, and error returns are -errno, never a fabricated success.
+ *
+ * The kernel's answer to a bad argument is a negative return, not a panic: a
+ * program passing a wild pointer is a program's problem. A panic is reserved
+ * for the cases that mean the kernel itself is inconsistent -- a syscall
+ * arriving from ring 0, a thread without a space, or an address space that is
+ * not the one in CR3.
+ */
+
+#include <echos/syscall.h>
+#include <echos/process.h>
+#include <echos/fd.h>
+#include <echos/thread.h>
+#include <echos/scheduler.h>
+#include <echos/vmm.h>
+#include <echos/vfs.h>
+#include <echos/pit.h>
+#include <echos/pmm.h>
+#include <echos/heap.h>
+#include <echos/console.h>
+#include <echos/pipe.h>
+#include <echos/kprintf.h>
+#include <echos/panic.h>
+#include <echos/abi.h>
+#include <echos/types.h>
+
+#define PAGE VMM_PAGE_SIZE
+#define UINT64_LIMIT 0xFFFFFFFFFFFFFFFFULL
+
+static uint64_t syscalls;
+static uint64_t syscall_writes;
+static uint64_t syscall_reads;
+static uint64_t syscall_opens;
+static uint64_t syscall_closes;
+static uint64_t syscall_exits;
+static uint64_t syscall_getpid;
+static uint64_t syscall_getticks;
+static uint64_t syscall_rejects;
+static uint64_t syscall_forks;
+static uint64_t syscall_execs;
+static uint64_t syscall_waits;
+static uint64_t syscall_pipes;
+static uint64_t syscall_sleeps;
+
+/*
+ * SYS_READ copies through this bounce buffer so that the VFS never writes
+ * straight into user memory. Safe as a single static buffer: `int 0x80` is an
+ * interrupt gate, so there is exactly one syscall in flight on this CPU and no
+ * preemption is possible while it runs.
+ */
+
+
+/*
+ * A user pointer is only usable when the whole range is below the user limit
+ * and mapped by the caller's own page tables. `address == 0` is rejected
+ * explicitly: no process has page zero, so accepting it would only hide a bug.
+ */
+static bool user_range(uint64_t space, uint64_t address, uint64_t length) {
+    if (address == 0 || length == 0) {
+        return false;
+    }
+    if (address > UINT64_LIMIT - length) {
+        return false; /* the range wraps */
+    }
+    return vmm_space_user_range(space, address, length);
+}
+
+/*
+ * Copy a NUL-terminated string out of user memory, one page at a time, with a
+ * hard capacity. Returns the length (excluding the terminator) or -errno.
+ * A string that runs past `capacity` is refused rather than truncated.
+ */
+static int64_t copy_user_string(uint64_t space, uint64_t address, char *target,
+                                uint64_t capacity) {
+    uint64_t done = 0;
+    while (done < capacity) {
+        uint64_t at = address + done;
+        if (at < address) {
+            return -ECHOS_EFAULT;
+        }
+        uint64_t page_left = PAGE - (at & (PAGE - 1));
+        uint64_t chunk = capacity - done;
+        if (chunk > page_left) {
+            chunk = page_left;
+        }
+        if (!user_range(space, at, chunk)) {
+            return -ECHOS_EFAULT;
+        }
+        const char *source = (const char *)(uintptr_t)at;
+        for (uint64_t i = 0; i < chunk; i++) {
+            target[done] = source[i];
+            if (source[i] == '\0') {
+                return (int64_t)done;
+            }
+            done++;
+        }
+    }
+    return -ECHOS_EINVAL; /* no terminator within the limit */
+}
+
+/* ------------------------------------------------------------------------- */
+/* Individual calls                                                          */
+/* ------------------------------------------------------------------------- */
+
+static int64_t sys_write(uint64_t space, struct process *process, uint64_t fd,
+                         uint64_t buffer, uint64_t length) {
+    if (fd >= ECHOS_FD_MAX) {
+        return -ECHOS_EBADF;
+    }
+    struct file_descriptor *descriptor =
+        fd_lookup(process_fd_table(process), (int64_t)fd);
+    if (descriptor == NULL) {
+        return -ECHOS_EBADF;
+    }
+    if (!fd_writable(descriptor)) {
+        /* Files are read-only and stdin is not writable. */
+        return -ECHOS_EBADF;
+    }
+    if (length == 0) {
+        return 0;
+    }
+    if (length > SYS_WRITE_MAX) {
+        return -ECHOS_EINVAL;
+    }
+    if (!user_range(space, buffer, length)) {
+        return -ECHOS_EFAULT;
+    }
+
+    /*
+     * Copied into the process's own bounce buffer first, so the fd layer never
+     * touches user memory directly and a blocking pipe write cannot let
+     * another process overwrite the bytes. A console write stops at a NUL; a
+     * pipe write is binary and may block when the buffer is full.
+     */
+    uint8_t *copy = process_io_buffer(process);
+    const uint8_t *source = (const uint8_t *)(uintptr_t)buffer;
+    for (uint64_t i = 0; i < length; i++) {
+        copy[i] = source[i];
+    }
+    return fd_write(descriptor, copy, length);
+}
+
+static int64_t sys_read(uint64_t space, struct process *process, uint64_t fd,
+                        uint64_t buffer, uint64_t length) {
+    if (fd >= ECHOS_FD_MAX) {
+        return -ECHOS_EBADF;
+    }
+    struct file_descriptor *descriptor =
+        fd_lookup(process_fd_table(process), (int64_t)fd);
+    if (descriptor == NULL) {
+        return -ECHOS_EBADF;
+    }
+    if (length == 0) {
+        return 0; /* a zero-length read is a successful no-op */
+    }
+    if (length > SYS_READ_MAX) {
+        return -ECHOS_EINVAL;
+    }
+    if (!user_range(space, buffer, length)) {
+        return -ECHOS_EFAULT;
+    }
+
+    uint8_t *bounce = process_io_buffer(process);
+    int64_t got = fd_read(descriptor, bounce, length);
+    if (got <= 0) {
+        return got; /* an error, or end of file */
+    }
+
+    uint8_t *target = (uint8_t *)(uintptr_t)buffer;
+    for (int64_t i = 0; i < got; i++) {
+        target[i] = bounce[i];
+    }
+    return got;
+}
+
+static int64_t sys_open(uint64_t space, struct process *process, uint64_t path,
+                        uint64_t flags) {
+    if (flags != O_RDONLY) {
+        /* The FAT32 driver is read-only; refusing is the documented answer. */
+        return -ECHOS_ENOTSUP;
+    }
+
+    char copy[SYS_PATH_MAX];
+    int64_t length = copy_user_string(space, path, copy, sizeof(copy));
+    if (length < 0) {
+        return length;
+    }
+    if (length == 0 || copy[0] != '/') {
+        return -ECHOS_EINVAL; /* only absolute paths are resolvable */
+    }
+
+    struct vfs_node node;
+    if (!vfs_lookup(copy, &node)) {
+        return -ECHOS_ENOENT;
+    }
+    if (node.type != VFS_NODE_FILE) {
+        return -ECHOS_EISDIR;
+    }
+    return fd_open(process_fd_table(process), &node);
+}
+
+static int64_t sys_close(struct process *process, uint64_t fd) {
+    if (fd >= ECHOS_FD_MAX) {
+        return -ECHOS_EBADF;
+    }
+    return fd_close(process_fd_table(process), (int64_t)fd);
+}
+
+/* Copy a kernel structure back out to a validated user buffer. */
+static bool copy_to_user(uint64_t space, uint64_t address, const void *data,
+                         uint64_t length) {
+    if (!user_range(space, address, length)) {
+        return false;
+    }
+    uint8_t *target = (uint8_t *)(uintptr_t)address;
+    const uint8_t *source = data;
+    for (uint64_t i = 0; i < length; i++) {
+        target[i] = source[i];
+    }
+    return true;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Milestone 9: process lifecycle, IPC, input, directories                   */
+/* ------------------------------------------------------------------------- */
+
+static int64_t sys_fork(struct process *process,
+                        const struct interrupt_frame *frame) {
+    struct user_regs regs = {
+        .rax = frame->rax,
+        .rbx = frame->rbx,
+        .rcx = frame->rcx,
+        .rdx = frame->rdx,
+        .rsi = frame->rsi,
+        .rdi = frame->rdi,
+        .rbp = frame->rbp,
+        .rsp = frame->rsp,
+        .r8 = frame->r8,
+        .r9 = frame->r9,
+        .r10 = frame->r10,
+        .r11 = frame->r11,
+        .r12 = frame->r12,
+        .r13 = frame->r13,
+        .r14 = frame->r14,
+        .r15 = frame->r15,
+        .rip = frame->rip,
+        .rflags = frame->rflags,
+    };
+    /* The child resumes at the instruction after int 0x80 with rax = 0. */
+    regs.rax = 0;
+
+    int64_t pid = process_fork(process, &regs);
+    if (pid > 0) {
+        syscall_forks++;
+    }
+    return pid;
+}
+
+static int64_t sys_exec(uint64_t space, struct process *process, uint64_t path,
+                        uint64_t argv_ptr) {
+    char path_copy[SYS_PATH_MAX];
+    int64_t length = copy_user_string(space, path, path_copy, sizeof(path_copy));
+    if (length < 0) {
+        return length;
+    }
+    if (length == 0 || path_copy[0] != '/') {
+        return -ECHOS_EINVAL; /* exec paths are absolute */
+    }
+
+    /*
+     * argv: a NULL-terminated array of user pointers. The array and every
+     * string in it are validated and copied before the loader sees anything,
+     * so a bad pointer cannot leave a half-built image behind.
+     */
+    static char strings[SYS_ARG_MAX][PROCESS_STRING_MAX];
+    const char *argv[SYS_ARG_MAX];
+    uint32_t argc = 0;
+
+    if (argv_ptr != 0) {
+        if (!user_range(space, argv_ptr, sizeof(uint64_t))) {
+            return -ECHOS_EFAULT;
+        }
+        for (uint32_t i = 0; i < SYS_ARG_MAX; i++) {
+            uint64_t slot = argv_ptr + (uint64_t)i * sizeof(uint64_t);
+            if (!user_range(space, slot, sizeof(uint64_t))) {
+                return -ECHOS_EFAULT;
+            }
+            uint64_t pointer = *(const uint64_t *)(uintptr_t)slot;
+            if (pointer == 0) {
+                break;
+            }
+            int64_t copied = copy_user_string(space, pointer, strings[i],
+                                              PROCESS_STRING_MAX);
+            if (copied < 0) {
+                return copied;
+            }
+            argv[i] = strings[i];
+            argc++;
+            if (i + 1 == SYS_ARG_MAX) {
+                /* No terminator inside the array: refuse rather than guess. */
+                return -ECHOS_E2BIG;
+            }
+        }
+    }
+    if (argc == 0) {
+        /* execv requires at least argv[0]. */
+        argv[0] = path_copy;
+        argc = 1;
+    }
+
+    enum process_error error = PROCESS_OK;
+    enum elf_status elf = ELF_OK;
+    if (!process_exec(process, path_copy, argv, argc, &error, &elf)) {
+        syscall_rejects++;
+        kprintf("Syscall     : exec \"%s\" refused (%d, %s)\n", path_copy,
+                (int)error, elf_status_name(elf));
+        switch (error) {
+            case PROCESS_ERR_NOT_FOUND: return -ECHOS_ENOENT;
+            case PROCESS_ERR_NOT_FILE: return -ECHOS_EISDIR;
+            case PROCESS_ERR_ELF: return -ECHOS_ENOEXEC;
+            case PROCESS_ERR_STACK: return -ECHOS_E2BIG;
+            case PROCESS_ERR_MEMORY: return -ECHOS_ENOMEM;
+            case PROCESS_ERR_NO_SLOT: return -ECHOS_EAGAIN;
+            case PROCESS_ERR_ARGUMENT: return -ECHOS_EINVAL;
+            case PROCESS_OK: break;
+        }
+        return -ECHOS_EINVAL;
+    }
+    /* process_exec() committed: this line is unreachable. */
+    syscall_execs++;
+    return 0;
+}
+
+static int64_t sys_wait(uint64_t space, struct process *process, int64_t pid,
+                        uint64_t status_ptr) {
+    if (status_ptr != 0 && !user_range(space, status_ptr, sizeof(uint64_t))) {
+        return -ECHOS_EFAULT;
+    }
+
+    uint64_t status = 0;
+    int64_t collected = process_wait(process, pid, &status);
+    if (collected < 0) {
+        return collected;
+    }
+    syscall_waits++;
+    if (status_ptr != 0) {
+        if (!copy_to_user(space, status_ptr, &status, sizeof(status))) {
+            /* The child is already collected; report the bad pointer. */
+            return -ECHOS_EFAULT;
+        }
+    }
+    return collected;
+}
+
+static int64_t sys_pipe(uint64_t space, struct process *process,
+                        uint64_t fds_ptr) {
+    if (!user_range(space, fds_ptr, 2 * sizeof(int32_t))) {
+        return -ECHOS_EFAULT;
+    }
+    int fds[2] = {-1, -1};
+    int result = fd_pipe(process_fd_table(process), fds);
+    if (result < 0) {
+        return result;
+    }
+    int32_t out[2] = {(int32_t)fds[0], (int32_t)fds[1]};
+    if (!copy_to_user(space, fds_ptr, out, sizeof(out))) {
+        /* Roll the descriptors back so a failed copy cannot leak the pipe. */
+        fd_close(process_fd_table(process), fds[0]);
+        fd_close(process_fd_table(process), fds[1]);
+        return -ECHOS_EFAULT;
+    }
+    syscall_pipes++;
+    return 0;
+}
+
+static int64_t sys_getinfo(uint64_t space, uint64_t index, uint64_t out_ptr) {
+    if (!user_range(space, out_ptr, sizeof(struct echos_procinfo))) {
+        return -ECHOS_EFAULT;
+    }
+    if (index > PROCESS_MAX) {
+        return 0; /* past the end of the table: same answer as "no more" */
+    }
+
+    struct process_info info;
+    if (!process_info_get((uint32_t)index, &info)) {
+        return 0;
+    }
+    struct echos_procinfo copy;
+    copy.pid = info.pid;
+    copy.ppid = info.ppid;
+    copy.state = info.state;
+    copy.pad0 = 0;
+    copy.exit_status = info.exit_status;
+    copy.ticks = info.ticks;
+    for (uint32_t i = 0; i < sizeof(copy.name); i++) {
+        copy.name[i] = (i < PROCESS_NAME_MAX) ? info.name[i] : '\0';
+    }
+    if (!copy_to_user(space, out_ptr, &copy, sizeof(copy))) {
+        return -ECHOS_EFAULT;
+    }
+    return 1;
+}
+
+static int64_t sys_opendir(uint64_t space, struct process *process,
+                           uint64_t path) {
+    char copy[SYS_PATH_MAX];
+    int64_t length = copy_user_string(space, path, copy, sizeof(copy));
+    if (length < 0) {
+        return length;
+    }
+    if (length == 0 || copy[0] != '/') {
+        return -ECHOS_EINVAL;
+    }
+
+    struct vfs_node node;
+    if (!vfs_lookup(copy, &node)) {
+        return -ECHOS_ENOENT;
+    }
+    if (node.type != VFS_NODE_DIRECTORY) {
+        return -ECHOS_ENOTDIR;
+    }
+    return fd_opendir(process_fd_table(process), &node);
+}
+
+static int64_t sys_readdir(uint64_t space, struct process *process, uint64_t fd,
+                           uint64_t entry_ptr) {
+    if (!user_range(space, entry_ptr, sizeof(struct echos_dirent))) {
+        return -ECHOS_EFAULT;
+    }
+    if (fd >= ECHOS_FD_MAX) {
+        return -ECHOS_EBADF;
+    }
+    struct file_descriptor *descriptor =
+        fd_lookup(process_fd_table(process), (int64_t)fd);
+    if (descriptor == NULL) {
+        return -ECHOS_EBADF;
+    }
+    if (descriptor->kind != FD_DIRECTORY) {
+        return -ECHOS_ENOTDIR;
+    }
+
+    struct vfs_dirent entry;
+    if (!fd_readdir(descriptor, &entry)) {
+        return 0; /* end of directory */
+    }
+
+    struct echos_dirent copy;
+    for (uint32_t i = 0; i < ECHOS_DIRENT_NAME_MAX; i++) {
+        copy.name[i] = (i < VFS_NAME_MAX) ? entry.name[i] : '\0';
+    }
+    copy.name[ECHOS_DIRENT_NAME_MAX - 1] = '\0';
+    copy.type = (entry.type == VFS_NODE_DIRECTORY) ? ECHOS_DIRENT_DIRECTORY
+                                                   : ECHOS_DIRENT_FILE;
+    copy.pad0 = 0;
+    copy.size = entry.size;
+    if (!copy_to_user(space, entry_ptr, &copy, sizeof(copy))) {
+        return -ECHOS_EFAULT;
+    }
+    return 1;
+}
+
+static int64_t sys_meminfo(uint64_t space, uint64_t out_ptr) {
+    if (!user_range(space, out_ptr, sizeof(struct echos_meminfo))) {
+        return -ECHOS_EFAULT;
+    }
+    struct echos_meminfo info;
+    info.frames_total = pmm_total_frames();
+    info.frames_free = pmm_free_frame_count();
+    info.user_frames = vmm_user_frame_count();
+    info.user_spaces = vmm_user_space_count();
+    info.heap_used = heap_used_bytes();
+    info.heap_free = heap_free_bytes();
+    info.tick_hz = timer_frequency();
+    info.processes = process_count();
+    info.threads = thread_count();
+    if (!copy_to_user(space, out_ptr, &info, sizeof(info))) {
+        return -ECHOS_EFAULT;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Dispatcher                                                                */
+/* ------------------------------------------------------------------------- */
+
+void syscall_init(void) {
+    syscalls = 0;
+    syscall_writes = 0;
+    syscall_reads = 0;
+    syscall_opens = 0;
+    syscall_closes = 0;
+    syscall_exits = 0;
+    syscall_getpid = 0;
+    syscall_getticks = 0;
+    syscall_rejects = 0;
+    syscall_forks = 0;
+    syscall_execs = 0;
+    syscall_waits = 0;
+    syscall_pipes = 0;
+    syscall_sleeps = 0;
+}
+
+void syscall_dispatch(struct interrupt_frame *frame) {
+    /*
+     * Vector 0x80 is ring 3's only door into the kernel. A frame claiming CPL 0
+     * means the kernel called itself through the user ABI, which would skip
+     * every check below, so refuse to guess what was intended.
+     */
+    if ((frame->cs & 3) == 0) {
+        panic("syscall entered from kernel mode");
+    }
+
+    struct thread *self = thread_current();
+    if (self == NULL || self->space == 0) {
+        panic("syscall from a thread without an address space");
+    }
+    /*
+     * The pointer checks validate against `self->space` and the copies then
+     * happen through whatever CR3 holds. Those must be the same space, or a
+     * validated pointer could name a different frame by the time it is read.
+     */
+    if (self->space != vmm_current_space()) {
+        panic("syscall: the thread's space is not the loaded CR3");
+    }
+
+    struct process *process = process_current();
+    if (process == NULL) {
+        panic("syscall from a thread that is not a process");
+    }
+
+    uint64_t space = self->space;
+    const char *name = process_name(process);
+    int64_t result = -ECHOS_ENOSYS;
+
+    syscalls++;
+
+    switch (frame->rax) {
+        case SYS_EXIT:
+            syscall_exits++;
+            /*
+             * The elapsed tick count is what shows the process really lived in
+             * ring 3 across several timer ticks rather than finishing inside
+             * one time slice.
+             */
+            process_exit(process, frame->rdi);
+            kprintf("User exit   : thread \"%s\" exited with code %llu after "
+                    "%llu ticks\n",
+                    name, frame->rdi, process_elapsed_ticks(process));
+            /*
+             * Never returns: the thread is dead and its frame is abandoned on
+             * a stack that is freed once another thread reaps it. The address
+             * space goes with process_release(), from the reap path.
+             */
+            thread_exit();
+            return;
+
+        case SYS_WRITE:
+            result = sys_write(space, process, frame->rdi, frame->rsi,
+                               frame->rdx);
+            if (result < 0) {
+                syscall_rejects++;
+                kprintf("Syscall     : thread \"%s\" write: fd %llu, buffer %p, "
+                        "%llu bytes refused (%lld)\n",
+                        name, frame->rdi, (void *)(uintptr_t)frame->rsi,
+                        frame->rdx, (long long)result);
+            } else {
+                syscall_writes++;
+            }
+            break;
+
+        case SYS_READ:
+            result = sys_read(space, process, frame->rdi, frame->rsi,
+                              frame->rdx);
+            if (result < 0) {
+                syscall_rejects++;
+                kprintf("Syscall     : thread \"%s\" read: fd %llu, buffer %p, "
+                        "%llu bytes refused (%lld)\n",
+                        name, frame->rdi, (void *)(uintptr_t)frame->rsi,
+                        frame->rdx, (long long)result);
+            } else {
+                syscall_reads++;
+            }
+            break;
+
+        case SYS_OPEN:
+            result = sys_open(space, process, frame->rdi, frame->rsi);
+            if (result < 0) {
+                syscall_rejects++;
+                kprintf("Syscall     : thread \"%s\" open: path %p, flags %llu "
+                        "refused (%lld)\n",
+                        name, (void *)(uintptr_t)frame->rdi, frame->rsi,
+                        (long long)result);
+            } else {
+                syscall_opens++;
+            }
+            break;
+
+        case SYS_CLOSE:
+            result = sys_close(process, frame->rdi);
+            if (result < 0) {
+                syscall_rejects++;
+                kprintf("Syscall     : thread \"%s\" close: fd %llu refused "
+                        "(%lld)\n",
+                        name, frame->rdi, (long long)result);
+            } else {
+                syscall_closes++;
+            }
+            break;
+
+        case SYS_GETTICKS:
+            syscall_getticks++;
+            result = (int64_t)timer_ticks();
+            break;
+
+        case SYS_GETPID:
+            syscall_getpid++;
+            result = (int64_t)process_pid(process);
+            break;
+
+        case SYS_FORK:
+            result = sys_fork(process, frame);
+            break;
+
+        case SYS_EXEC:
+            result = sys_exec(space, process, frame->rdi, frame->rsi);
+            break;
+
+        case SYS_WAIT:
+            result = sys_wait(space, process, (int64_t)frame->rdi, frame->rsi);
+            if (result < 0) {
+                syscall_rejects++;
+            }
+            break;
+
+        case SYS_SLEEP: {
+            uint64_t ticks = frame->rdi;
+            if (ticks > SYS_SLEEP_MAX) {
+                result = -ECHOS_EINVAL;
+                syscall_rejects++;
+                break;
+            }
+            syscall_sleeps++;
+            if (ticks != 0) {
+                process_mark_blocked(process);
+                thread_sleep_ticks(ticks);
+                process_mark_running(process);
+            }
+            result = 0;
+            break;
+        }
+
+        case SYS_YIELD:
+            thread_yield();
+            result = 0;
+            break;
+
+        case SYS_PIPE:
+            result = sys_pipe(space, process, frame->rdi);
+            if (result < 0) {
+                syscall_rejects++;
+            }
+            break;
+
+        case SYS_GETINFO:
+            result = sys_getinfo(space, frame->rdi, frame->rsi);
+            if (result < 0) {
+                syscall_rejects++;
+            }
+            break;
+
+        case SYS_GETPPID:
+            result = (int64_t)process_ppid(process);
+            break;
+
+        case SYS_OPENDIR:
+            result = sys_opendir(space, process, frame->rdi);
+            if (result < 0) {
+                syscall_rejects++;
+            }
+            break;
+
+        case SYS_READDIR:
+            result = sys_readdir(space, process, frame->rdi, frame->rsi);
+            if (result < 0) {
+                syscall_rejects++;
+            }
+            break;
+
+        case SYS_MEMINFO:
+            result = sys_meminfo(space, frame->rdi);
+            if (result < 0) {
+                syscall_rejects++;
+            }
+            break;
+
+        case SYS_CLEAR:
+            console_clear();
+            result = 0;
+            break;
+
+        default:
+            syscall_rejects++;
+            kprintf("Syscall     : thread \"%s\" called unknown syscall %llu\n",
+                    name, frame->rax);
+            result = -ECHOS_ENOSYS;
+            break;
+    }
+
+    frame->rax = (uint64_t)result;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Counters                                                                  */
+/* ------------------------------------------------------------------------- */
+
+uint64_t syscall_count(void) {
+    return syscalls;
+}
+
+uint64_t syscall_write_count(void) {
+    return syscall_writes;
+}
+
+uint64_t syscall_read_count(void) {
+    return syscall_reads;
+}
+
+uint64_t syscall_open_count(void) {
+    return syscall_opens;
+}
+
+uint64_t syscall_close_count(void) {
+    return syscall_closes;
+}
+
+uint64_t syscall_exit_count(void) {
+    return syscall_exits;
+}
+
+uint64_t syscall_getpid_count(void) {
+    return syscall_getpid;
+}
+
+uint64_t syscall_getticks_count(void) {
+    return syscall_getticks;
+}
+
+uint64_t syscall_reject_count(void) {
+    return syscall_rejects;
+}

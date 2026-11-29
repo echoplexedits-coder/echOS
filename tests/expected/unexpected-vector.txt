@@ -1,0 +1,8 @@
+# Unexpected-vector self-test: `int $48` enters a vector that no device is
+# routed to. It must be reported as that vector and panic — not counted as an
+# APIC spurious interrupt and silently swallowed.
+SELFTEST    : raising unexpected vector 48
+Unexpected interrupt vector 48
+unexpected interrupt
+*** KERNEL PANIC ***
+System halted. Reset the machine to boot again.
