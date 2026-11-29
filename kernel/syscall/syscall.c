@@ -29,6 +29,7 @@
 #include <echos/pit.h>
 #include <echos/pmm.h>
 #include <echos/heap.h>
+#include <echos/clock.h>
 #include <echos/console.h>
 #include <echos/pipe.h>
 #include <echos/kprintf.h>
@@ -67,6 +68,11 @@ static uint64_t syscall_sleeps;
  * and mapped by the caller's own page tables. `address == 0` is rejected
  * explicitly: no process has page zero, so accepting it would only hide a bug.
  */
+static bool user_prepare_write(uint64_t space, uint64_t address,
+                               uint64_t length);
+static bool user_prepare_read(uint64_t space, uint64_t address,
+                              uint64_t length);
+
 static bool user_range(uint64_t space, uint64_t address, uint64_t length) {
     if (address == 0 || length == 0) {
         return false;
@@ -95,7 +101,8 @@ static int64_t copy_user_string(uint64_t space, uint64_t address, char *target,
         if (chunk > page_left) {
             chunk = page_left;
         }
-        if (!user_range(space, at, chunk)) {
+        /* The string may live in a lazy page; load it in on demand first. */
+        if (!user_prepare_read(space, at, chunk)) {
             return -ECHOS_EFAULT;
         }
         const char *source = (const char *)(uintptr_t)at;
@@ -134,7 +141,11 @@ static int64_t sys_write(uint64_t space, struct process *process, uint64_t fd,
     if (length > SYS_WRITE_MAX) {
         return -ECHOS_EINVAL;
     }
-    if (!user_range(space, buffer, length)) {
+    /*
+     * Reading the source may need a lazy page materialised first; the load
+     * runs in ring 0, where the page fault would not be the process's.
+     */
+    if (!user_prepare_read(space, buffer, length)) {
         return -ECHOS_EFAULT;
     }
 
@@ -168,7 +179,13 @@ static int64_t sys_read(uint64_t space, struct process *process, uint64_t fd,
     if (length > SYS_READ_MAX) {
         return -ECHOS_EINVAL;
     }
-    if (!user_range(space, buffer, length)) {
+    /*
+     * The kernel will store the bytes into the user buffer itself, so a
+     * copy-on-write or lazy page must be resolved while the fault is still
+     * attributable to this process. This has to happen before fd_read()
+     * consumes any input: failing afterwards would lose the bytes.
+     */
+    if (!user_prepare_write(space, buffer, length)) {
         return -ECHOS_EFAULT;
     }
 
@@ -218,14 +235,95 @@ static int64_t sys_close(struct process *process, uint64_t fd) {
     return fd_close(process_fd_table(process), (int64_t)fd);
 }
 
-/* Copy a kernel structure back out to a validated user buffer. */
+/*
+ * A kernel copy into or out of a user buffer runs in ring 0 with CR0.WP set.
+ * Two kinds of page a program legitimately owns are not directly usable there:
+ *
+ *   - copy-on-write pages are read-only in every space that shares them, so a
+ *     kernel store would fault in ring 0 (this is exactly what a shell child
+ *     doing read(2) into a static buffer after fork used to hit);
+ *   - lazy anonymous pages are not mapped at all until first touch, so even a
+ *     kernel load would fault.
+ *
+ * Both must be resolved on the process's behalf before the copy, exactly as a
+ * user-mode access would resolve them through the fault handler. A page the
+ * program itself made read-only with mprotect is different: the kernel must
+ * not override that, so a write into it is refused with EFAULT.
+ */
+static bool user_prepare_write(uint64_t space, uint64_t address,
+                               uint64_t length) {
+    if (!user_range(space, address, length)) {
+        return false;
+    }
+    struct process *process = process_current();
+    uint64_t last = (address + length - 1) & ~(PAGE - 1);
+    for (uint64_t page = address & ~(PAGE - 1);; page += PAGE) {
+        if (vmm_space_is_cow(space, page)) {
+            if (!vmm_space_resolve_cow(space, page)) {
+                return false; /* out of frames: EFAULT is the safe answer */
+            }
+        } else if (vmm_space_translate(space, page) == 0) {
+            /*
+             * A valid lazy region is materialised; anything else is invalid.
+             * Only the process that owns this space can be faulted in, and a
+             * syscall always runs for it.
+             */
+            if (process == NULL || process_space(process) != space ||
+                !process_handle_fault(process, 0x6, page)) {
+                return false;
+            }
+        } else if (!vmm_space_is_writable(space, page)) {
+            return false;
+        }
+        if (page == last) {
+            break;
+        }
+    }
+    return true;
+}
+
+static bool user_prepare_read(uint64_t space, uint64_t address,
+                              uint64_t length) {
+    if (!user_range(space, address, length)) {
+        return false;
+    }
+    struct process *process = process_current();
+    uint64_t last = (address + length - 1) & ~(PAGE - 1);
+    for (uint64_t page = address & ~(PAGE - 1);; page += PAGE) {
+        if (vmm_space_translate(space, page) == 0) {
+            if (process == NULL || process_space(process) != space ||
+                !process_handle_fault(process, 0x4, page)) {
+                return false;
+            }
+        }
+        if (page == last) {
+            break;
+        }
+    }
+    return true;
+}
+
 static bool copy_to_user(uint64_t space, uint64_t address, const void *data,
                          uint64_t length) {
-    if (!user_range(space, address, length)) {
+    if (!user_prepare_write(space, address, length)) {
         return false;
     }
     uint8_t *target = (uint8_t *)(uintptr_t)address;
     const uint8_t *source = data;
+    for (uint64_t i = 0; i < length; i++) {
+        target[i] = source[i];
+    }
+    return true;
+}
+
+/* Copy a validated user buffer into a kernel structure. */
+static bool copy_from_user(uint64_t space, uint64_t address, void *data,
+                           uint64_t length) {
+    if (!user_prepare_read(space, address, length)) {
+        return false;
+    }
+    const uint8_t *source = (const uint8_t *)(uintptr_t)address;
+    uint8_t *target = data;
     for (uint64_t i = 0; i < length; i++) {
         target[i] = source[i];
     }
@@ -289,12 +387,13 @@ static int64_t sys_exec(uint64_t space, struct process *process, uint64_t path,
     uint32_t argc = 0;
 
     if (argv_ptr != 0) {
-        if (!user_range(space, argv_ptr, sizeof(uint64_t))) {
+        if (!user_prepare_read(space, argv_ptr, sizeof(uint64_t))) {
             return -ECHOS_EFAULT;
         }
         for (uint32_t i = 0; i < SYS_ARG_MAX; i++) {
             uint64_t slot = argv_ptr + (uint64_t)i * sizeof(uint64_t);
-            if (!user_range(space, slot, sizeof(uint64_t))) {
+            /* A lazy argv array is materialised page by page as we walk it. */
+            if (!user_prepare_read(space, slot, sizeof(uint64_t))) {
                 return -ECHOS_EFAULT;
             }
             uint64_t pointer = *(const uint64_t *)(uintptr_t)slot;
@@ -485,6 +584,287 @@ static int64_t sys_meminfo(uint64_t space, uint64_t out_ptr) {
     info.tick_hz = timer_frequency();
     info.processes = process_count();
     info.threads = thread_count();
+    if (!copy_to_user(space, out_ptr, &info, sizeof(info))) {
+        return -ECHOS_EFAULT;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Milestone 11: memory mappings, stat, time, process groups, priorities     */
+/* ------------------------------------------------------------------------- */
+
+/* Translate ECHOS_PROT_* into page-table permission bits. */
+static uint64_t vmm_prot(uint64_t prot) {
+    uint64_t flags = 0;
+    if ((prot & ECHOS_PROT_WRITE) != 0) {
+        flags |= VMM_WRITABLE;
+    }
+    if ((prot & ECHOS_PROT_EXEC) == 0) {
+        flags |= VMM_NO_EXECUTE;
+    }
+    return flags;
+}
+
+static int64_t sys_mmap(struct process *process, uint64_t address,
+                        uint64_t length, uint64_t prot, uint64_t flags) {
+    /*
+     * Only anonymous private mappings are backed by real functionality. A
+     * file-backed mapping would need a page cache the VFS does not have, and a
+     * shared mapping would need a lifetime story no current object provides;
+     * both are refused explicitly rather than approximated.
+     */
+    if ((flags & ~(uint64_t)ECHOS_MAP_SUPPORTED) != 0) {
+        return -ECHOS_ENOTSUP;
+    }
+    if ((flags & (ECHOS_MAP_PRIVATE | ECHOS_MAP_ANONYMOUS)) !=
+        (ECHOS_MAP_PRIVATE | ECHOS_MAP_ANONYMOUS)) {
+        return -ECHOS_EINVAL;
+    }
+    if ((prot & ~(uint64_t)(ECHOS_PROT_READ | ECHOS_PROT_WRITE |
+                            ECHOS_PROT_EXEC)) != 0) {
+        return -ECHOS_EINVAL;
+    }
+    if ((prot & ECHOS_PROT_READ) == 0) {
+        /* x86 page tables cannot forbid reads in user mode, so PROT_NONE and
+         * write-only mappings are refused instead of being handed back as
+         * silently readable memory. */
+        return -ECHOS_ENOTSUP;
+    }
+    if (length == 0) {
+        return -ECHOS_EINVAL;
+    }
+    if ((address & (PAGE - 1)) != 0) {
+        return -ECHOS_EINVAL;
+    }
+
+    uint64_t base = 0;
+    int64_t result = process_map_anon(process, address, length, vmm_prot(prot),
+                                      &base);
+    if (result < 0) {
+        return result;
+    }
+    return (int64_t)base;
+}
+
+static int64_t sys_munmap(struct process *process, uint64_t address,
+                          uint64_t length) {
+    return process_unmap(process, address, length);
+}
+
+static int64_t sys_mprotect(struct process *process, uint64_t address,
+                            uint64_t length, uint64_t prot) {
+    if ((prot & ~(uint64_t)(ECHOS_PROT_READ | ECHOS_PROT_WRITE |
+                            ECHOS_PROT_EXEC)) != 0) {
+        return -ECHOS_EINVAL;
+    }
+    if ((prot & ECHOS_PROT_READ) == 0) {
+        return -ECHOS_ENOTSUP; /* see sys_mmap */
+    }
+    return process_protect(process, address, length, vmm_prot(prot));
+}
+
+static int64_t sys_memstats(uint64_t space, uint64_t out_ptr) {
+    if (!user_range(space, out_ptr, sizeof(struct echos_memstats))) {
+        return -ECHOS_EFAULT;
+    }
+    struct echos_memstats stats;
+    stats.frames_total = pmm_total_frames();
+    stats.frames_free = pmm_free_frame_count();
+    stats.frames_used = pmm_used_frame_count();
+    stats.frames_peak = pmm_peak_used_frames();
+    stats.frames_shared = pmm_shared_frame_count();
+    stats.alloc_calls = pmm_alloc_count();
+    stats.release_calls = pmm_release_count();
+    stats.double_frees = pmm_double_free_count();
+    stats.out_of_memory = pmm_out_of_memory_count();
+    stats.largest_free_run = pmm_largest_free_run();
+    stats.user_frames = vmm_user_frame_count();
+    stats.user_tables = vmm_user_table_count();
+    stats.user_spaces = vmm_user_space_count();
+    stats.page_size = PAGE;
+    stats.tick_hz = timer_frequency();
+    if (!copy_to_user(space, out_ptr, &stats, sizeof(stats))) {
+        return -ECHOS_EFAULT;
+    }
+    return 0;
+}
+
+static void copy_text(char *target, uint64_t size, const char *source) {
+    uint64_t i = 0;
+    for (; i + 1 < size && source[i] != '\0'; i++) {
+        target[i] = source[i];
+    }
+    target[i] = '\0';
+}
+
+static int64_t sys_uname(uint64_t space, uint64_t out_ptr) {
+    if (!user_range(space, out_ptr, sizeof(struct echos_utsname))) {
+        return -ECHOS_EFAULT;
+    }
+    struct echos_utsname name;
+    for (uint64_t i = 0; i < sizeof(name); i++) {
+        ((char *)&name)[i] = '\0';
+    }
+    copy_text(name.sysname, sizeof(name.sysname), "EchOS");
+    copy_text(name.release, sizeof(name.release), "0.1");
+    copy_text(name.version, sizeof(name.version), "Milestone 11");
+    copy_text(name.machine, sizeof(name.machine), "x86_64");
+    if (!copy_to_user(space, out_ptr, &name, sizeof(name))) {
+        return -ECHOS_EFAULT;
+    }
+    return 0;
+}
+
+static int64_t sys_clock_gettime(uint64_t space, uint64_t clock_id,
+                                 uint64_t out_ptr) {
+    if (clock_id != ECHOS_CLOCK_MONOTONIC && clock_id != ECHOS_CLOCK_UPTIME) {
+        return -ECHOS_EINVAL; /* no wall clock exists on this machine */
+    }
+    if (!user_range(space, out_ptr, sizeof(struct echos_timespec))) {
+        return -ECHOS_EFAULT;
+    }
+    uint64_t nanoseconds = clock_monotonic_ns();
+    struct echos_timespec value;
+    value.seconds = (int64_t)(nanoseconds / 1000000000ULL);
+    value.nanoseconds = (int64_t)(nanoseconds % 1000000000ULL);
+    if (!copy_to_user(space, out_ptr, &value, sizeof(value))) {
+        return -ECHOS_EFAULT;
+    }
+    return 0;
+}
+
+static int64_t sys_nanosleep(uint64_t space, struct process *process,
+                             uint64_t request_ptr) {
+    if (!user_range(space, request_ptr, sizeof(struct echos_timespec))) {
+        return -ECHOS_EFAULT;
+    }
+    struct echos_timespec request;
+    if (!copy_from_user(space, request_ptr, &request, sizeof(request))) {
+        return -ECHOS_EFAULT;
+    }
+    if (request.seconds < 0 || request.nanoseconds < 0 ||
+        request.nanoseconds >= 1000000000LL) {
+        return -ECHOS_EINVAL;
+    }
+    uint64_t total_ns = (uint64_t)request.seconds * 1000000000ULL +
+                        (uint64_t)request.nanoseconds;
+    uint64_t tick_ns = 1000000000ULL / timer_frequency();
+    uint64_t ticks = (total_ns + tick_ns - 1) / tick_ns;
+    if (ticks > SYS_SLEEP_MAX) {
+        /* Long sleeps are refused, not shortened: a program that asks for an
+         * hour and gets a second would be silently wrong. */
+        return -ECHOS_EINVAL;
+    }
+    if (ticks != 0) {
+        process_mark_blocked(process);
+        thread_sleep_ticks(ticks);
+        process_mark_running(process);
+    }
+    return 0;
+}
+
+static int64_t sys_getpgrp(struct process *process) {
+    return (int64_t)process_pgid(process);
+}
+
+static int64_t sys_setpgid(struct process *process, uint64_t pid,
+                           uint64_t pgid) {
+    return process_setpgid(process, (int64_t)pid, (int64_t)pgid);
+}
+
+static int64_t sys_getprio(struct process *process) {
+    return (int64_t)process_priority(process);
+}
+
+static int64_t sys_setprio(struct process *process, uint64_t priority) {
+    if (priority > THREAD_PRIORITY_MAX) {
+        return -ECHOS_EINVAL;
+    }
+    process_set_priority(process, (int)priority);
+    return 0;
+}
+
+static int64_t sys_schedstat(uint64_t space, struct process *process,
+                             uint64_t out_ptr) {
+    if (!user_range(space, out_ptr, sizeof(struct echos_schedstat))) {
+        return -ECHOS_EFAULT;
+    }
+    struct scheduler_stats stats;
+    scheduler_get_stats(&stats);
+    struct echos_schedstat copy;
+    copy.switches = stats.switches;
+    copy.preemptions = stats.preemptions;
+    copy.yields = stats.yields;
+    copy.blocks = stats.blocks;
+    copy.wakeups = stats.wakeups;
+    copy.sleeps = stats.sleeps;
+    copy.idle_ticks = stats.idle_ticks;
+    copy.max_ready = stats.max_ready;
+    copy.reaped = stats.reaped;
+    copy.threads = thread_count();
+    copy.live_threads = thread_live_count();
+    copy.priority = (uint64_t)process_priority(process);
+    if (!copy_to_user(space, out_ptr, &copy, sizeof(copy))) {
+        return -ECHOS_EFAULT;
+    }
+    return 0;
+}
+
+static void fill_stat(struct echos_stat *out, enum vfs_node_type type,
+                      uint64_t size) {
+    out->type = (type == VFS_NODE_DIRECTORY) ? ECHOS_STAT_DIRECTORY
+                                             : ECHOS_STAT_FILE;
+    out->pad0 = 0;
+    out->size = size;
+    out->inode = 0; /* the FAT filesystem has no inode numbers to report */
+}
+
+static int64_t sys_fstat(uint64_t space, struct process *process, uint64_t fd,
+                         uint64_t out_ptr) {
+    if (fd >= ECHOS_FD_MAX) {
+        return -ECHOS_EBADF;
+    }
+    if (!user_range(space, out_ptr, sizeof(struct echos_stat))) {
+        return -ECHOS_EFAULT;
+    }
+    struct file_descriptor *descriptor =
+        fd_lookup(process_fd_table(process), (int64_t)fd);
+    if (descriptor == NULL) {
+        return -ECHOS_EBADF;
+    }
+    if (descriptor->kind != FD_FILE && descriptor->kind != FD_DIRECTORY) {
+        return -ECHOS_ENOTSUP; /* pipes and the console have no metadata */
+    }
+
+    struct echos_stat info;
+    fill_stat(&info, descriptor->node.type, descriptor->node.size);
+    if (!copy_to_user(space, out_ptr, &info, sizeof(info))) {
+        return -ECHOS_EFAULT;
+    }
+    return 0;
+}
+
+static int64_t sys_stat(uint64_t space, uint64_t path_ptr,
+                        uint64_t out_ptr) {
+    char path[SYS_PATH_MAX];
+    int64_t length = copy_user_string(space, path_ptr, path, sizeof(path));
+    if (length < 0) {
+        return length;
+    }
+    if (length == 0 || path[0] != '/') {
+        return -ECHOS_EINVAL;
+    }
+    if (!user_range(space, out_ptr, sizeof(struct echos_stat))) {
+        return -ECHOS_EFAULT;
+    }
+
+    struct vfs_node node;
+    if (!vfs_lookup(path, &node)) {
+        return -ECHOS_ENOENT;
+    }
+    struct echos_stat info;
+    fill_stat(&info, node.type, node.size);
     if (!copy_to_user(space, out_ptr, &info, sizeof(info))) {
         return -ECHOS_EFAULT;
     }
@@ -708,6 +1088,63 @@ void syscall_dispatch(struct interrupt_frame *frame) {
         case SYS_CLEAR:
             console_clear();
             result = 0;
+            break;
+
+        case SYS_MMAP:
+            result = sys_mmap(process, frame->rdi, frame->rsi, frame->rdx,
+                              frame->r10);
+            break;
+
+        case SYS_MUNMAP:
+            result = sys_munmap(process, frame->rdi, frame->rsi);
+            break;
+
+        case SYS_MPROTECT:
+            result = sys_mprotect(process, frame->rdi, frame->rsi, frame->rdx);
+            break;
+
+        case SYS_MEMSTATS:
+            result = sys_memstats(space, frame->rdi);
+            break;
+
+        case SYS_UNAME:
+            result = sys_uname(space, frame->rdi);
+            break;
+
+        case SYS_CLOCKGETTIME:
+            result = sys_clock_gettime(space, frame->rdi, frame->rsi);
+            break;
+
+        case SYS_NANOSLEEP:
+            result = sys_nanosleep(space, process, frame->rdi);
+            break;
+
+        case SYS_GETPGRP:
+            result = sys_getpgrp(process);
+            break;
+
+        case SYS_SETPGID:
+            result = sys_setpgid(process, frame->rdi, frame->rsi);
+            break;
+
+        case SYS_GETPRIO:
+            result = sys_getprio(process);
+            break;
+
+        case SYS_SETPRIO:
+            result = sys_setprio(process, frame->rdi);
+            break;
+
+        case SYS_SCHEDSTAT:
+            result = sys_schedstat(space, process, frame->rdi);
+            break;
+
+        case SYS_FSTAT:
+            result = sys_fstat(space, process, frame->rdi, frame->rsi);
+            break;
+
+        case SYS_STAT:
+            result = sys_stat(space, frame->rdi, frame->rsi);
             break;
 
         default:

@@ -49,6 +49,10 @@
 #include <echos/vfs.h>
 #include <echos/console_input.h>
 #include <echos/pipe.h>
+#include <echos/fpu.h>
+#include <echos/clock.h>
+#include <echos/sync.h>
+#include <echos/atomic.h>
 
 #define ECHOS_NAME    "EchOS"
 #define ECHOS_VERSION "0.1"
@@ -1060,6 +1064,373 @@ static void lifecycle_churn_demo(uint64_t heap_baseline) {
             (unsigned)LIFECYCLE_CHURN_RUNS, created);
 }
 
+/* ------------------------------------------------------------------------- */
+/* Milestone 11: allocator, copy-on-write, priorities, synchronization,      */
+/* floating point and the new user-space memory interface                    */
+/* ------------------------------------------------------------------------- */
+
+static void m11_pmm_demo(void) {
+    uint64_t free_before = pmm_free_frame_count();
+    uint64_t shared_before = pmm_shared_frame_count();
+
+    uint64_t frame = pmm_alloc_frame();
+    if (frame == 0) {
+        panic("m11: the allocator could not hand out one frame");
+    }
+    if (pmm_frame_refcount(frame) != 1) {
+        panic("m11: a fresh frame does not start at reference count 1");
+    }
+
+    if (!pmm_frame_retain(frame) || pmm_frame_refcount(frame) != 2) {
+        panic("m11: retaining a frame did not raise its reference count");
+    }
+    if (pmm_free_frame_count() != free_before - 1) {
+        panic("m11: a shared frame was counted as free");
+    }
+    if (pmm_shared_frame_count() != shared_before + 1) {
+        panic("m11: the shared-frame counter did not follow a retain");
+    }
+
+    pmm_free_frame(frame);
+    if (pmm_frame_refcount(frame) != 1) {
+        panic("m11: dropping one reference freed a shared frame");
+    }
+    pmm_free_frame(frame);
+    if (pmm_frame_refcount(frame) != 0 ||
+        pmm_free_frame_count() != free_before) {
+        panic("m11: the last release did not return the frame");
+    }
+    if (pmm_frame_retain(frame)) {
+        panic("m11: a free frame accepted a new reference");
+    }
+
+    uint64_t audited_free = 0;
+    uint64_t audited_used = 0;
+    uint64_t audited_shared = 0;
+    if (!pmm_audit(&audited_free, &audited_used, &audited_shared)) {
+        panic("m11: the frame bitmap and the allocator counters disagree");
+    }
+    if (audited_free != pmm_free_frame_count() ||
+        audited_used != pmm_used_frame_count()) {
+        panic("m11: the audited frame totals do not match the counters");
+    }
+
+    kprintf("PMM audit   : %llu frames free, %llu used, %llu shared, "
+            "refcount 1->2->1->0 verified, 0 double frees\n",
+            audited_free, audited_used, audited_shared);
+}
+
+static void m11_vmm_demo(void) {
+    const uint64_t virtual = 0x0000000020000000ULL;
+    const uint64_t pattern = 0x4543484F53434F57ULL; /* "ECHOSCOW" */
+
+    /*
+     * Baseline before anything is created: the two PML4 roots, the page-table
+     * frames the mapping and the clone need, the data frame and its private
+     * copy must all be back in the allocator by the end.
+     */
+    uint64_t free_before = pmm_free_frame_count();
+
+    uint64_t parent = vmm_create_space();
+    uint64_t child = vmm_create_space();
+    if (parent == 0 || child == 0) {
+        panic("m11: could not create the copy-on-write test spaces");
+    }
+    uint64_t frame = pmm_alloc_frame();
+    if (frame == 0) {
+        panic("m11: no frame for the copy-on-write test");
+    }
+    *(volatile uint64_t *)vmm_phys_to_virt(frame) = pattern;
+    if (!vmm_space_map_page(parent, virtual, frame,
+                            VMM_PRESENT | VMM_WRITABLE | VMM_USER)) {
+        panic("m11: mapping the copy-on-write page failed");
+    }
+
+    if (!vmm_space_clone_cow(child, parent)) {
+        panic("m11: the copy-on-write clone failed");
+    }
+    if (pmm_frame_refcount(frame) != 2) {
+        panic("m11: the clone did not retain the shared frame");
+    }
+    if ((vmm_space_page_flags(parent, virtual) & VMM_WRITABLE) != 0 ||
+        (vmm_space_page_flags(child, virtual) & VMM_WRITABLE) != 0) {
+        panic("m11: a shared page stayed writable");
+    }
+    if (!vmm_space_is_cow(parent, virtual) ||
+        !vmm_space_is_cow(child, virtual)) {
+        panic("m11: a shared page is missing its copy-on-write marker");
+    }
+    if (vmm_space_translate(parent, virtual) != frame ||
+        vmm_space_translate(child, virtual) != frame) {
+        panic("m11: the clone did not share the physical frame");
+    }
+
+    if (!vmm_space_resolve_cow(child, virtual)) {
+        panic("m11: resolving a copy-on-write page failed");
+    }
+    uint64_t private_frame = vmm_space_translate(child, virtual);
+    if (private_frame == 0 || private_frame == frame) {
+        panic("m11: the writer did not get a private frame");
+    }
+    if (*(volatile uint64_t *)vmm_phys_to_virt(private_frame) != pattern) {
+        panic("m11: the private copy did not inherit the page contents");
+    }
+    if (pmm_frame_refcount(frame) != 1) {
+        panic("m11: resolving did not drop the shared reference");
+    }
+    *(volatile uint64_t *)vmm_phys_to_virt(private_frame) = 0;
+    if (*(volatile uint64_t *)vmm_phys_to_virt(frame) != pattern) {
+        panic("m11: the private write reached the original frame");
+    }
+
+    if (!vmm_space_unmap_page(parent, virtual)) {
+        panic("m11: unmapping the original page failed");
+    }
+    if (pmm_frame_refcount(frame) != 0) {
+        panic("m11: the unmapped frame still has references");
+    }
+    vmm_space_destroy(parent);
+    vmm_space_destroy(child);
+    if (pmm_free_frame_count() != free_before) {
+        kprintf("m11 debug: free %llu -> %llu, used %llu, user frames %llu, "
+                "tables %llu, spaces %llu\n",
+                free_before, pmm_free_frame_count(), pmm_used_frame_count(),
+                vmm_user_frame_count(), vmm_user_table_count(),
+                vmm_user_space_count());
+        panic("m11: the copy-on-write test leaked a frame");
+    }
+
+    kprintf("VMM COW     : 1 frame shared by 2 spaces, write copied it, "
+            "unmap released it, 0 frames leaked\n");
+}
+
+static volatile int priority_first = -1;
+static volatile uint64_t priority_sequence;
+
+static void priority_worker(void *arg) {
+    int id = (int)(uintptr_t)arg;
+    if (atomic_fetch_add(&priority_sequence, 1) == 0) {
+        priority_first = id;
+    }
+    for (int i = 0; i < 4; i++) {
+        thread_yield();
+    }
+}
+
+/* Wait for every worker created by a test to finish and be reaped. */
+static void m11_wait_threads(const char *what) {
+    while (thread_live_count() > 1) {
+        console_input_poll();
+        __asm__ volatile("hlt");
+        thread_yield();
+    }
+    scheduler_reap_all();
+    if (thread_live_count() != 1) {
+        panic(what);
+    }
+}
+
+static void m11_priority_demo(void) {
+    priority_first = -1;
+    priority_sequence = 0;
+
+    struct thread *low =
+        thread_create_pending("prio-low", priority_worker, (void *)(uintptr_t)1);
+    struct thread *high =
+        thread_create_pending("prio-high", priority_worker, (void *)(uintptr_t)2);
+    if (low == NULL || high == NULL) {
+        panic("m11: could not create the priority test threads");
+    }
+    scheduler_set_priority(low, THREAD_PRIORITY_MIN + 2);
+    scheduler_set_priority(high, THREAD_PRIORITY_MAX - 2);
+    thread_start(low);
+    thread_start(high);
+
+    m11_wait_threads("m11: a priority test thread did not finish");
+    if (priority_first != 2) {
+        panic("m11: the low-priority thread ran before the high-priority one");
+    }
+    kprintf("Scheduler   : priority %d ran before priority %d, ties keep "
+            "round-robin\n",
+            THREAD_PRIORITY_MAX - 2, THREAD_PRIORITY_MIN + 2);
+}
+
+static struct mutex sync_mutex;
+static struct spinlock sync_spinlock;
+static struct semaphore sync_semaphore;
+static struct mutex sync_cv_mutex;
+static struct condvar sync_condvar;
+static volatile uint64_t sync_counter;
+static volatile uint64_t sync_spin_counter;
+static volatile int sync_flag;
+static volatile int sync_semaphore_seen;
+
+static void mutex_worker(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 250; i++) {
+        mutex_lock(&sync_mutex);
+        uint64_t value = sync_counter;
+        for (volatile int spin = 0; spin < 40; spin++) {
+        }
+        sync_counter = value + 1;
+        mutex_unlock(&sync_mutex);
+        thread_yield();
+    }
+}
+
+static void spinlock_worker(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 250; i++) {
+        uint64_t flags = spin_lock_irqsave(&sync_spinlock);
+        sync_spin_counter++;
+        spin_unlock_irqrestore(&sync_spinlock, flags);
+    }
+}
+
+static void semaphore_worker(void *arg) {
+    (void)arg;
+    semaphore_wait(&sync_semaphore);
+    sync_semaphore_seen = 1;
+}
+
+static void condvar_waiter(void *arg) {
+    (void)arg;
+    mutex_lock(&sync_cv_mutex);
+    while (!sync_flag) {
+        condvar_wait(&sync_condvar, &sync_cv_mutex);
+    }
+    mutex_unlock(&sync_cv_mutex);
+}
+
+static void condvar_setter(void *arg) {
+    (void)arg;
+    mutex_lock(&sync_cv_mutex);
+    sync_flag = 1;
+    condvar_broadcast(&sync_condvar);
+    mutex_unlock(&sync_cv_mutex);
+}
+
+static void m11_sync_demo(uint64_t heap_baseline) {
+    mutex_init(&sync_mutex);
+    spin_init(&sync_spinlock);
+    semaphore_init(&sync_semaphore, 0);
+    mutex_init(&sync_cv_mutex);
+    condvar_init(&sync_condvar);
+    sync_counter = 0;
+    sync_spin_counter = 0;
+    sync_flag = 0;
+    sync_semaphore_seen = 0;
+
+    if (thread_create("mutex-a", mutex_worker, NULL) == NULL ||
+        thread_create("mutex-b", mutex_worker, NULL) == NULL) {
+        panic("m11: could not create the mutex test threads");
+    }
+    m11_wait_threads("m11: a mutex test thread did not finish");
+    if (sync_counter != 500) {
+        panic("m11: the mutex did not serialize its two workers");
+    }
+
+    if (thread_create("spin-a", spinlock_worker, NULL) == NULL ||
+        thread_create("spin-b", spinlock_worker, NULL) == NULL) {
+        panic("m11: could not create the spinlock test threads");
+    }
+    m11_wait_threads("m11: a spinlock test thread did not finish");
+    if (sync_spin_counter != 500) {
+        panic("m11: the spinlock lost an update");
+    }
+
+    struct thread *waiter =
+        thread_create("sem-waiter", semaphore_worker, NULL);
+    if (waiter == NULL) {
+        panic("m11: could not create the semaphore waiter");
+    }
+    thread_yield();
+    if (sync_semaphore_seen) {
+        panic("m11: the semaphore let its waiter through before a post");
+    }
+    semaphore_post(&sync_semaphore);
+    m11_wait_threads("m11: the semaphore waiter did not finish");
+    if (!sync_semaphore_seen || sync_semaphore.count != 0) {
+        panic("m11: the semaphore did not hand its token to the waiter");
+    }
+
+    if (thread_create("cv-waiter", condvar_waiter, NULL) == NULL) {
+        panic("m11: could not create the condition-variable waiter");
+    }
+    thread_yield();
+    if (sync_flag) {
+        panic("m11: the condition variable was set before anyone set it");
+    }
+    if (thread_create("cv-setter", condvar_setter, NULL) == NULL) {
+        panic("m11: could not create the condition-variable setter");
+    }
+    m11_wait_threads("m11: the condition-variable threads did not finish");
+    if (!sync_flag || wait_queue_count(&sync_condvar.queue) != 0) {
+        panic("m11: the condition variable did not wake its waiter");
+    }
+    if (heap_used_bytes() != heap_baseline) {
+        panic("m11: the synchronization test leaked kernel heap");
+    }
+
+    kprintf("Sync        : mutex 500/500, spinlock 500/500, semaphore "
+            "handshake, condvar wakeup, 0 leaked stacks\n");
+}
+
+static void m11_userspace_demo(uint64_t heap_baseline) {
+    uint64_t processes = process_count();
+    uint64_t exits = syscall_exit_count();
+    uint64_t faults = user_fault_count();
+    uint64_t kills = process_kill_count();
+
+    if (run_quietly(&(struct process_spec){
+            .path = "/BIN/MMAPTEST.ELF",
+            .name = "mmaptest",
+            .argv = (const char *const[]){"/BIN/MMAPTEST.ELF"},
+            .argc = 1,
+        }) != 0) {
+        panic("m11: mmaptest did not exit cleanly");
+    }
+
+    if (run_quietly(&(struct process_spec){
+            .path = "/BIN/FPUTEST.ELF",
+            .name = "fputest",
+            .argv = (const char *const[]){"/BIN/FPUTEST.ELF"},
+            .argc = 1,
+        }) != 0) {
+        panic("m11: fputest did not exit cleanly");
+    }
+
+    /* mmaptest: parent + COW child + two contained-fault children.
+     * fputest: parent + three arithmetic children. */
+    if (process_count() != processes + 8) {
+        panic("m11: unexpected process count from the memory tests");
+    }
+    if (syscall_exit_count() != exits + 6) {
+        panic("m11: unexpected exit count from the memory tests");
+    }
+    if (user_fault_count() != faults + 2 ||
+        process_kill_count() != kills + 2) {
+        panic("m11: the memory tests did not contain exactly two faults");
+    }
+
+    if (heap_used_bytes() != heap_baseline) {
+        panic("m11: the user memory tests leaked kernel heap");
+    }
+    if (vmm_user_space_count() != 0 || vmm_user_frame_count() != 0) {
+        panic("m11: an address space survived the memory tests");
+    }
+    if (process_live_count() != 0 || thread_live_count() != 1 ||
+        fd_total_open_files() != 0 || pipe_live_count() != 0 ||
+        scheduler_blocked_count() != 0) {
+        panic("m11: a process, thread, descriptor or pipe outlived its test");
+    }
+
+    kprintf("User memory : mmap/demand/COW/mprotect/munmap from ring 3, "
+            "2 contained faults, 0 leaked frames\n");
+    kprintf("FPU test    : SSE arithmetic, live XMM across switches, MXCSR "
+            "isolated between 4 processes\n");
+}
+
 /*
  * Entry 5 (`echos.shell=1`): boot straight into the interactive shell.
  *
@@ -1214,6 +1585,16 @@ void kmain(void) {
     kprintf("Spurious IRQ: %llu\n", spurious_interrupt_count());
     kprintf("Input IRQs  : keyboard %llu, mouse %llu\n",
             ps2_keyboard_irqs(), ps2_mouse_irqs());
+
+    /*
+     * Order matters: the FPU must be enabled before any user thread can run an
+     * SSE instruction, and the clock calibrates itself against the tick
+     * counter, so the PIT has to have been running for at least ten ticks.
+     * Both are done here, after interrupts are on and before the first worker
+     * thread exists, so no thread can observe a half-initialised unit.
+     */
+    fpu_init();
+    clock_init();
 
     if (cmdline_contains("echos.selftest=exception")) {
         kprintf("SELFTEST    : writing to unmapped address 0x00000000dead0000\n");
@@ -1401,6 +1782,26 @@ void kmain(void) {
             "heap back to %llu bytes, 0 spaces, 0 frames, 0 open fds, 0 "
             "pipes, 0 blocked threads\n",
             heap_baseline);
+
+    /*
+     * Milestone 11. These tests run after the exact Milestone 8/9 totals have
+     * been asserted, so their own processes and their two deliberate contained
+     * faults cannot blur those numbers; they assert their own deltas instead.
+     */
+    m11_pmm_demo();
+    m11_vmm_demo();
+    m11_priority_demo();
+    m11_sync_demo(heap_baseline);
+    m11_userspace_demo(heap_baseline);
+
+    if (pmm_double_free_count() != 0) {
+        panic("m11: the allocator refused a release");
+    }
+    if (!pmm_audit(NULL, NULL, NULL)) {
+        panic("m11: the allocator audit failed after the tests");
+    }
+    kprintf("Milestone 11: allocator, COW, priorities, sync, FPU and the user "
+            "memory interface verified\n");
 
     /*
      * `make test-shell` boots entry 5, which asks for an interactive session

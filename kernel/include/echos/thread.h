@@ -9,6 +9,23 @@
 /* RFLAGS for a brand new thread: reserved bit 1 plus IF. */
 #define THREAD_INITIAL_RFLAGS 0x202ULL
 
+/*
+ * Scheduling priorities (Milestone 11). Higher numbers run first; 0 is the
+ * idle/bulk class. The default keeps every thread that never asks for a
+ * priority in one round-robin class, so existing behaviour is unchanged: two
+ * equal-priority threads still alternate every slice.
+ *
+ * The range is small on purpose. This is a single-CPU kernel with a handful of
+ * runnable threads; a wide priority space would only make starvation easier to
+ * cause and harder to see.
+ */
+#define THREAD_PRIORITY_MIN     0
+#define THREAD_PRIORITY_DEFAULT 16
+#define THREAD_PRIORITY_MAX     31
+
+/* Offset of the FXSAVE area inside struct thread; must stay 16-byte aligned. */
+#define THREAD_FPU_STATE_SIZE 512
+
 enum thread_state {
     THREAD_READY,
     THREAD_RUNNING,
@@ -61,6 +78,20 @@ struct thread {
      */
     struct thread *wait_next;
     uint64_t wait_channel;
+    /* Scheduling class and accounting (Milestone 11). */
+    int priority;          /* THREAD_PRIORITY_MIN .. THREAD_PRIORITY_MAX */
+    uint64_t run_ticks;    /* timer ticks this thread has actually run  */
+    uint64_t switches_in;  /* times the scheduler made this thread current */
+    /*
+     * Floating-point/SIMD state. FXSAVE writes 512 bytes and needs 16-byte
+     * alignment; one area per thread is what stops one process's rounding
+     * mode, x87 stack and MXCSR from leaking into another's arithmetic.
+     * `fpu_valid` is false until the thread has run once, in which case the
+     * switch-in path starts it from a defined default state instead of
+     * restoring whatever the previous thread left in the registers.
+     */
+    uint8_t fpu_state[THREAD_FPU_STATE_SIZE] __attribute__((aligned(16)));
+    bool fpu_valid;
     /*
      * Physical PML4 the thread runs on; 0 means the kernel space. The
      * scheduler loads it on every switch, and the TSS RSP0 is set to the top

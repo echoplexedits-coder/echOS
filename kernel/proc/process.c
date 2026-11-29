@@ -46,8 +46,10 @@
 #include <echos/gdt.h>
 #include <echos/pit.h>
 #include <echos/abi.h>
+#include <echos/vma.h>
 #include <echos/types.h>
 #include <echos/panic.h>
+#include <echos/kprintf.h>
 
 #define PAGE VMM_PAGE_SIZE
 
@@ -85,6 +87,9 @@ struct process {
     uint64_t start_tick;
     uint64_t exit_status;
     uint64_t fault_vector;
+    uint32_t pgid;   /* process group: its pid until it is moved  */
+    uint32_t sid;    /* session id: also its pid at creation      */
+    int priority;    /* scheduling class handed to its thread     */
     struct thread *thread;
     struct fd_table fds;
     /*
@@ -93,6 +98,15 @@ struct process {
      */
     bool forked;
     struct user_regs fork_regs;
+    /*
+     * Anonymous mappings and the address the next mmap looks at first. The
+     * area list is metadata the page tables cannot provide: it distinguishes a
+     * lazy page that has not been touched yet from an address that was never
+     * valid, which is the difference between resolving a fault and killing the
+     * process.
+     */
+    struct vma_space vmas;
+    uint64_t mmap_hint;
     /*
      * Bounce buffer for SYS_READ/SYS_WRITE. Per process, not global: a pipe or
      * console read may block, and while it is blocked another process must not
@@ -105,6 +119,8 @@ static struct process processes[PROCESS_MAX];
 static uint32_t next_pid = 1;
 static uint64_t process_created;
 static uint64_t process_killed;
+static uint64_t cow_faults;
+static uint64_t demand_pages;
 
 /* ------------------------------------------------------------------------- */
 /* Small helpers                                                             */
@@ -584,6 +600,11 @@ struct process *process_create(const struct process_spec *spec,
     process->thread = NULL;
     process->forked = false;
     process->state = PROCESS_CREATED;
+    vma_space_init(&process->vmas);
+    process->mmap_hint = VMA_BASE;
+    process->pgid = process->pid;
+    process->sid = process->pid;
+    process->priority = THREAD_PRIORITY_DEFAULT;
     copy_string(process->name, spec->name, PROCESS_NAME_MAX);
     fd_table_init(&process->fds);
     process_created++;
@@ -706,6 +727,7 @@ bool process_start(struct process *process) {
     thread->space = process->space;
     thread->on_reap = process_release;
     thread->owner = process;
+    scheduler_set_priority(thread, process->priority);
 
     process->thread = thread;
     process->started = true;
@@ -753,15 +775,27 @@ int64_t process_fork(struct process *parent, const struct user_regs *regs) {
         irq_restore(flags);
         return -ECHOS_ENOMEM;
     }
-    if (!vmm_space_clone(space, parent->space)) {
-        /* A partial copy is exactly what destroying the fresh space cleans. */
+    /*
+     * Copy-on-write: writable pages are shared and made read-only in both
+     * spaces, so fork no longer copies an image nobody writes. A partial copy
+     * is exactly what destroying the fresh space cleans up (it drops the
+     * child's references and leaves the parent's pages correct, if perhaps
+     * still read-only).
+     */
+    if (!vmm_space_clone_cow(space, parent->space)) {
         vmm_space_destroy(space);
         irq_restore(flags);
         return -ECHOS_ENOMEM;
     }
 
+    /*
+     * The child keeps the parent's name but in its own buffer: a thread name
+     * points into its process slot, so sharing the parent's buffer would make
+     * the child log itself under whatever process reuses that slot later.
+     */
+    copy_string(child->name, parent->name, PROCESS_NAME_MAX);
     struct thread *thread =
-        thread_create_pending(parent->name, process_user_entry, child);
+        thread_create_pending(child->name, process_user_entry, child);
     if (thread == NULL) {
         vmm_space_destroy(space);
         irq_restore(flags);
@@ -792,7 +826,21 @@ int64_t process_fork(struct process *parent, const struct user_regs *regs) {
     child->forked = true;
     child->fork_regs = *regs;
     child->fork_regs.rax = 0; /* the child's fork() returns 0 */
-    copy_string(child->name, parent->name, PROCESS_NAME_MAX);
+    /*
+     * The area list is copied with the pages: the child owns the same
+     * anonymous regions, and a page the parent had not touched yet stays
+     * untouchable in the child until the child itself faults on it (the
+     * COW clone only shares pages that are actually mapped).
+     */
+    child->vmas = parent->vmas;
+    child->mmap_hint = parent->mmap_hint;
+    /* A fork child starts in the parent's group and session, as POSIX does;
+     * it may move itself afterwards. It inherits the scheduling class too, so
+     * a low-priority background process does not become a normal one by
+     * forking. */
+    child->pgid = parent->pgid;
+    child->sid = parent->sid;
+    child->priority = parent->priority;
 
     /*
      * Descriptor inheritance: the child gets its own table, one independent
@@ -804,6 +852,7 @@ int64_t process_fork(struct process *parent, const struct user_regs *regs) {
     thread->space = space;
     thread->on_reap = process_release;
     thread->owner = child;
+    scheduler_set_priority(thread, child->priority);
 
     parent->children |= 1u << index;
     process_created++;
@@ -857,6 +906,9 @@ bool process_exec(struct process *process, const char *path,
     process->initial_rsp = rsp;
     process->forked = false;
     self->space = space;
+    /* The new image starts with no anonymous areas and its own mmap window. */
+    vma_space_clear(&process->vmas);
+    process->mmap_hint = VMA_BASE;
     copy_string(process->name, path_basename(path), PROCESS_NAME_MAX);
 
     vmm_switch_space(space);
@@ -1116,6 +1168,263 @@ uint32_t process_child_count(const struct process *parent) {
         }
     }
     return count;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Anonymous memory, demand paging and copy-on-write faults (Milestone 11)   */
+/* ------------------------------------------------------------------------- */
+
+struct vma_space *process_vma_space(struct process *process) {
+    return (process != NULL) ? &process->vmas : NULL;
+}
+
+uint64_t process_mmap_hint(const struct process *process) {
+    return (process != NULL) ? process->mmap_hint : 0;
+}
+
+void process_set_mmap_hint(struct process *process, uint64_t hint) {
+    if (process != NULL) {
+        process->mmap_hint = hint;
+    }
+}
+
+/*
+ * Resolve a page fault that is a normal part of running a program, rather than
+ * a reason to kill it. Called by the exception handler before it prints or
+ * counts anything, with interrupts still disabled on the faulting thread.
+ *
+ *   - A write to a present, copy-on-write page: give this address space its
+ *     own frame (the fork path shared the old one). This is the store that
+ *     makes copy-on-write invisible to the program that performs it.
+ *
+ *   - A read or write of an address inside a lazy anonymous area that has never
+ *     been touched: allocate a zeroed frame with the area's permissions. This
+ *     is demand paging, and it is why mmap costs no frames until used.
+ *
+ * Everything else -- a write to genuinely read-only memory, an access outside
+ * every area, an instruction fetch from a non-executable page, a kernel-mode
+ * fault -- is not resolvable and returns false, so the caller kills the
+ * process (or panics, for a kernel fault). An allocation failure also returns
+ * false: the process dies rather than continuing with a page it does not own.
+ */
+bool process_handle_fault(struct process *process, uint64_t error,
+                          uint64_t address) {
+    if (process == NULL || process->space == 0) {
+        return false;
+    }
+    if ((error & 0x4) == 0) {
+        return false; /* not a user-mode access */
+    }
+
+    bool present = (error & 0x1) != 0;
+    bool write = (error & 0x2) != 0;
+
+    if (present) {
+        if (!write) {
+            return false; /* protection fault the program must not make */
+        }
+        if (!vmm_space_is_cow(process->space, address)) {
+            return false;
+        }
+        if (!vmm_space_resolve_cow(process->space, address)) {
+            return false; /* out of frames: the process cannot continue */
+        }
+        cow_faults++;
+        return true;
+    }
+
+    struct vma_entry *area = vma_space_find(&process->vmas, address);
+    if (area == NULL || (area->flags & VMA_LAZY) == 0) {
+        return false;
+    }
+    if (!vmm_space_map_new_page(process->space, address, area->prot)) {
+        return false;
+    }
+    demand_pages++;
+    return true;
+}
+
+int64_t process_map_anon(struct process *process, uint64_t hint,
+                         uint64_t length, uint64_t prot,
+                         uint64_t *address_out) {
+    if (process == NULL || process->space == 0 || length == 0 ||
+        address_out == NULL) {
+        return -ECHOS_EINVAL;
+    }
+    const uint64_t page = VMM_PAGE_SIZE;
+    uint64_t rounded = (length + page - 1) & ~(page - 1);
+    if (rounded < length) {
+        return -ECHOS_EINVAL; /* length wrapped */
+    }
+    if (hint != 0 && (hint & (page - 1)) != 0) {
+        return -ECHOS_EINVAL;
+    }
+
+    uint64_t candidate = (hint != 0) ? hint
+                                     : process->mmap_hint;
+    uint64_t start = vma_space_find_gap(&process->vmas, candidate, rounded);
+    if (start == 0 || (hint != 0 && start != hint)) {
+        /* The address window is exhausted, or the caller asked for an address
+         * that is already occupied and must not be silently moved. */
+        return -ECHOS_ENOMEM;
+    }
+    if (!vma_space_add(&process->vmas, start, rounded, prot,
+                       VMA_ANON | VMA_LAZY)) {
+        return -ECHOS_ENOMEM; /* all VMA slots in use */
+    }
+
+    if (start + rounded > process->mmap_hint) {
+        process->mmap_hint = start + rounded;
+    }
+    *address_out = start;
+    return 0;
+}
+
+int64_t process_unmap(struct process *process, uint64_t address,
+                      uint64_t length) {
+    if (process == NULL || process->space == 0 || length == 0) {
+        return -ECHOS_EINVAL;
+    }
+    const uint64_t page = VMM_PAGE_SIZE;
+    if ((address & (page - 1)) != 0 || address + length < address) {
+        return -ECHOS_EINVAL;
+    }
+    uint64_t end = (address + length + page - 1) & ~(page - 1);
+
+    /*
+     * Only pages that an anonymous area owns are unmapped; the program image
+     * and the stack are not in the area list and stay mapped even if a buggy
+     * program asks to release their addresses.
+     */
+    for (uint64_t page_address = address; page_address < end;
+         page_address += page) {
+        if (vma_space_find(&process->vmas, page_address) != NULL) {
+            vmm_space_unmap_page(process->space, page_address);
+        }
+    }
+    if (!vma_space_remove(&process->vmas, address, end - address)) {
+        return -ECHOS_ENOMEM;
+    }
+    return 0;
+}
+
+int64_t process_protect(struct process *process, uint64_t address,
+                        uint64_t length, uint64_t prot) {
+    if (process == NULL || process->space == 0 || length == 0) {
+        return -ECHOS_EINVAL;
+    }
+    const uint64_t page = VMM_PAGE_SIZE;
+    if ((address & (page - 1)) != 0 || address + length < address) {
+        return -ECHOS_EINVAL;
+    }
+    uint64_t end = (address + length + page - 1) & ~(page - 1);
+
+    struct vma_entry *area = vma_space_find(&process->vmas, address);
+    if (area == NULL || area->start > address || area->end < end) {
+        return -ECHOS_EINVAL; /* the range is not one anonymous mapping */
+    }
+
+    /* Future lazy pages follow the area; already mapped pages follow now. */
+    area->prot = prot & (VMM_WRITABLE | VMM_NO_EXECUTE);
+    for (uint64_t page_address = address; page_address < end;
+         page_address += page) {
+        if (vmm_space_translate(process->space, page_address) == 0) {
+            continue; /* not touched yet: the area's permissions apply later */
+        }
+        if (!vmm_space_protect_page(process->space, page_address, area->prot)) {
+            return -ECHOS_ENOMEM;
+        }
+    }
+    return 0;
+}
+
+uint32_t process_pgid(const struct process *process) {
+    return (process != NULL) ? process->pgid : 0;
+}
+
+static struct process *find_by_pid(uint32_t pid) {
+    if (pid == 0) {
+        return NULL;
+    }
+    for (uint32_t i = 0; i < PROCESS_MAX; i++) {
+        struct process *process = &processes[i];
+        if (process->pid == pid && process->state != PROCESS_REAPED) {
+            return process;
+        }
+    }
+    return NULL;
+}
+
+int64_t process_setpgid(struct process *caller, int64_t pid, int64_t pgid) {
+    if (caller == NULL) {
+        return -ECHOS_EINVAL;
+    }
+
+    struct process *target = NULL;
+    if (pid == 0 || pid == (int64_t)caller->pid) {
+        target = caller;
+    } else if (pid > 0) {
+        target = find_by_pid((uint32_t)pid);
+        if (target == NULL) {
+            return -ECHOS_ESRCH;
+        }
+        if (target->parent != slot_index(caller)) {
+            /* A process may only move its own children, never a peer. */
+            return -ECHOS_EPERM;
+        }
+    } else {
+        return -ECHOS_EINVAL;
+    }
+
+    if (pgid < 0) {
+        return -ECHOS_EINVAL;
+    }
+    uint32_t group = (pgid == 0) ? target->pid : (uint32_t)pgid;
+
+    /* The group must already exist: a live process carrying it, or the target
+     * itself as a one-member group (which is what pgid 0 selects). */
+    bool exists = (group == target->pid);
+    for (uint32_t i = 0; i < PROCESS_MAX && !exists; i++) {
+        if (processes[i].pid != 0 &&
+            processes[i].state != PROCESS_REAPED &&
+            processes[i].pgid == group) {
+            exists = true;
+        }
+    }
+    if (!exists) {
+        return -ECHOS_EPERM;
+    }
+
+    target->pgid = group;
+    return 0;
+}
+
+int process_priority(const struct process *process) {
+    return (process != NULL) ? process->priority : THREAD_PRIORITY_DEFAULT;
+}
+
+void process_set_priority(struct process *process, int priority) {
+    if (process == NULL) {
+        return;
+    }
+    if (priority < THREAD_PRIORITY_MIN) {
+        priority = THREAD_PRIORITY_MIN;
+    }
+    if (priority > THREAD_PRIORITY_MAX) {
+        priority = THREAD_PRIORITY_MAX;
+    }
+    process->priority = priority;
+    if (process->thread != NULL) {
+        scheduler_set_priority(process->thread, priority);
+    }
+}
+
+uint64_t process_cow_fault_count(void) {
+    return cow_faults;
+}
+
+uint64_t process_demand_page_count(void) {
+    return demand_pages;
 }
 
 bool process_info_get(uint32_t index, struct process_info *out) {

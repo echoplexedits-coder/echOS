@@ -196,15 +196,17 @@ check_order "Built-ins:" "milestone nine"
 check_order "shell: /BIN/NOSUCHCOMMAND.ELF: cannot execute (2)" "Lifecycle   : 3 churn rounds"
 check_order "Lifecycle   : 3 churn rounds" "User test   : 89 processes created"
 
-# Six ring 3 page faults are expected: one from FAULTTEST.ELF and five more from
-# the copies the leak test faults on purpose. Each must be contained to its own
-# process: a kernel that panicked would fail the panic check, and a kernel that
-# ignored the fault would never reach the final counters.
+# Eight ring 3 page faults are expected: six from the Milestone 9 suite (one
+# from FAULTTEST.ELF and five from the copies the leak test faults on purpose)
+# plus the two mmaptest children that each try one forbidden store -- one into a
+# page mprotect made read-only, one into a page munmap removed. Each must be
+# contained to its own process: a kernel that panicked would fail the panic
+# check, and a kernel that ignored the fault would never reach the counters.
 faults=$(printf '%s\n' "$plain_log" | grep -c -F 'killed by Page fault' || true)
-if [ "$faults" -eq 6 ]; then
-    echo "  ok    six ring 3 page faults, each contained to its process"
+if [ "$faults" -eq 8 ]; then
+    echo "  ok    eight ring 3 page faults, each contained to its process"
 else
-    echo "  FAIL  $faults contained ring 3 page faults (expected 6)"
+    echo "  FAIL  $faults contained ring 3 page faults (expected 8)"
     fail=1
 fi
 
@@ -232,16 +234,16 @@ for detail in 'refused (-9' 'refused (2, ok)' 'refused (3, ok)' 'refused (4, bad
     fi
 done
 
-# Exit statuses are the applications' own. 89 processes were created and 6 of
-# them were killed by their own fault, so 83 reached SYS_EXIT; 55 of those used
-# status 0 and 28 deliberately used a non-zero one (test children with their own
-# codes, the refused exec's 127, and the shell propagating it). A program whose
-# self-check failed exits 1, which the next check catches separately.
+# Exit statuses are the applications' own. The Milestone 9 suite creates 89
+# processes, 6 of which die of their own fault, so 83 reach SYS_EXIT; 55 of
+# those use status 0. Milestone 11 adds two self-checking programs (mmaptest and
+# fputest) that also exit 0 on success, hence 57. A program whose self-check
+# failed exits 1, which the next check catches separately.
 clean_exits=$(printf '%s\n' "$plain_log" | grep -c -F 'exited with code 0' || true)
-if [ "$clean_exits" -eq 55 ]; then
-    echo "  ok    55 processes exited with code 0"
+if [ "$clean_exits" -eq 57 ]; then
+    echo "  ok    57 processes exited with code 0"
 else
-    echo "  FAIL  $clean_exits processes exited with code 0 (expected 55)"
+    echo "  FAIL  $clean_exits processes exited with code 0 (expected 57)"
     fail=1
 fi
 

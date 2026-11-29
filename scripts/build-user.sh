@@ -27,12 +27,20 @@ BIN="$OUT/bin"
 # compiler use SSE would take #UD in ring 3 (and would lose its live XMM values
 # to a preemptive switch even if it were enabled). Restricting user code to the
 # general-purpose registers keeps the ABI the scheduler can actually preserve.
-CFLAGS="-std=c17 -O2 -g -Wall -Wextra \
+CFLAGS_COMMON="-std=c17 -O2 -g -Wall -Wextra \
         -ffreestanding -fno-builtin -fno-stack-protector \
-        -fno-pic -no-pie -mno-red-zone -mcmodel=small -mgeneral-regs-only \
+        -fno-pic -no-pie -mno-red-zone -mcmodel=small \
         -fno-asynchronous-unwind-tables -fno-unwind-tables \
         -nostdinc -isystem $("$CC" -print-file-name=include) \
         -Iuser/include -Iinclude"
+CFLAGS="$CFLAGS_COMMON -mgeneral-regs-only"
+
+# The one program allowed to use SSE. The kernel now saves and restores a full
+# FXSAVE area per thread (kernel/arch/x86_64/fpu.c), so live XMM state and
+# MXCSR are private to a process; fputest proves that from ring 3. Everything
+# else stays general-registers-only, which keeps the rest of user space free of
+# assumptions the kernel cannot honour on a CPU without SSE.
+CFLAGS_FP="$CFLAGS_COMMON -msse2 -mfpmath=sse"
 
 LDFLAGS="-nostdlib -static -no-pie -z noexecstack -z max-page-size=0x1000 \
          -T user/user.ld"
@@ -55,6 +63,8 @@ sources="user/bin/hello.c \
          user/bin/dirtest.c \
          user/bin/inputtest.c \
          user/bin/orphantest.c \
+         user/bin/mmaptest.c \
+         user/bin/fputest.c \
          user/bin/shell.c"
 
 runtime="user/runtime/crt0.S \
@@ -77,7 +87,10 @@ done
 for source in $sources; do
     name=$(basename "$source" .c | tr '[:lower:]' '[:upper:]')
     object="$OUT/obj/$name.o"
-    "$CC" $CFLAGS -c "$source" -o "$object"
+    case "$source" in
+        user/bin/fputest.c) "$CC" $CFLAGS_FP -c "$source" -o "$object" ;;
+        *)                  "$CC" $CFLAGS -c "$source" -o "$object" ;;
+    esac
     # shellcheck disable=SC2086
     "$LD" $LDFLAGS -o "$BIN/$name.ELF" "$object" $objects
     printf 'built %s (%s bytes)\n' "$BIN/$name.ELF" "$(wc -c < "$BIN/$name.ELF")"

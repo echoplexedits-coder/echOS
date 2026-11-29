@@ -22,8 +22,9 @@
 #include <echos/abi.h>
 #include <echos/errno.h>
 
-/* Raw trap: number, three arguments, the kernel's raw return value. */
+/* Raw traps: number, three or four arguments, the kernel's raw return value. */
 long echos_syscall3(long number, long a1, long a2, long a3);
+long echos_syscall4(long number, long a1, long a2, long a3, long a4);
 
 /* Terminate this process; the status is delivered to the parent's waitpid()
  * (or recorded by the kernel when nothing can collect it). Never returns. */
@@ -118,5 +119,59 @@ uint64_t uptime_ms(void);
 
 /* Name of a process state, for logs and the shell's ps. */
 const char *process_state_name(uint32_t state);
+
+/* ---- Milestone 11: memory, time, process groups, metadata ---------------- */
+
+/*
+ * mmap(): an anonymous private mapping. `addr` is a hint (NULL lets the kernel
+ * choose); `length` is rounded up to pages; `prot` is ECHOS_PROT_*; `flags`
+ * must contain MAP_PRIVATE|MAP_ANONYMOUS. Pages are allocated on first touch,
+ * zero-filled, so a mapping costs no physical memory until it is used. Returns
+ * the base address, or MAP_FAILED with errno (ENOMEM, EINVAL, ENOTSUP).
+ */
+void *mmap(void *addr, size_t length, int prot, int flags);
+
+/* Release a mapping (or part of one): the pages that exist are unmapped and
+ * the area is shrunk or split. Pages never touched need no release. */
+int munmap(void *addr, size_t length);
+
+/* Change the permissions of a whole mapping. Making a copy-on-write page
+ * writable gives this process its own copy immediately. */
+int mprotect(void *addr, size_t length, int prot);
+
+#define MAP_FAILED ((void *)-1)
+
+/* Physical allocator counters and diagnostics (struct echos_memstats). */
+int memstats(struct echos_memstats *out);
+
+/* System identity (struct echos_utsname): sysname, release, version, machine. */
+int uname(struct echos_utsname *out);
+
+/* Monotonic time. clock id 0 is time since the clock source started, id 1 is
+ * time since boot; neither can step backwards. There is no wall clock: asking
+ * for anything else fails with EINVAL rather than inventing a date. */
+int clock_gettime(int clock_id, struct echos_timespec *out);
+
+/* Sleep for at least the requested interval, rounded up to whole ticks. */
+int nanosleep(const struct echos_timespec *request);
+
+/* Process group of the calling process. */
+int getpgrp(void);
+
+/* Move a process (self or a child) into a process group. pgid 0 means "use the
+ * target's own pid". Only a process its own parent can name may be moved. */
+int setpgid(int pid, int pgid);
+
+/* Scheduling priority: higher runs first, range THREAD_PRIORITY_MIN..MAX (the
+ * ABI exposes 0..31 mirroring the kernel's classes). */
+int getprio(void);
+int setprio(int priority);
+
+/* Scheduler counters (struct echos_schedstat). */
+int schedstat(struct echos_schedstat *out);
+
+/* Metadata of an open descriptor, or of a path. */
+int fstat(int fd, struct echos_stat *out);
+int stat(const char *path, struct echos_stat *out);
 
 #endif /* ECHOS_USER_UNISTD_H */

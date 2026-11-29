@@ -159,6 +159,24 @@ static void handle_exception(struct interrupt_frame *frame) {
                            : "Unknown exception";
     bool from_user = (frame->cs & 3) != 0;
 
+    /*
+     * Before treating a user page fault as a fault, give the process a chance
+     * to turn it into a normal event: a copy-on-write store (the page is
+     * present, read-only and marked COW) or the first touch of a lazy mmap
+     * page. Neither prints anything or counts as a fault -- a program doing
+     * ordinary work should not spam the log -- and both return straight to the
+     * faulting instruction through the iretq frame, which the CPU retries.
+     */
+    if (from_user && frame->vector == 14) {
+        uint64_t cr2;
+        __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+        struct thread *faulting = thread_current();
+        if (faulting != NULL && faulting->owner != NULL &&
+            process_handle_fault(faulting->owner, frame->error, cr2)) {
+            return;
+        }
+    }
+
     kprintf("\nEXCEPTION %llu: %s\n", frame->vector, name);
     kprintf("  error=%p rip=%p cs=%p rflags=%p rsp=%p\n",
             (void *)frame->error, (void *)frame->rip, (void *)frame->cs,

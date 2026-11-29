@@ -123,7 +123,8 @@ static uint64_t leaf_flags(uint64_t flags) {
         flags &= ~VMM_NO_EXECUTE;
     }
     return (flags & (VMM_WRITABLE | VMM_USER | VMM_WRITE_THROUGH |
-                     VMM_CACHE_DISABLE | VMM_NO_EXECUTE)) | VMM_PRESENT;
+                     VMM_CACHE_DISABLE | VMM_NO_EXECUTE | VMM_COW)) |
+           VMM_PRESENT;
 }
 
 bool vmm_map_page(uint64_t virtual, uint64_t physical, uint64_t flags) {
@@ -443,12 +444,18 @@ uint64_t vmm_mapped_page_count(void) {
 
 static uint64_t user_spaces;
 static uint64_t user_frames;
+static uint64_t user_tables;
 
 #define USER_SPACE_LIMIT (1ULL << 47) /* the lower canonical half */
 
 static uint64_t *space_root(uint64_t space) {
     return (uint64_t *)(space + hhdm_base);
 }
+
+/* Defined below; the copy-on-write and protection paths need them first. */
+static uint64_t *space_leaf_slot(uint64_t space, uint64_t virtual);
+static void release_user_frame(uint64_t entry);
+static void release_user_table(uint64_t entry);
 
 /*
  * Follow one entry of a *user* space, allocating the next level when it is
@@ -463,6 +470,7 @@ static uint64_t *space_next_level(uint64_t *table, uint64_t index) {
         uint64_t frame = allocate_table_frame();
         table[index] = frame | VMM_PRESENT | VMM_WRITABLE | VMM_USER;
         user_frames++;
+        user_tables++;
         return (uint64_t *)(frame + hhdm_base);
     }
     if ((entry & VMM_HUGE) != 0) {
@@ -516,6 +524,7 @@ uint64_t vmm_create_space(void) {
 
     user_spaces++;
     user_frames++;
+    user_tables++;
     return frame;
 }
 
@@ -647,6 +656,142 @@ bool vmm_space_user_range(uint64_t space, uint64_t virtual, uint64_t length) {
     return true;
 }
 
+void vmm_space_invalidate(uint64_t space, uint64_t virtual) {
+    if (space == vmm_current_space()) {
+        invalidate_page(virtual);
+    }
+}
+
+bool vmm_space_resolve_cow(uint64_t space, uint64_t virtual) {
+    uint64_t *slot = space_leaf_slot(space, virtual & ~(VMM_PAGE_SIZE - 1));
+    if (slot == NULL) {
+        return false;
+    }
+    uint64_t entry = *slot;
+    if ((entry & VMM_PRESENT) == 0 || (entry & VMM_COW) == 0) {
+        return false;
+    }
+
+    uint64_t shared = entry & ENTRY_ADDRESS_MASK;
+    uint64_t frame = pmm_alloc_frame();
+    if (frame == 0) {
+        return false;
+    }
+
+    const uint64_t *source = (const uint64_t *)vmm_phys_to_virt(shared);
+    uint64_t *target = (uint64_t *)vmm_phys_to_virt(frame);
+    for (uint64_t i = 0; i < VMM_PAGE_SIZE / sizeof(uint64_t); i++) {
+        target[i] = source[i];
+    }
+
+    uint64_t flags = (entry & ~ENTRY_ADDRESS_MASK & ~VMM_COW) | VMM_WRITABLE;
+    *slot = frame | flags;
+    vmm_space_invalidate(space, virtual & ~(VMM_PAGE_SIZE - 1));
+
+    /* Drop this space's reference to the page it no longer shares. */
+    pmm_free_frame(shared);
+    return true;
+}
+
+bool vmm_space_is_cow(uint64_t space, uint64_t virtual) {
+    uint64_t flags = vmm_space_page_flags(space, virtual);
+    return (flags & VMM_COW) != 0;
+}
+
+bool vmm_space_is_writable(uint64_t space, uint64_t virtual) {
+    uint64_t flags = vmm_space_page_flags(space, virtual);
+    return (flags & VMM_WRITABLE) != 0;
+}
+
+bool vmm_space_unmap_page(uint64_t space, uint64_t virtual) {
+    uint64_t *slot = space_leaf_slot(space, virtual);
+    if (slot == NULL || (*slot & VMM_PRESENT) == 0) {
+        return false;
+    }
+    uint64_t frame = *slot & ENTRY_ADDRESS_MASK;
+    *slot = 0;
+    if (user_frames != 0) {
+        user_frames--;
+    }
+    vmm_space_invalidate(space, virtual);
+    pmm_free_frame(frame);
+    return true;
+}
+
+bool vmm_space_protect_page(uint64_t space, uint64_t virtual, uint64_t flags) {
+    uint64_t *slot = space_leaf_slot(space, virtual);
+    if (slot == NULL || (*slot & VMM_PRESENT) == 0) {
+        return false;
+    }
+
+    /*
+     * Making a shared page writable means giving this space its own copy:
+     * turning on the write bit in place would let two address spaces write the
+     * same frame, which is exactly what copy-on-write exists to prevent.
+     *
+     * A COW page whose frame now has a single reference is a special case: no
+     * other space maps it any more (the child exited, or exec replaced the
+     * other address space), so there is nothing to protect and the copy would
+     * be pure waste. Clearing the marker and granting the write is then the
+     * correct and cheaper outcome. This is what mprotect(PROT_WRITE) after a
+     * child exits relies on.
+     */
+    if ((flags & VMM_WRITABLE) != 0 && (*slot & VMM_COW) != 0) {
+        uint64_t shared = *slot & ENTRY_ADDRESS_MASK;
+        if (pmm_frame_refcount(shared) > 1) {
+            if (!vmm_space_resolve_cow(space, virtual)) {
+                return false;
+            }
+            slot = space_leaf_slot(space, virtual);
+            if (slot == NULL) {
+                return false;
+            }
+        }
+    }
+
+    uint64_t frame = *slot & ENTRY_ADDRESS_MASK;
+    uint64_t keep = *slot & ~ENTRY_ADDRESS_MASK &
+                    ~(VMM_WRITABLE | VMM_NO_EXECUTE | VMM_COW);
+    *slot = frame | keep | leaf_flags(flags) | VMM_USER;
+    vmm_space_invalidate(space, virtual);
+    return true;
+}
+
+bool vmm_space_protect_range(uint64_t space, uint64_t virtual, uint64_t length,
+                             uint64_t flags) {
+    if (length == 0 || virtual + length < virtual) {
+        return false;
+    }
+    uint64_t first = virtual & ~(VMM_PAGE_SIZE - 1);
+    uint64_t last = (virtual + length - 1) & ~(VMM_PAGE_SIZE - 1);
+    for (uint64_t page = first;; page += VMM_PAGE_SIZE) {
+        if (!vmm_space_protect_page(space, page, flags)) {
+            return false;
+        }
+        if (page == last) {
+            break;
+        }
+    }
+    return true;
+}
+
+bool vmm_space_map_new_page(uint64_t space, uint64_t virtual, uint64_t flags) {
+    virtual &= ~(VMM_PAGE_SIZE - 1);
+    uint64_t frame = pmm_alloc_frame();
+    if (frame == 0) {
+        return false;
+    }
+    uint64_t *words = (uint64_t *)vmm_phys_to_virt(frame);
+    for (uint64_t i = 0; i < VMM_PAGE_SIZE / sizeof(uint64_t); i++) {
+        words[i] = 0;
+    }
+    if (!vmm_space_map_page(space, virtual, frame, flags)) {
+        pmm_free_frame(frame);
+        return false;
+    }
+    return true;
+}
+
 bool vmm_space_clone(uint64_t dst, uint64_t src) {
     if (dst == 0 || src == 0 || dst == src || kernel_pml4 == NULL) {
         return false;
@@ -722,7 +867,101 @@ bool vmm_space_clone(uint64_t dst, uint64_t src) {
     return true;
 }
 
-/* Return one frame owned by a user space to the allocator. */
+bool vmm_space_clone_cow(uint64_t dst, uint64_t src) {
+    if (dst == 0 || src == 0 || dst == src || kernel_pml4 == NULL) {
+        return false;
+    }
+
+    uint64_t *root = space_root(src);
+
+    for (uint64_t pml4_index = 0; pml4_index < ENTRIES_PER_TABLE / 2;
+         pml4_index++) {
+        uint64_t pml4_entry = root[pml4_index];
+        if ((pml4_entry & VMM_PRESENT) == 0 ||
+            (pml4_entry & VMM_HUGE) != 0) {
+            continue;
+        }
+        uint64_t *pdpt =
+            (uint64_t *)((pml4_entry & ENTRY_ADDRESS_MASK) + hhdm_base);
+
+        for (uint64_t pdpt_index = 0; pdpt_index < ENTRIES_PER_TABLE;
+             pdpt_index++) {
+            uint64_t pdpt_entry = pdpt[pdpt_index];
+            if ((pdpt_entry & VMM_PRESENT) == 0 ||
+                (pdpt_entry & VMM_HUGE) != 0) {
+                continue;
+            }
+            uint64_t *pd =
+                (uint64_t *)((pdpt_entry & ENTRY_ADDRESS_MASK) + hhdm_base);
+
+            for (uint64_t pd_index = 0; pd_index < ENTRIES_PER_TABLE;
+                 pd_index++) {
+                uint64_t pd_entry = pd[pd_index];
+                if ((pd_entry & VMM_PRESENT) == 0 ||
+                    (pd_entry & VMM_HUGE) != 0) {
+                    continue;
+                }
+                uint64_t *pt =
+                    (uint64_t *)((pd_entry & ENTRY_ADDRESS_MASK) + hhdm_base);
+
+                for (uint64_t pt_index = 0; pt_index < ENTRIES_PER_TABLE;
+                     pt_index++) {
+                    uint64_t entry = pt[pt_index];
+                    if ((entry & VMM_PRESENT) == 0) {
+                        continue;
+                    }
+
+                    uint64_t virtual = (pml4_index << 39) |
+                                       (pdpt_index << 30) |
+                                       (pd_index << 21) | (pt_index << 12);
+                    uint64_t flags = entry & (VMM_WRITABLE |
+                                              VMM_WRITE_THROUGH |
+                                              VMM_CACHE_DISABLE |
+                                              VMM_NO_EXECUTE | VMM_COW);
+                    uint64_t frame = entry & ENTRY_ADDRESS_MASK;
+
+                    if (!pmm_frame_retain(frame)) {
+                        /*
+                         * A user leaf whose frame cannot be retained is a
+                         * kernel bug (a leaf always owns a reference). Refuse
+                         * the fork rather than silently map a frame the child
+                         * does not own.
+                         */
+                        return false;
+                    }
+
+                    bool writable = (flags & VMM_WRITABLE) != 0;
+                    uint64_t child_flags = flags;
+                    if (writable) {
+                        child_flags = (flags & ~VMM_WRITABLE) | VMM_COW;
+                    }
+
+                    if (!vmm_space_map_page(dst, virtual, frame, child_flags)) {
+                        pmm_free_frame(frame);
+                        return false;
+                    }
+
+                    /*
+                     * Only now downgrade the parent: if the child's mapping
+                     * failed above, the parent keeps its writable mapping and
+                     * nothing is shared.
+                     */
+                    if (writable) {
+                        pt[pt_index] = frame | child_flags | VMM_USER |
+                                       VMM_PRESENT;
+                        invalidate_page(virtual);
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+/* Return one frame owned by a user space to the allocator. The frame's
+ * reference count decides whether this really frees it: a page shared with a
+ * parent (copy-on-write) or with a sibling (shared read-only text) survives
+ * until its last owner is destroyed. */
 static void release_user_frame(uint64_t entry) {
     if ((entry & VMM_PRESENT) == 0) {
         return;
@@ -731,6 +970,47 @@ static void release_user_frame(uint64_t entry) {
     if (user_frames != 0) {
         user_frames--;
     }
+}
+
+/* Release one page-table frame owned by a user space. */
+static void release_user_table(uint64_t entry) {
+    if ((entry & VMM_PRESENT) == 0) {
+        return;
+    }
+    pmm_free_frame(entry & ENTRY_ADDRESS_MASK);
+    if (user_frames != 0) {
+        user_frames--;
+    }
+    if (user_tables != 0) {
+        user_tables--;
+    }
+}
+
+/* Pointer to the leaf entry covering `virtual` in `space`, or NULL. */
+static uint64_t *space_leaf_slot(uint64_t space, uint64_t virtual) {
+    if (space == 0 || virtual >= USER_SPACE_LIMIT) {
+        return NULL;
+    }
+
+    uint64_t entry = space_root(space)[(virtual >> 39) & 0x1FF];
+    if ((entry & VMM_PRESENT) == 0 || (entry & VMM_HUGE) != 0) {
+        return NULL;
+    }
+    uint64_t *pdpt = (uint64_t *)((entry & ENTRY_ADDRESS_MASK) + hhdm_base);
+
+    entry = pdpt[(virtual >> 30) & 0x1FF];
+    if ((entry & VMM_PRESENT) == 0 || (entry & VMM_HUGE) != 0) {
+        return NULL;
+    }
+    uint64_t *pd = (uint64_t *)((entry & ENTRY_ADDRESS_MASK) + hhdm_base);
+
+    entry = pd[(virtual >> 21) & 0x1FF];
+    if ((entry & VMM_PRESENT) == 0 || (entry & VMM_HUGE) != 0) {
+        return NULL;
+    }
+    uint64_t *pt = (uint64_t *)((entry & ENTRY_ADDRESS_MASK) + hhdm_base);
+
+    return &pt[(virtual >> 12) & 0x1FF];
 }
 
 void vmm_space_destroy(uint64_t space) {
@@ -783,16 +1063,17 @@ void vmm_space_destroy(uint64_t space) {
                 for (uint64_t l = 0; l < ENTRIES_PER_TABLE; l++) {
                     release_user_frame(pt[l]);
                 }
-                release_user_frame(pd_entry);
+                release_user_table(pd_entry);
             }
-            release_user_frame(pdpt_entry);
+            release_user_table(pdpt_entry);
         }
-        release_user_frame(entry);
+        release_user_table(entry);
     }
 
     /* The PML4 address itself carries no flags; mark it present so the
-     * shared release helper sees a frame. */
-    release_user_frame(space | VMM_PRESENT);
+     * shared release helper sees a frame. It is a page-table frame, not a
+     * leaf, so the table counter moves too. */
+    release_user_table(space | VMM_PRESENT);
 
     if (user_spaces != 0) {
         user_spaces--;
@@ -805,4 +1086,8 @@ uint64_t vmm_user_space_count(void) {
 
 uint64_t vmm_user_frame_count(void) {
     return user_frames;
+}
+
+uint64_t vmm_user_table_count(void) {
+    return user_tables;
 }

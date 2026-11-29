@@ -8,6 +8,41 @@
 /* Timer ticks a thread may run before the timer preempts it. */
 #define SCHED_SLICE_TICKS 10
 
+/*
+ * Scheduler accounting (Milestone 11). Every field is a real counter
+ * incremented on the path it names -- none is derived or estimated, so a boot
+ * test can assert exact relationships (switches == non-idle context switches,
+ * run_ticks sums to ticks actually dispatched, and so on).
+ */
+struct scheduler_stats {
+    uint64_t switches;       /* context switches between two threads       */
+    uint64_t preemptions;    /* switches forced by the timer               */
+    uint64_t yields;         /* voluntary switches requested by a thread   */
+    uint64_t blocks;         /* threads that parked on a wait channel      */
+    uint64_t wakeups;        /* threads moved from wait to ready           */
+    uint64_t sleeps;         /* threads that blocked on a deadline         */
+    uint64_t idle_ticks;     /* ticks with no runnable thread              */
+    uint64_t max_ready;      /* most threads ever ready at once            */
+    uint64_t reaped;         /* dead threads whose stacks were freed       */
+};
+
+/* Snapshot the counters. */
+void scheduler_get_stats(struct scheduler_stats *out);
+
+/* Record one voluntary yield (called by thread_yield). */
+void scheduler_note_yield(void);
+
+/*
+ * Change a thread's priority (clamped to the valid range). A thread that is
+ * not the current one simply runs at the new class next time it is picked; a
+ * higher-priority thread becoming ready asks for a reschedule so it does not
+ * wait for the current thread's slice to run out.
+ */
+void scheduler_set_priority(struct thread *thread, int priority);
+
+/* The priority the thread is running at (default when unknown). */
+int scheduler_priority(const struct thread *thread);
+
 /* Initialise the scheduler; the calling context becomes the boot/idle thread. */
 void scheduler_init(void);
 
@@ -46,6 +81,10 @@ void scheduler_block(uint64_t channel);
 
 /* Move every thread blocked on `channel` back to the ready queue. */
 uint64_t scheduler_wake_all(uint64_t channel);
+
+/* Move one thread blocked on `channel` back to the ready queue (the oldest
+ * waiter). Returns 1 when a thread was woken, 0 when nobody was waiting. */
+uint64_t scheduler_wake_one(uint64_t channel);
 
 /* Threads blocked on a wait channel right now. */
 uint64_t scheduler_blocked_count(void);

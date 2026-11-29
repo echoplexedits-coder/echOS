@@ -47,7 +47,27 @@
 #define SYS_READDIR 16 /* readdir(fd, &entry)     - 1, 0 at end, or -errno   */
 #define SYS_MEMINFO 17 /* meminfo(&meminfo)       - 0 or -errno             */
 #define SYS_CLEAR   18 /* clear()                 - 0 (clears the console)  */
-#define SYS_SYSCALL_COUNT 19
+
+/*
+ * Milestone 11. Same convention, with the fourth argument in r10 (the x86_64
+ * syscall register, kept even though this kernel enters through int 0x80 so
+ * the ABI stays portable to a SYSCALL gate later).
+ */
+#define SYS_MMAP       19 /* mmap(addr, len, prot, flags) - base or -errno  */
+#define SYS_MUNMAP     20 /* munmap(addr, len)       - 0 or -errno            */
+#define SYS_MPROTECT   21 /* mprotect(addr, len, prot) - 0 or -errno         */
+#define SYS_MEMSTATS   22 /* memstats(&stats)        - 0 or -errno            */
+#define SYS_UNAME      23 /* uname(&uts)             - 0 or -errno            */
+#define SYS_CLOCKGETTIME 24 /* clock_gettime(id, &ts) - 0 or -errno          */
+#define SYS_NANOSLEEP  25 /* nanosleep(&ts)          - 0 or -errno            */
+#define SYS_GETPGRP    26 /* getpgrp()               - process group id       */
+#define SYS_SETPGID    27 /* setpgid(pid, pgid)      - 0 or -errno            */
+#define SYS_GETPRIO    28 /* getprio()               - scheduling priority    */
+#define SYS_SETPRIO    29 /* setprio(prio)           - 0 or -errno            */
+#define SYS_SCHEDSTAT  30 /* schedstat(&stats)       - 0 or -errno            */
+#define SYS_FSTAT      31 /* fstat(fd, &stat)        - 0 or -errno            */
+#define SYS_STAT       32 /* stat(path, &stat)       - 0 or -errno            */
+#define SYS_SYSCALL_COUNT 33
 
 /* `int 0x80` is the only gate with DPL 3. */
 #define SYS_VECTOR 0x80
@@ -88,6 +108,31 @@
  * directory interface a process could use yet. */
 
 /* ------------------------------------------------------------------------- */
+/* mmap() / mprotect() (Milestone 11)                                        */
+/* ------------------------------------------------------------------------- */
+
+#define ECHOS_PROT_NONE  0x0
+#define ECHOS_PROT_READ  0x1
+#define ECHOS_PROT_WRITE 0x2
+#define ECHOS_PROT_EXEC  0x4
+
+#define ECHOS_MAP_PRIVATE   0x02
+#define ECHOS_MAP_FIXED     0x10
+#define ECHOS_MAP_ANONYMOUS 0x20
+
+/* Map flags this kernel accepts. Anything else -- file-backed mappings, MAP_
+ * SHARED -- is refused with ENOTSUP rather than half-implemented: the VFS has
+ * no page cache to back a file mapping, and a private mapping of file contents
+ * would be a lie about what the program is looking at. */
+#define ECHOS_MAP_SUPPORTED (ECHOS_MAP_PRIVATE | ECHOS_MAP_ANONYMOUS)
+
+/* Clock ids for SYS_CLOCKGETTIME. There is no RTC driver, so there is no
+ * realtime clock to report; asking for it is an explicit error, never a
+ * fabricated date. */
+#define ECHOS_CLOCK_MONOTONIC 0
+#define ECHOS_CLOCK_UPTIME    1
+
+/* ------------------------------------------------------------------------- */
 /* Error numbers                                                             */
 /* ------------------------------------------------------------------------- */
 
@@ -112,6 +157,9 @@
 #define ECHOS_EINVAL  22 /* argument out of range or address misaligned  */
 #define ECHOS_ENOSYS  38 /* syscall number not implemented               */
 #define ECHOS_ENOTSUP 95 /* operation not supported by this filesystem   */
+#define ECHOS_ERANGE  34 /* result or argument out of range              */
+#define ECHOS_ESRCH   3  /* no such process                              */
+#define ECHOS_ENODEV  19 /* no such device                               */
 
 /* ------------------------------------------------------------------------- */
 /* File descriptors                                                          */
@@ -199,6 +247,71 @@ struct echos_dirent {
     uint32_t type;  /* enum echos_dirent_type */
     uint32_t pad0;
     uint64_t size;  /* bytes, 0 for a directory */
+};
+
+/* SYS_STAT/SYS_FSTAT: metadata of one file or directory. There is no
+ * permission model yet and no timestamps are recorded, so mode is a type, not
+ * a permission bitmap, and the time fields are deliberately absent instead of
+ * being filled with zeroes that would look like real timestamps. */
+#define ECHOS_STAT_FILE 0u
+#define ECHOS_STAT_DIRECTORY 1u
+struct echos_stat {
+    uint32_t type;  /* ECHOS_STAT_*                        */
+    uint32_t pad0;
+    uint64_t size;  /* bytes; 0 for a directory            */
+    uint64_t inode; /* 0: the filesystem exposes no inode numbers */
+};
+
+/* SYS_UNAME: identity of the running system. All fields NUL-terminated. */
+struct echos_utsname {
+    char sysname[16];   /* "EchOS"        */
+    char release[16];   /* "0.1"          */
+    char version[32];   /* milestone       */
+    char machine[16];   /* "x86_64"        */
+};
+
+/* SYS_CLOCKGETTIME / SYS_NANOSLEEP: a point or an interval on the monotonic
+ * clock. `seconds` and `nanoseconds` are signed so the syscall can reject
+ * negative intervals instead of wrapping them into a long sleep. */
+struct echos_timespec {
+    int64_t seconds;
+    int64_t nanoseconds;
+};
+
+/* SYS_SCHEDSTAT: real scheduler counters (see kernel/sched/scheduler.c). */
+struct echos_schedstat {
+    uint64_t switches;
+    uint64_t preemptions;
+    uint64_t yields;
+    uint64_t blocks;
+    uint64_t wakeups;
+    uint64_t sleeps;
+    uint64_t idle_ticks;
+    uint64_t max_ready;
+    uint64_t reaped;
+    uint64_t threads;     /* threads created since boot            */
+    uint64_t live_threads;/* threads not yet finished              */
+    uint64_t priority;    /* the calling thread's priority         */
+};
+
+/* SYS_MEMSTATS: the physical allocator's own view, including the diagnostics
+ * that make a leak or a double free visible from ring 3. */
+struct echos_memstats {
+    uint64_t frames_total;
+    uint64_t frames_free;
+    uint64_t frames_used;
+    uint64_t frames_peak;
+    uint64_t frames_shared;   /* mapped by more than one space */
+    uint64_t alloc_calls;
+    uint64_t release_calls;
+    uint64_t double_frees;    /* refused releases, zero on a healthy boot */
+    uint64_t out_of_memory;
+    uint64_t largest_free_run;/* frames                     */
+    uint64_t user_frames;     /* every user-space frame: leaves and tables */
+    uint64_t user_tables;     /* page-table frames inside the count above */
+    uint64_t user_spaces;
+    uint64_t page_size;
+    uint64_t tick_hz;
 };
 
 /* SYS_MEMINFO: real counters, never estimates. */

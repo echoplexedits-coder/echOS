@@ -24,4 +24,22 @@ echos_syscall3:
     ret
 .size echos_syscall3, . - echos_syscall3
 
+/*
+ * long echos_syscall4(long number, long a1, long a2, long a3, long a4)
+ *
+ * The fourth argument travels in r10, matching the x86_64 syscall ABI the
+ * kernel's dispatcher reads (see <echos/abi.h>). mmap() needs four arguments.
+ */
+.global echos_syscall4
+.type echos_syscall4, @function
+echos_syscall4:
+    movq %rdi, %rax              /* syscall number */
+    movq %rsi, %rdi              /* argument 1 */
+    movq %rdx, %rsi              /* argument 2 */
+    movq %rcx, %rdx              /* argument 3 */
+    movq %r8, %r10               /* argument 4 */
+    int $0x80
+    ret
+.size echos_syscall4, . - echos_syscall4
+
 .section .note.GNU-stack, "", @progbits

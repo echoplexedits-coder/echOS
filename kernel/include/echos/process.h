@@ -5,6 +5,7 @@
 #include <echos/types.h>
 #include <echos/elf.h>
 #include <echos/fd.h>
+#include <echos/vma.h>
 
 /*
  * A process is a program image plus everything it owns: one address space, one
@@ -124,11 +125,13 @@ struct process *process_create(const struct process_spec *spec,
 bool process_start(struct process *process);
 
 /*
- * Fork the calling process. The child gets a private copy of every user page
- * (eager copy: writable data is independent immediately), a copy of the
- * descriptor table, and a thread that returns from the same instruction with
- * rax = 0. The parent's rax becomes the child's pid. Returns the child pid, or
- * a negative -errno with nothing left behind.
+ * Fork the calling process. Writable pages are shared copy-on-write: both
+ * spaces map them read-only, the first store on either side takes a private
+ * copy, and untouched lazy pages stay untouched in both. Read-only pages are
+ * shared. The child also gets a copy of the descriptor table and the area
+ * list, and a thread that returns from the same instruction with rax = 0. The
+ * parent's rax becomes the child's pid. Returns the child pid, or a negative
+ * -errno with nothing left behind.
  *
  * `regs` is the parent's user state at the syscall boundary.
  */
@@ -227,5 +230,64 @@ bool process_info_get(uint32_t index, struct process_info *out);
 
 /* Joinable children of `parent` still alive or uncollected. */
 uint32_t process_child_count(const struct process *parent);
+
+/* ---- anonymous memory, demand paging and copy-on-write (Milestone 11) --- */
+
+/*
+ * Try to resolve a user page fault inside `process`. Returns true when the
+ * fault was a normal event -- a copy-on-write store or the first touch of a
+ * lazy anonymous page -- and the faulting instruction can be retried.
+ * Returns false for anything the process must not do, or when the frame for a
+ * legitimate fault could not be allocated; the caller then kills the process.
+ */
+bool process_handle_fault(struct process *process, uint64_t error,
+                          uint64_t address);
+
+/*
+ * Create an anonymous lazy mapping of `length` bytes (rounded up to pages).
+ * `hint` 0 lets the kernel choose from the process's mmap window; a non-zero
+ * hint must be free exactly as asked. On success `*address_out` is the base
+ * and 0 is returned; otherwise a negative -errno.
+ */
+int64_t process_map_anon(struct process *process, uint64_t hint,
+                         uint64_t length, uint64_t prot,
+                         uint64_t *address_out);
+
+/* Release [address, address+length): unmap the anonymous pages that exist and
+ * shrink or split the areas that cover them. */
+int64_t process_unmap(struct process *process, uint64_t address,
+                      uint64_t length);
+
+/* Change the permissions of a whole existing anonymous area. */
+int64_t process_protect(struct process *process, uint64_t address,
+                        uint64_t length, uint64_t prot);
+
+/* The process's area list, for the mmap-family syscalls and diagnostics. */
+struct vma_space *process_vma_space(struct process *process);
+uint64_t process_mmap_hint(const struct process *process);
+void process_set_mmap_hint(struct process *process, uint64_t hint);
+
+/* Copy-on-write pages privatised, and lazy pages created, since boot. */
+uint64_t process_cow_fault_count(void);
+uint64_t process_demand_page_count(void);
+
+/* ---- process groups, sessions and scheduling class (Milestone 11) ------- */
+
+/* The process's group id: its pid until it moves itself or is moved. */
+uint32_t process_pgid(const struct process *process);
+
+/*
+ * setpgid(pid, pgid): move `pid` (0 meaning the caller, which may also name a
+ * direct child) into group `pgid` (0 meaning the target's own pid). The target
+ * group must already exist: a group is the set of live processes carrying that
+ * id, so creating one out of thin air would create a group nobody can signal.
+ * Returns 0 or a negative -errno (ESRCH, EPERM, EINVAL).
+ */
+int64_t process_setpgid(struct process *caller, int64_t pid, int64_t pgid);
+
+/* Scheduling priority of the process's thread (THREAD_PRIORITY_DEFAULT
+ * before it starts). */
+int process_priority(const struct process *process);
+void process_set_priority(struct process *process, int priority);
 
 #endif /* ECHOS_PROCESS_H */

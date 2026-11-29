@@ -138,6 +138,78 @@ int console_clear(void) {
     return (int)check(echos_syscall3(SYS_CLEAR, 0, 0, 0));
 }
 
+/* ---- Milestone 11 ------------------------------------------------------- */
+
+void *mmap(void *addr, size_t length, int prot, int flags) {
+    long result = echos_syscall4(SYS_MMAP, (long)(uintptr_t)addr, (long)length,
+                                 prot, flags);
+    if (result < 0 && result >= -4095) {
+        errno = (int)(-result);
+        return MAP_FAILED;
+    }
+    return (void *)(uintptr_t)result;
+}
+
+int munmap(void *addr, size_t length) {
+    return (int)check(echos_syscall3(SYS_MUNMAP, (long)(uintptr_t)addr,
+                                     (long)length, 0));
+}
+
+int mprotect(void *addr, size_t length, int prot) {
+    return (int)check(echos_syscall3(SYS_MPROTECT, (long)(uintptr_t)addr,
+                                     (long)length, prot));
+}
+
+int memstats(struct echos_memstats *out) {
+    return (int)check(
+        echos_syscall3(SYS_MEMSTATS, (long)(uintptr_t)out, 0, 0));
+}
+
+int uname(struct echos_utsname *out) {
+    return (int)check(echos_syscall3(SYS_UNAME, (long)(uintptr_t)out, 0, 0));
+}
+
+int clock_gettime(int clock_id, struct echos_timespec *out) {
+    return (int)check(echos_syscall3(SYS_CLOCKGETTIME, clock_id,
+                                     (long)(uintptr_t)out, 0));
+}
+
+int nanosleep(const struct echos_timespec *request) {
+    return (int)check(
+        echos_syscall3(SYS_NANOSLEEP, (long)(uintptr_t)request, 0, 0));
+}
+
+int getpgrp(void) {
+    return (int)echos_syscall3(SYS_GETPGRP, 0, 0, 0);
+}
+
+int setpgid(int pid, int pgid) {
+    return (int)check(echos_syscall3(SYS_SETPGID, pid, pgid, 0));
+}
+
+int getprio(void) {
+    return (int)echos_syscall3(SYS_GETPRIO, 0, 0, 0);
+}
+
+int setprio(int priority) {
+    return (int)check(echos_syscall3(SYS_SETPRIO, priority, 0, 0));
+}
+
+int schedstat(struct echos_schedstat *out) {
+    return (int)check(
+        echos_syscall3(SYS_SCHEDSTAT, (long)(uintptr_t)out, 0, 0));
+}
+
+int fstat(int fd, struct echos_stat *out) {
+    return (int)check(
+        echos_syscall3(SYS_FSTAT, fd, (long)(uintptr_t)out, 0));
+}
+
+int stat(const char *path, struct echos_stat *out) {
+    return (int)check(echos_syscall3(SYS_STAT, (long)(uintptr_t)path,
+                                     (long)(uintptr_t)out, 0));
+}
+
 const char *process_state_name(uint32_t state) {
     switch (state) {
         case ECHOS_PROC_CREATED: return "created";

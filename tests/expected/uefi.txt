@@ -134,7 +134,7 @@ PROCESSTEST: child sees 2 processes, parent blocked
 PROCESSTEST: process table and memory counters are consistent
 DIRTEST: root has 5 entries
 DIRTEST: root entries, types, sizes and long names correct
-DIRTEST: /BIN has 19 entries
+DIRTEST: /BIN has 21 entries
 DIRTEST: empty directory lists nothing and stops cleanly
 DIRTEST: nested directory has DEEP.TXT (27 bytes), /LEVEL1 has 1 entries
 DIRTEST: enumeration and every error path correct
@@ -154,3 +154,30 @@ Syscalls    : 83 exit, 9 open,
 , 28 rejected,
 User test   : 89 processes created, 83 reaped cleanly, 6 killed by their own fault, 29 refused
 User test   : same virtual page in every space, separate frames, heap back to
+# ------------------------------------------------------------- Milestone 11
+# Physical frame refcounts, copy-on-write and demand paging, priority
+# scheduling, the synchronization primitives, per-thread FPU state, and the
+# ring 3 memory interface. Free-frame totals differ between firmware paths, so
+# the allocator line is matched from its qualitative half.
+0 shared, refcount 1->2->1->0 verified, 0 double frees
+VMM COW     : 1 frame shared by 2 spaces, write copied it, unmap released it, 0 frames leaked
+Scheduler   : priority 29 ran before priority 2, ties keep round-robin
+Sync        : mutex 500/500, spinlock 500/500, semaphore handshake, condvar wakeup, 0 leaked stacks
+MMAPTEST: lazy mapping 0x0000100000000000, 8 pages, 0 leaf frames spent
+MMAPTEST: demand paging created 8 zero-filled leaf frames
+MMAPTEST: fork shared 8 pages, child COW store isolated
+MMAPTEST: read-only and unmapped stores each killed one child
+MMAPTEST: partial munmap released 2 of 8 leaf frames
+MMAPTEST: VMA limit reached after 62 extra mappings, all released
+MMAPTEST: all mappings released, 8 leaf frames back to the allocator
+MMAPTEST: OK
+FPUTEST: start pid
+FPUTEST: 3000 x 1/3 = 0x408f400000000181 (error 0x3dc8100000000000)
+FPUTEST: live SSE value survived 4 yields: 0x4023400000000000
+FPUTEST: parent and child MXCSR values stayed separate
+FPUTEST: concurrent children kept their own rounding modes
+FPUTEST: OK
+User memory : mmap/demand/COW/mprotect/munmap from ring 3, 2 contained faults, 0 leaked frames
+FPU test    : SSE arithmetic, live XMM across switches, MXCSR isolated between 4 processes
+Milestone 11: allocator, COW, priorities, sync, FPU and the user memory interface verified
+

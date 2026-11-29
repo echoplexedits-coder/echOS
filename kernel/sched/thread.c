@@ -48,6 +48,8 @@ struct thread *thread_create_pending(const char *name, void (*entry)(void *arg),
         return NULL;
     }
     thread->stack_size = THREAD_STACK_SIZE;
+    thread->priority = THREAD_PRIORITY_DEFAULT;
+    thread->fpu_valid = false;
 
     /*
      * The stack grows downward. context_switch() pushes the restore values
@@ -104,6 +106,7 @@ void thread_exit(void) {
 }
 
 void thread_yield(void) {
+    scheduler_note_yield();
     schedule();
 }
 

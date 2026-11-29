@@ -20,6 +20,7 @@
 #include <echos/thread.h>
 #include <echos/process.h>
 #include <echos/heap.h>
+#include <echos/fpu.h>
 #include <echos/irq.h>
 #include <echos/pit.h>
 #include <echos/types.h>
@@ -45,6 +46,9 @@ static uint64_t wait_count = 0;
 static bool resched_pending = false;
 static uint32_t slice_counter = 0;
 static uint64_t reaped_total = 0;
+static uint64_t ready_size = 0;
+static bool preempting = false;
+static struct scheduler_stats stats;
 
 /* Append to the ready queue. Caller holds the interrupt lock. */
 static void ready_append(struct thread *thread) {
@@ -56,6 +60,21 @@ static void ready_append(struct thread *thread) {
         ready_head = thread;
     }
     ready_tail = thread;
+    ready_size++;
+    if (ready_size > stats.max_ready) {
+        stats.max_ready = ready_size;
+    }
+
+    /*
+     * A thread that enters a higher scheduling class than the running thread
+     * asks for the CPU at the next scheduling point instead of waiting for the
+     * current slice to expire. Same-class arrivals keep plain round-robin.
+     */
+    if (current_thread != NULL && current_thread != thread &&
+        current_thread->state == THREAD_RUNNING &&
+        thread->priority > current_thread->priority) {
+        resched_pending = true;
+    }
 }
 
 /*
@@ -70,6 +89,10 @@ static void ready_push_front(struct thread *thread) {
     ready_head = thread;
     if (ready_tail == NULL) {
         ready_tail = thread;
+    }
+    ready_size++;
+    if (ready_size > stats.max_ready) {
+        stats.max_ready = ready_size;
     }
 }
 
@@ -87,6 +110,9 @@ static void ready_remove(struct thread *thread) {
                     ready_tail = node;
                 }
             }
+            if (ready_size != 0) {
+                ready_size--;
+            }
             if (thread->state == THREAD_READY) {
                 thread->state = THREAD_RUNNING;
             }
@@ -97,11 +123,45 @@ static void ready_remove(struct thread *thread) {
 }
 
 static uint64_t ready_count(void) {
-    uint64_t count = 0;
+    return ready_size;
+}
+
+/*
+ * Highest priority first, then oldest arrival. A linear scan is the honest
+ * data structure here: the queue holds at most PROCESS_MAX runnable threads and
+ * the scan costs less than maintaining 32 separate lists would, while making
+ * the policy obvious from the code. Ties keep round-robin order because the
+ * scan stops at the first thread of the best class.
+ */
+static struct thread *pick_next(void) {
+    struct thread *best = NULL;
     for (struct thread *node = ready_head; node != NULL; node = node->next) {
-        count++;
+        if (best == NULL || node->priority > best->priority) {
+            best = node;
+        }
     }
-    return count;
+    return best;
+}
+
+/* Remove and return `thread` from the ready list. Caller holds the lock. */
+static void ready_take(struct thread *thread) {
+    struct thread **link = &ready_head;
+    struct thread *previous = NULL;
+    while (*link != NULL) {
+        if (*link == thread) {
+            *link = thread->next;
+            if (ready_tail == thread) {
+                ready_tail = previous;
+            }
+            thread->next = NULL;
+            if (ready_size != 0) {
+                ready_size--;
+            }
+            return;
+        }
+        previous = *link;
+        link = &(*link)->next;
+    }
 }
 
 /*
@@ -128,6 +188,7 @@ static void reap_zombies(uint64_t live_stack) {
         kfree(zombie->stack_base);
         kfree(zombie);
         reaped_total++;
+        stats.reaped++;
 
         /*
          * The address space is deliberately *not* destroyed here. It belongs to
@@ -160,6 +221,7 @@ void scheduler_init(void) {
     idle->name = "idle";
     idle->stack_base = NULL;
     idle->stack_size = 0;
+    idle->priority = THREAD_PRIORITY_MIN;
 
     current_thread = idle;
     ready_head = NULL;
@@ -168,10 +230,20 @@ void scheduler_init(void) {
     zombies = NULL;
     resched_pending = false;
     slice_counter = 0;
+    ready_size = 0;
+    preempting = false;
+    stats = (struct scheduler_stats){0};
 }
 
 void scheduler_tick(void) {
     uint64_t now = timer_ticks();
+
+    if (current_thread != NULL) {
+        current_thread->run_ticks++;
+    }
+    if (ready_size == 0) {
+        stats.idle_ticks++;
+    }
 
     /* Return every sleeper whose deadline has passed to the ready queue. */
     struct thread **link = &sleep_list;
@@ -252,14 +324,24 @@ void schedule(void) {
         return;
     }
 
-    struct thread *next = ready_head;
-    ready_head = next->next;
-    if (ready_head == NULL) {
+    struct thread *next = pick_next();
+    if (next == NULL) {
+        ready_head = NULL;
         ready_tail = NULL;
+        ready_size = 0;
+        resched_pending = false;
+        irq_restore(flags);
+        return;
     }
-    next->next = NULL;
     next->state = THREAD_RUNNING;
+    next->switches_in++;
+    stats.switches++;
+    if (preempting) {
+        stats.preemptions++;
+        preempting = false;
+    }
 
+    ready_take(next);
     if (prev->state == THREAD_DEAD) {
         prev->next = zombies;
         zombies = prev;
@@ -317,7 +399,17 @@ void schedule(void) {
     }
 
     if (prev != next) {
+        /*
+         * The FPU state travels with the thread. Save the outgoing thread's
+         * 512-byte image, load the incoming one (or reset to defaults for a
+         * thread that has never run), and when this thread is scheduled again
+         * -- which is where this call returns -- put its own state back, since
+         * whoever ran in between left its own in the registers.
+         */
+        fpu_save(prev);
+        fpu_restore(next);
         context_switch(prev, next);
+        fpu_restore(prev);
     }
 
     irq_restore(flags);
@@ -336,7 +428,53 @@ void scheduler_preempt(void) {
         resched_pending = false;
         return;
     }
+    preempting = true;
     schedule();
+    preempting = false;
+}
+
+void scheduler_note_yield(void) {
+    uint64_t flags = irq_save_disable();
+    stats.yields++;
+    irq_restore(flags);
+}
+
+void scheduler_set_priority(struct thread *thread, int priority) {
+    if (thread == NULL) {
+        return;
+    }
+    if (priority < THREAD_PRIORITY_MIN) {
+        priority = THREAD_PRIORITY_MIN;
+    }
+    if (priority > THREAD_PRIORITY_MAX) {
+        priority = THREAD_PRIORITY_MAX;
+    }
+
+    uint64_t flags = irq_save_disable();
+    thread->priority = priority;
+    /* Lowering the running thread's class is what lets a waiting peer in; the
+     * next tick notices it. Raising one that is already runnable does the
+     * same for the opposite reason. */
+    if (current_thread != NULL && thread != current_thread &&
+        thread->state == THREAD_READY &&
+        thread->priority > current_thread->priority) {
+        resched_pending = true;
+    }
+    irq_restore(flags);
+}
+
+int scheduler_priority(const struct thread *thread) {
+    return (thread != NULL) ? thread->priority : THREAD_PRIORITY_DEFAULT;
+}
+
+void scheduler_get_stats(struct scheduler_stats *out) {
+    if (out == NULL) {
+        return;
+    }
+    uint64_t flags = irq_save_disable();
+    *out = stats;
+    out->reaped = reaped_total;
+    irq_restore(flags);
 }
 
 void scheduler_block_current(uint64_t wake_tick) {
@@ -351,6 +489,7 @@ void scheduler_block_current(uint64_t wake_tick) {
     self->wake_tick = wake_tick;
     self->sleep_next = sleep_list;
     sleep_list = self;
+    stats.sleeps++;
 
     /*
      * Sleep until the timer wakes us. With other threads runnable we switch
@@ -394,6 +533,7 @@ void scheduler_block(uint64_t channel) {
     self->wait_next = wait_list;
     wait_list = self;
     wait_count++;
+    stats.blocks++;
 
     for (;;) {
         if (self->state != THREAD_BLOCKED) {
@@ -468,6 +608,39 @@ uint64_t scheduler_wake_all(uint64_t channel) {
             woken++;
         }
     }
+    stats.wakeups += woken;
+    irq_restore(flags);
+    return woken;
+}
+
+uint64_t scheduler_wake_one(uint64_t channel) {
+    if (channel == 0) {
+        return 0;
+    }
+
+    uint64_t flags = irq_save_disable();
+    uint64_t woken = 0;
+    struct thread **link = &wait_list;
+    while (*link != NULL) {
+        struct thread *thread = *link;
+        if (thread->wait_channel != channel) {
+            link = &thread->wait_next;
+            continue;
+        }
+        *link = thread->wait_next;
+        thread->wait_next = NULL;
+        thread->wait_channel = 0;
+        if (wait_count != 0) {
+            wait_count--;
+        }
+        if (thread->state == THREAD_BLOCKED) {
+            ready_append(thread);
+            resched_pending = true;
+            woken = 1;
+        }
+        break;
+    }
+    stats.wakeups += woken;
     irq_restore(flags);
     return woken;
 }

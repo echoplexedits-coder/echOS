@@ -26,7 +26,7 @@ CONTENT="build/testdisk-hello.txt"
 BIN="build/user/bin"
 PROGRAMS="HELLO ARGVTEST FILETEST FAULTTEST PROCESS SPINNER FORKTEST \
          WAITTEST EXECTEST PIPETEST SLEEPTEST PROCESSTEST DIRTEST \
-         INPUTTEST ORPHANTEST SHELL"
+         INPUTTEST ORPHANTEST MMAPTEST FPUTEST SHELL"
 
 if ! command -v mformat >/dev/null 2>&1 ||
    ! command -v mcopy >/dev/null 2>&1; then
