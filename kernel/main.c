@@ -1376,6 +1376,91 @@ static void m11_sync_demo(uint64_t heap_baseline) {
             "handshake, condvar wakeup, 0 leaked stacks\n");
 }
 
+/*
+ * Heap stress and diagnostics. Sizes come from a fixed linear congruential
+ * sequence so a failure is reproducible, every block is filled with a pattern
+ * that depends only on its index and offset, half the blocks are released and
+ * reallocated at different sizes, and then every byte is checked. The heap must
+ * end exactly where it started: the live counter, the list walk and the
+ * high-water mark together show that splitting, coalescing and reuse did not
+ * corrupt or leak anything.
+ */
+#define M11_HEAP_BLOCKS 48
+
+static void m11_heap_pattern(uint8_t *block, uint64_t size, uint64_t tag) {
+    for (uint64_t i = 0; i < size; i++) {
+        block[i] = (uint8_t)(tag * 37 + i * 11 + 3);
+    }
+}
+
+static bool m11_heap_pattern_ok(const uint8_t *block, uint64_t size,
+                                uint64_t tag) {
+    for (uint64_t i = 0; i < size; i++) {
+        if (block[i] != (uint8_t)(tag * 37 + i * 11 + 3)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void m11_heap_demo(uint64_t heap_baseline) {
+    static uint8_t *blocks[M11_HEAP_BLOCKS];
+    static uint64_t sizes[M11_HEAP_BLOCKS];
+    uint64_t live_before = heap_live_bytes();
+    uint64_t peak_before = heap_peak_bytes();
+    uint64_t failures_before = heap_failure_total();
+    uint64_t state = 0x9e3779b97f4a7c15ULL;
+
+    for (uint64_t i = 0; i < M11_HEAP_BLOCKS; i++) {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        sizes[i] = 32 + ((state >> 33) % 353); /* 32..384 bytes */
+        blocks[i] = kmalloc(sizes[i]);
+        if (blocks[i] == NULL) {
+            panic("m11: the heap stress test could not allocate");
+        }
+        m11_heap_pattern(blocks[i], sizes[i], i);
+    }
+
+    /* Release every odd block and take a differently sized one in its place. */
+    for (uint64_t i = 1; i < M11_HEAP_BLOCKS; i += 2) {
+        kfree(blocks[i]);
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        sizes[i] = 16 + ((state >> 31) % 241); /* 16..256 bytes */
+        blocks[i] = kmalloc(sizes[i]);
+        if (blocks[i] == NULL) {
+            panic("m11: the heap stress test could not reuse freed memory");
+        }
+        m11_heap_pattern(blocks[i], sizes[i], i + 128);
+    }
+
+    for (uint64_t i = 0; i < M11_HEAP_BLOCKS; i++) {
+        uint64_t tag = (i & 1) != 0 ? i + 128 : i;
+        if (!m11_heap_pattern_ok(blocks[i], sizes[i], tag)) {
+            panic("m11: the heap corrupted a block it allocated");
+        }
+        kfree(blocks[i]);
+    }
+
+    if (heap_live_bytes() != live_before) {
+        panic("m11: the heap live counter did not return to its baseline");
+    }
+    if (heap_used_bytes() != heap_baseline) {
+        panic("m11: the heap stress test leaked kernel heap");
+    }
+    if (heap_failure_total() != failures_before) {
+        panic("m11: the heap refused an allocation during the stress test");
+    }
+    if (heap_peak_bytes() < peak_before) {
+        panic("m11: the heap high-water mark went backwards");
+    }
+
+    kprintf("Heap diag   : live %llu bytes, peak %llu, largest free %llu, "
+            "%llu allocations, %llu refusals\n",
+            heap_live_bytes(), heap_peak_bytes(),
+            heap_largest_free_bytes(), heap_allocation_total(),
+            heap_failure_total());
+}
+
 static void m11_userspace_demo(uint64_t heap_baseline) {
     uint64_t processes = process_count();
     uint64_t exits = syscall_exit_count();
@@ -1792,6 +1877,7 @@ void kmain(void) {
     m11_vmm_demo();
     m11_priority_demo();
     m11_sync_demo(heap_baseline);
+    m11_heap_demo(heap_baseline);
     m11_userspace_demo(heap_baseline);
 
     if (pmm_double_free_count() != 0) {

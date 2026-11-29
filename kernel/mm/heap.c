@@ -40,6 +40,17 @@ static uint64_t heap_next = HEAP_BASE;
 static uint64_t heap_mapped;
 static uint64_t heap_chunks;
 
+/*
+ * Live accounting for diagnostics. These are updated in the allocator itself
+ * rather than recomputed by walking the list, so the figures stay accurate for
+ * every allocation path (kcalloc, krealloc and the in-kernel users).
+ */
+static uint64_t heap_live;
+static uint64_t heap_peak;
+static uint64_t heap_allocations;
+static uint64_t heap_releases;
+static uint64_t heap_failures;
+
 static uint64_t align_up(uint64_t value, uint64_t alignment) {
     return (value + alignment - 1) & ~(alignment - 1);
 }
@@ -188,6 +199,11 @@ static void *kmalloc_unlocked(size_t size) {
     }
 
     block->flags = 0;
+    heap_live += block->size - BLOCK_HEADER;
+    if (heap_live > heap_peak) {
+        heap_peak = heap_live;
+    }
+    heap_allocations++;
     return (void *)(block + 1);
 }
 
@@ -200,6 +216,9 @@ static void *kmalloc_unlocked(size_t size) {
 void *kmalloc(size_t size) {
     uint64_t flags = irq_save_disable();
     void *memory = kmalloc_unlocked(size);
+    if (memory == NULL) {
+        heap_failures++;
+    }
     irq_restore(flags);
     return memory;
 }
@@ -232,6 +251,8 @@ static void kfree_unlocked(void *pointer) {
         block->magic != BLOCK_MAGIC || (block->flags & BLOCK_FREE) != 0) {
         panic("kfree: pointer was not allocated by kmalloc");
     }
+    heap_live -= block->size - BLOCK_HEADER;
+    heap_releases++;
 
     block->flags |= BLOCK_FREE;
 
@@ -272,6 +293,7 @@ static void *krealloc_unlocked(void *pointer, size_t size) {
 
     if (block->size >= needed) {
         if (block->size - needed >= BLOCK_MINIMUM) {
+            uint64_t before = block->size - BLOCK_HEADER;
             struct block *rest = (struct block *)((uint8_t *)block + needed);
             rest->size = block->size - needed;
             rest->flags = BLOCK_FREE;
@@ -284,6 +306,7 @@ static void *krealloc_unlocked(void *pointer, size_t size) {
             block->next = rest;
             block->size = needed;
             merge_with_next(rest);
+            heap_live -= before - (block->size - BLOCK_HEADER);
         }
         return pointer;
     }
@@ -345,4 +368,37 @@ uint64_t heap_alloc_count(void) {
 
 uint64_t heap_chunk_count(void) {
     return heap_chunks;
+}
+
+uint64_t heap_live_bytes(void) {
+    return heap_live;
+}
+
+uint64_t heap_peak_bytes(void) {
+    return heap_peak;
+}
+
+uint64_t heap_allocation_total(void) {
+    return heap_allocations;
+}
+
+uint64_t heap_release_total(void) {
+    return heap_releases;
+}
+
+uint64_t heap_failure_total(void) {
+    return heap_failures;
+}
+
+uint64_t heap_largest_free_bytes(void) {
+    uint64_t largest = 0;
+    for (struct block *block = heap_first; block != NULL; block = block->next) {
+        if ((block->flags & BLOCK_FREE) != 0) {
+            uint64_t bytes = block->size - BLOCK_HEADER;
+            if (bytes > largest) {
+                largest = bytes;
+            }
+        }
+    }
+    return largest;
 }

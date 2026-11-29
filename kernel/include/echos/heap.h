@@ -35,4 +35,18 @@ uint64_t heap_used_bytes(void);
 uint64_t heap_alloc_count(void);
 uint64_t heap_chunk_count(void);
 
+/*
+ * Live counters maintained by the allocator. heap_live_bytes() is the payload
+ * of every allocated block right now; the peak is the high-water mark since
+ * boot, which is what tells an operator whether a subsystem grew without
+ * bound. Failures count requests the allocator refused (a NULL from kmalloc),
+ * not callers that asked for zero bytes.
+ */
+uint64_t heap_live_bytes(void);
+uint64_t heap_peak_bytes(void);
+uint64_t heap_allocation_total(void);
+uint64_t heap_release_total(void);
+uint64_t heap_failure_total(void);
+uint64_t heap_largest_free_bytes(void);
+
 #endif /* ECHOS_HEAP_H */

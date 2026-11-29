@@ -23,7 +23,7 @@ Only the lower three layers plus part of the kernel subsystem layer, the system
 call interface and a handful of native applications exist today. Each new layer
 is added only when it can be built and tested.
 
-## Current implementation (Milestone 9)
+## Current implementation (Milestone 11)
 
 ### Boot sequence
 
@@ -853,13 +853,88 @@ before reporting success. `scripts/boot-test.sh` performs the QEMU boot test.
   kernel accepts it, so an over-permissive syscall fails the boot test instead
   of quietly leaking kernel memory.
 
+## Memory, scheduling and user state (Milestone 11)
+
+### Physical frames and copy-on-write
+
+Every 4 KiB frame has a one-byte reference count in `.bss`. `pmm_alloc_frame`
+returns a frame with count 1, `pmm_retain_frame` increments, and
+`pmm_free_frame` decrements and only returns the frame to the bitmap at zero;
+a release of a frame whose count is already zero panics instead of corrupting
+the allocator. `pmm_audit()` cross-checks the bitmap, the counters and the
+reference table, and is called at boot after every demo.
+
+Fork uses `vmm_space_clone_cow`: writable user leaves are shared with the
+parent and marked read-only plus a software COW bit (PTE bit 9). A write fault
+with the COW bit `vmm_space_resolve_cow` allocates a private frame, copies the
+page, clears the marker and restores write permission. `vmm_space_protect_page`
+does not copy a COW page whose frame now has a single reference; it simply
+clears the marker, which is what `mprotect(PROT_WRITE)` after a child exits
+needs.
+
+### VMAs and demand paging
+
+`struct vma_space` holds a small fixed array of regions. `mmap` only accepts
+anonymous private mappings, records `VMA_ANON | VMA_LAZY`, and maps nothing;
+the first access faults, `process_handle_fault` finds the region, and
+`vmm_space_map_new_page` installs a zeroed frame with the region's protection.
+A fault outside every region is delivered as a contained process kill, never as
+a kernel panic. `munmap` removes the metadata and unmaps the covered leaves;
+`mprotect` refuses to make a mapping writable that was never writable.
+
+### Kernel access to user memory
+
+Syscalls run with CR0.WP set, so a kernel store into a copy-on-write page would
+fault in ring 0. `user_prepare_write` resolves COW pages and materialises lazy
+pages (`process_handle_fault`) before `copy_to_user`, `read(2)`'s destination
+and any other kernel store; `user_prepare_read` does the demand-page half for
+`copy_from_user`, `exec`'s argv and `write(2)`'s source. A page the program
+made read-only with `mprotect` is not silently overridden: the write is
+reported as `EFAULT`.
+
+### Heap
+
+The heap keeps live, peak, allocation, release and failure counters as it
+splits and coalesces, and can report the largest free block. A boot demo
+allocates 48 blocks of pseudo-random size, verifies every byte, frees and
+reallocates half at different sizes, verifies again and requires the live
+counter, the list walk and the free-frame count to return to their baselines.
+
+### Synchronization and CPU state
+
+`kernel/sync/sync.c` provides a mutex, a spinlock, a counting semaphore, a
+condition variable and wait queues. All sleepers block through
+`scheduler_block`, which saves and restores the interrupt flag itself; no
+primitive sleeps with interrupts disabled or spins with them enabled. The
+scheduler runs a linear priority scan (0–31, default 16) with round-robin
+among equals, keeps per-thread switch/slice statistics, and preserves the
+existing blocking and reaping rules.
+
+Each thread owns a 512-byte FXSAVE image. The scheduler FXSAVEs the outgoing
+thread and FXRSTORs the incoming one on every real switch; CR0.TS is never
+set, so there is no lazy state and no #NM path. `fpu_init` checks CPUID for
+FXSR+SSE+SSE2, enables CR4.OSFXSR/OSXMMEXCPT and CR0.MP only when all three
+are present, and leaves floating point disabled otherwise. AVX/XSAVE is
+deliberately not enabled. `fpu_restore` checks the installed MXCSR against the
+saved image and logs any mismatch.
+
+### Syscall interface
+
+The ABI is now 33 calls (0–32) with `mmap`, `munmap`, `mprotect`, `memstats`,
+`uname`, `clock_gettime`, `nanosleep`, `getpgrp`, `setpgid`, `getprio`,
+`setprio`, `schedstat`, `fstat` and `stat` added to the Milestone 9 set. Return
+values are `-errno`; user pointers are validated page by page; `CLOCK_REALTIME`
+is refused because there is no wall clock, and the monotonic clock is the
+calibrated TSC when available with PIT ticks as the fallback.
+
 ## Planned subsystems
 
-Milestone 10 onwards, in order: a real C library with buffered stdio and file
-positioning, copy-on-write `fork`, signals and job control, writable FAT32 and
-partition tables, then the graphics-backed window manager and desktop services.
-Process lifecycle, IPC, blocking, the console path, directory iteration and the
-user-space shell already exist and are tested on every boot.
+Still ahead: writable FAT32 and partition tables, a buffered C library and
+development tools, signals and job control, a network device driver and socket
+layer, USB/NVMe, and full ACPI power management. Multiprocessor scheduling is
+designed for but not implemented: the scheduler has no per-CPU state. The ring 3
+memory interface, copy-on-write, demand paging, sync primitives, FPU isolation,
+heap diagnostics and the user-space shell exist and are tested on every boot.
 
 Each is added as a real, compiled, tested implementation; the status
 dashboard records what actually exists.

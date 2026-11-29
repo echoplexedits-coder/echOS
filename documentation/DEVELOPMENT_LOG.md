@@ -5,7 +5,56 @@ actually run; output is quoted, not paraphrased.
 
 ---
 
-## 2026-11-29 (latest) — Milestone 9: process lifecycle, IPC and a real shell
+## 2026-11-29 (latest) — Milestone 11: memory, CPU state and process infrastructure
+
+Physical frames now carry reference counts and a double release panics.
+`fork` shares writable pages copy-on-write, anonymous `mmap` regions fault in
+lazily, and ring 3 can `mmap`/`munmap`/`mprotect` and read allocator and
+address-space statistics. The scheduler gained priorities, per-thread FXSAVE
+state keeps x87/SSE registers private, and mutex/spinlock/semaphore/condvar/
+wait-queue primitives are exercised by kernel threads. Syscalls 19–32 and the
+user wrappers were added; `MMAPTEST.ELF` and `FPUTEST.ELF` are new native
+programs.
+
+### Bugs found and fixed by the tests
+
+- The kernel's own `read(2)` store into a forked child's static buffer hit a
+  copy-on-write page and page-faulted in ring 0. User copies now privatise COW
+  pages and materialise lazy ones first (`user_prepare_write/read`), and a
+  store into a page the program explicitly made read-only returns `EFAULT`.
+- A forked child's thread was registered under the parent's name buffer, so
+  its exit log could name an unrelated process. It now copies the name into
+  the child's own slot.
+- `FPUTEST` compared the whole MXCSR word, so the sticky precision-exception
+  flag set by ordinary arithmetic was mistaken for a lost rounding mode; the
+  test now compares the control field, and the kernel verifies FXSAVE images.
+- The COW leak check took its baseline after the address spaces existed, so
+  the two PML4 frames freed at teardown looked like a leak. The baseline now
+  precedes creation and the accounting is exact.
+
+### Commands run
+
+```
+make iso testdisk                 # kernel + 18 user programs
+scripts/boot-test.sh bios         # PASS
+scripts/boot-test.sh uefi         # PASS
+scripts/test-exceptions.sh        # PASS
+scripts/test-input.sh             # PASS
+scripts/test-shell.sh             # PASS
+```
+
+Every result above is QEMU-only; no physical hardware was available.
+
+### Not implemented
+
+No NIC driver exists, so no sockets or networking stack were fabricated; no
+writable FAT32, page cache, USB, NVMe or ACPI power management. `mmap` accepts
+anonymous private mappings only and refuses file-backed/shared mappings with
+`ENOTSUP`. AVX/XSAVE is deliberately unsupported.
+
+---
+
+## 2026-11-29 — Milestone 9: process lifecycle, IPC and a real shell
 
 A process is now a lifecycle object, not a one-shot ELF launch. The kernel
 keeps a 32-slot table of PIDs, parent indices, children masks and enforced

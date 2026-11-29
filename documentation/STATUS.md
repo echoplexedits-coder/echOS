@@ -1,14 +1,17 @@
 # EchOS — development dashboard
 
 Last updated: 2026-11-29
-Version: 0.1 (Milestone 9)
-Current milestone: **9 — process lifecycle and multitasking** (complete: a
+Version: 0.1 (Milestone 11)
+Current milestone: **11 — memory, CPU state and process infrastructure**
+(complete: refcounted frames, copy-on-write fork, demand-paged mmap, heap
+diagnostics, synchronization primitives, per-thread FPU state, priorities and
+process groups; earlier milestones remain in place: a
 32-slot process table with PIDs, parents, children and enforced states, real
 `fork`/`exec`/`waitpid`, blocking wait channels, sleep and yield, 1024-byte
 pipes, a line-buffered console input path, directory iteration, a process
 information syscall, and a native user-space shell that runs built-ins and
-external ELF commands; nineteen syscalls and sixteen applications, all
-exercised on every boot in QEMU)
+external ELF commands; 33 syscalls and 18 applications, all exercised on
+every boot in QEMU)
 
 Status vocabulary: `NOT STARTED`, `IN DEVELOPMENT`, `IMPLEMENTED`,
 `TESTED` (covered by an automated or scripted test), `VERIFIED ON HARDWARE`.
@@ -194,10 +197,10 @@ Status vocabulary: `NOT STARTED`, `IN DEVELOPMENT`, `IMPLEMENTED`,
 - AHCI is polled, issues one command per sector and supports a single SATA
   disk per boot (up to four are recorded). There is no port multiplier, NCQ,
   hotplug or interrupt-driven completion, and ATAPI devices are skipped.
-- The scheduler is round-robin only: no priorities, no per-thread accounting,
-  no CPU affinity. A woken sleeper is pushed to the head of the ready queue,
-  which is enough to keep sleep latency at about one tick but is not a real
-  priority scheme.
+- The scheduler is single-CPU: priorities are a linear scan of the ready
+  queue (0–31, default 16) with round-robin among equals. There is no CPU
+  affinity, no per-CPU state and no SMP support. A woken sleeper is pushed to
+  the head of the ready queue, which keeps sleep latency at about one tick.
 - Scheduling assumes exactly one CPU. Queue updates are protected by disabling
   interrupts, which is a complete lock for the timer but would not be enough
   once a second CPU runs the scheduler concurrently.
@@ -281,3 +284,47 @@ Status vocabulary: `NOT STARTED`, `IN DEVELOPMENT`, `IMPLEMENTED`,
 | Physical x86_64 machines | — | not tested |
 
 No physical hardware compatibility is claimed.
+
+## Milestone 11 — memory and process infrastructure
+
+Status: `TESTED (QEMU only)`. The BIOS and UEFI boot suites, the exception,
+input and interactive-shell scripts, and the new `MMAPTEST.ELF`/`FPUTEST.ELF`
+programs all pass on the current tree. No physical hardware has been used; the
+virtual network device and full ACPI power management remain unimplemented and
+are listed as blockers rather than claimed.
+
+| Component | Status | Evidence |
+| --- | --- | --- |
+| Frame reference counts, shared frames, double-free panic | TESTED | boot demo shares a frame 1→2→1→0, `PMM audit` reports 0 double frees |
+| Allocation failure, rollback and audit | TESTED | `pmm_audit()` at every boot; refusal paths leave the free count unchanged |
+| Copy-on-write `fork` | TESTED | kernel COW demo plus `MMAPTEST` fork/child store; parent page stays `0x5A` |
+| Demand paging of anonymous regions | TESTED | `MMAPTEST` maps 8 pages lazily (0 leaf frames) and faults them in to exactly 8 frames |
+| `mmap`/`munmap`/`mprotect` from ring 3, VMA metadata | TESTED | `MMAPTEST` checks alignment, length overflow, overlap, VMA limit, partial unmap, and two contained faults |
+| Kernel access to COW/lazy user buffers | TESTED | interactive shell test: forked child `read(2)`s into a static buffer without a ring 0 fault |
+| Heap diagnostics and stress | TESTED | random 48-block alloc/free/realloc/verify demo; live, peak, largest free, allocation and failure counts |
+| Mutex, spinlock, semaphore, condition variable, wait queues | TESTED | boot demo: 500/500 increments under each lock, semaphore handshake, condvar wakeup, no leaked stacks |
+| Per-thread FPU/SSE state (FXSAVE/FXRSTOR) | TESTED | `FPUTEST`: live XMM across switches, MXCSR isolated between four processes, restore verified against the saved image |
+| Priority scheduling and statistics | TESTED | boot demo: priority 29 runs before 2; equal priorities stay round-robin |
+| Process groups, sessions, per-process priority | TESTED | `getpgrp`/`setpgid`/`getprio`/`setprio`; fork inherits group, session and priority |
+| Syscalls 19–32 and user wrappers | TESTED | `mmaptest`, `fputest`, shell and existing suites exercise every new call, including invalid-input refusals |
+
+Limitations introduced or still present:
+
+- `mmap` supports anonymous private mappings only. File-backed and `MAP_SHARED`
+  mappings are refused with `ENOTSUP` because there is no page cache and x86
+  cannot deny a user process read access to a mapped page; `MAP_FIXED` and
+  `PROT_NONE` are refused for the same reason.
+- A forked child starts with the documented default FPU state, not the
+  parent's live registers; isolation is guaranteed, inheritance is not
+  (POSIX does not require it either).
+- AVX/XSAVE and the extended processor state are deliberately unsupported.
+  Only CPUs with FXSR+SSE+SSE2 get floating point; anything else is detected
+  and left disabled rather than enabled blindly.
+- `pmm_frame_refcount` is one byte per frame in `.bss`, which is simple and
+  auditable but does not scale to very large RAM; a counted-frame bitmap would
+  be the next step.
+- There is still one CPU: priorities are a linear scan of the ready queue with
+  round-robin among equals, and no affinity or per-CPU structures exist.
+- Networking, sockets, writable FAT32, USB, NVMe and ACPI power management are
+  **not implemented**. There is no NIC driver, so no socket API was invented;
+  `CLOCK_REALTIME` is refused because no wall clock exists.

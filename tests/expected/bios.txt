@@ -164,6 +164,7 @@ User test   : same virtual page in every space, separate frames, heap back to
 VMM COW     : 1 frame shared by 2 spaces, write copied it, unmap released it, 0 frames leaked
 Scheduler   : priority 29 ran before priority 2, ties keep round-robin
 Sync        : mutex 500/500, spinlock 500/500, semaphore handshake, condvar wakeup, 0 leaked stacks
+Heap diag   : live 
 MMAPTEST: lazy mapping 0x0000100000000000, 8 pages, 0 leaf frames spent
 MMAPTEST: demand paging created 8 zero-filled leaf frames
 MMAPTEST: fork shared 8 pages, child COW store isolated

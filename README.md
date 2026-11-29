@@ -11,7 +11,7 @@ it at runtime.
 
 ---
 
-## Current status — Milestone 9 complete
+## Current status — Milestone 11 infrastructure complete
 
 | Milestone | State |
 | --- | --- |
@@ -25,7 +25,8 @@ it at runtime.
 | 7. Ring 3 user mode, per-process address space, `int 0x80` syscalls | implemented, boot-tested in QEMU (BIOS + UEFI); replaced in Milestone 8 by real executables |
 | 8. ELF64 loader, native user programs, per-process file descriptors | implemented, boot-tested in QEMU (BIOS + UEFI); six static ELF64 images are loaded from `/BIN` on the FAT32 volume, run in ring 3, served seven syscalls and reclaimed; ten load/run/exit cycles plus five faulting and fifteen refused loads leave every counter back at its baseline |
 | 9. Process lifecycle, real `fork`/`exec`/`wait`, scheduler blocking, pipes, console input, directory iteration, user-space shell | implemented, boot-tested in QEMU (BIOS + UEFI); sixteen native programs, nineteen syscalls (0-18), a parent/child table with zombies and reparenting, blocking pipe and console IPC, and an interactive shell driven by QEMU monitor keystrokes; 89 processes and 3 churn rounds leave every counter back at its baseline |
-| 10–11 | multiprocessor scheduling, networking: not started |
+| 11 | Memory and process infrastructure: refcounted frames with double-free detection, copy-on-write `fork`, demand-paged anonymous mappings, `mmap`/`munmap`/`mprotect`, VMA manager, heap diagnostics and stress test, mutex/spinlock/semaphore/condvar/wait queues, per-thread FXSAVE state, priority scheduling, process groups and sessions, syscalls 19–32 | implemented, boot-tested in QEMU (BIOS + UEFI); two new ring 3 programs exercise lazy pages, COW across fork, `mprotect`, contained faults, and MXCSR isolation between four processes; every allocator, address-space and FPU counter returns to baseline |
+| 10 / 12 | multiprocessor scheduling, networking, USB, NVMe: not started |
 
 The full, continuously updated dashboard is in
 [documentation/STATUS.md](documentation/STATUS.md); design notes live in
