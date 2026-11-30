@@ -27,6 +27,7 @@ it at runtime.
 | 9. Process lifecycle, real `fork`/`exec`/`wait`, scheduler blocking, pipes, console input, directory iteration, user-space shell | implemented, boot-tested in QEMU (BIOS + UEFI); sixteen native programs, nineteen syscalls (0-18), a parent/child table with zombies and reparenting, blocking pipe and console IPC, and an interactive shell driven by QEMU monitor keystrokes; 89 processes and 3 churn rounds leave every counter back at its baseline |
 | 11 | Memory and process infrastructure: refcounted frames with double-free detection, copy-on-write `fork`, demand-paged anonymous mappings, `mmap`/`munmap`/`mprotect`, VMA manager, heap diagnostics and stress test, mutex/spinlock/semaphore/condvar/wait queues, per-thread FXSAVE state, priority scheduling, process groups and sessions, syscalls 19–32 | implemented, boot-tested in QEMU (BIOS + UEFI); two new ring 3 programs exercise lazy pages, COW across fork, `mprotect`, contained faults, and MXCSR isolation between four processes; every allocator, address-space and FPU counter returns to baseline |
 | 13 | Shell and ABI: quote-aware parsing, `$NAME` expansion, command history, four-stage pipelines, input redirection, `dup2` (syscall 33) | implemented, interactive shell test in QEMU (BIOS) passes; output redirection is refused because the filesystem is still read-only |
+| 14 | Shell, pipeline and descriptor integrity audit: parser edge cases, pipeline ownership and cleanup, `dup2` accounting, and a scheduler ready-queue fix | implemented, boot-tested in QEMU (BIOS + UEFI) and driven interactively (40 checks); found and fixed a ready-queue corruption that deadlocked any three-stage pipeline |
 | 10 / 12 | multiprocessor scheduling, networking, USB, NVMe: not started |
 
 The full, continuously updated dashboard is in
@@ -329,11 +330,11 @@ processes created were killed by their own deliberate fault, and the remaining
 exec's 127 and the shell propagating it). Every exit status is compared with
 what the parent collected, so a lost or invented status fails the test.
 Exactly six ring 3 page faults must be contained one process at a time, and the
-13 refusals the kernel prints must carry their documented error codes (`-9`
+27 refusals the kernel prints must carry their documented error codes (`-9`
 read after close, `-2` missing path, `-95` write-open on a read-only volume,
 `-38` unknown syscall, `-32` pipe write with no reader, `2`/`3`/`4` exec
-failures). The syscall counter must report exactly 28 refused calls, 83 exits,
-9 opens and 89 processes, and `exits + killed-by-fault == processes created`
+failures). The syscall counter must report exactly 40 refused calls, 83 exits,
+13 opens and 89 processes, and `exits + killed-by-fault == processes created`
 is asserted by the kernel itself. A program whose self-check fails exits with
 code 1, which fails the boot test.
 

@@ -128,6 +128,10 @@ PIPETEST: ordering and partial reads correct
 PIPETEST: end of file after the write end closed
 PIPETEST: EPIPE when the reader is gone
 PIPETEST: 2000 bytes through a 1024-byte pipe, blocking both ways
+PIPETEST: dup2(fd, fd), refusals and destination replacement correct
+PIPETEST: a duplicated pipe end keeps its reference to the last close
+PIPETEST: a duplicated file descriptor keeps its own position
+PIPETEST: descriptor numbers are reused after close
 SLEEPTEST: sleep_ticks(0) returned after 0 ticks
 SLEEPTEST: sleep_ms(50) took
 SLEEPTEST: durations, rounding, zero sleep, yield and wake order correct
@@ -151,8 +155,8 @@ shell: /BIN/NOSUCHCOMMAND.ELF: cannot execute (2)
 shell: process
 Lifecycle   : 3 churn rounds, 27 processes, 0 leaked spaces, frames, pipes, descriptors or heap
 Scheduler : 92 threads created, 92 reaped, 0 ready after the lifecycle tests
-Syscalls    : 83 exit, 9 open,
-, 28 rejected,
+Syscalls    : 83 exit, 13 open,
+, 40 rejected,
 User test   : 89 processes created, 83 reaped cleanly, 6 killed by their own fault, 29 refused
 User test   : same virtual page in every space, separate frames, heap back to
 # ------------------------------------------------------------- Milestone 11
@@ -184,3 +188,14 @@ FPU test    : SSE arithmetic, live XMM across switches, MXCSR isolated between 4
 BADCALL: 25 malformed calls refused, kernel intact
 Bad calls   : null/wild pointers, wrapped lengths, bad descriptors and misaligned mappings refused
 Milestone 11: allocator, COW, priorities, sync, FPU and the user memory interface verified
+# Milestone 14: the shell's parser and pipeline edge cases, run in its -c mode
+# so the expected text cannot come from a console echo of what was typed.
+Shell edge  : quotes, escapes, empty words, pipelines and refusals from ring 3
+onetwothree four five
+<  >
+pre$ECHOS post1
+a$ b
+shell: unmatched quote, trailing escape or word too long
+shell: empty command in the pipeline
+shell: at most 4 pipeline stages are supported
+Shell edge  : 11 commands, 4-stage pipelines and refusals verified, 0 leaked descriptors or pipes

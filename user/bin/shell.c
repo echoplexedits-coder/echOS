@@ -5,20 +5,34 @@
  * application, and everything it does goes through syscalls. There is no
  * command parsing in the kernel.
  *
- * The line grammar is deliberately small but real: single and double quotes,
- * backslash escapes, `$NAME` expansion, pipelines of up to four stages with
- * `|`, and input redirection with `<`. Output redirection is refused with an
- * explanation because the filesystem is still read-only — the shell does not
- * pretend a redirect succeeded when there is nothing that can write the file.
+ * The line grammar is deliberately small but real:
+ *
+ *   line    := stage ('|' stage)*                  at most 4 stages
+ *   stage   := word+ ('<' word)?                   one input redirect
+ *   word    := ('\'' literal '\'' | '"' quoted '"' | '\\' char | $NAME | char)+
+ *
+ * Single quotes are literal, double quotes allow `\$`, `\"`, `\\` and
+ * `$NAME`, and `\` outside quotes escapes any one character. A `$NAME` that is
+ * unset expands to nothing; a `$` with no name after it stays literal. An
+ * empty quoted word is a real, empty argument. Up to 8 words per stage, 192
+ * bytes per word or line. Anything the grammar does not accept is refused with
+ * a message and status 2 rather than truncated or half-run.
+ *
+ * Output redirection is refused with an explanation because the filesystem is
+ * still read-only — the shell does not pretend a redirect succeeded when there
+ * is nothing that can write the file.
  *
  * Built-ins are implemented here (cd and pwd need shell state, echo and help
  * are text, clear/ps/mem/uptime and history use shell state or syscalls); any
  * other command is a real executable: the shell forks, the child execs the
  * program and the parent waits for it, printing the exit status. A bare name is
- * looked up in $PATH as NAME.ELF, an argument containing '/' is used as given.
+ * looked up in $PATH as NAME.ELF; a name containing '/' is resolved against the
+ * working directory, an absolute one is used as given.
  *
  * A pipeline runs every stage in its own child process, connected with real
  * pipes and dup2(), so built-ins and external programs compose the same way.
+ * The pipeline's status is the last stage's, and its diagnostics go to fd 2 so
+ * a redirection of standard output cannot swallow them.
  */
 #include <echos/runtime.h>
 #include <echos/string.h>
@@ -163,10 +177,31 @@ static bool is_directory(const char *path) {
     return true;
 }
 
-/* ---- output helpers ----------------------------------------------------- */
+/*
+ * Diagnostics for a command that will be a child process: they belong on
+ * standard error, which is not redirected into a pipe, so `nosuch | cat` still
+ * reports the failure on the console instead of writing it into the pipeline.
+ */
+static void complain(const char *text) {
+    if (text != NULL) {
+        (void)write(ECHOS_FD_STDERR, text, strlen(text));
+    }
+}
 
-static void print_size(uint64_t bytes) {
-    print_uint(bytes);
+static void complain_line(const char *text) {
+    complain(text);
+    complain("\n");
+}
+
+/* Unsigned decimal, for a diagnostic that has to quote a number. */
+static void complain_uint(uint64_t value) {
+    char digits[21];
+    size_t at = sizeof(digits);
+    do {
+        digits[--at] = (char)('0' + value % 10);
+        value /= 10;
+    } while (value != 0);
+    (void)write(ECHOS_FD_STDERR, digits + at, sizeof(digits) - at);
 }
 
 /* ---- built-ins ---------------------------------------------------------- */
@@ -199,18 +234,18 @@ static void command_echo(int argc, char **argv) {
     print("\n");
 }
 
-static void command_ls(int argc, char **argv) {
+static int command_ls(int argc, char **argv) {
     char path[SHELL_PATH_MAX];
     const char *target = (argc > 1) ? argv[1] : ".";
     if (!resolve_path(target, path, sizeof(path))) {
         print_line("ls: path too long");
-        return;
+        return 1;
     }
 
     int fd = opendir(path);
     if (fd < 0) {
         printf("ls: %s: not a directory or not found\n", path);
-        return;
+        return 1;
     }
 
     struct echos_dirent entry;
@@ -220,7 +255,7 @@ static void command_ls(int argc, char **argv) {
             printf("  <dir>  %s\n", entry.name);
         } else {
             print("  ");
-            print_size(entry.size);
+            print_uint(entry.size);
             print("  ");
             print_line(entry.name);
         }
@@ -229,6 +264,7 @@ static void command_ls(int argc, char **argv) {
         print_line("ls: read error");
     }
     close(fd);
+    return (result < 0) ? 1 : 0;
 }
 
 static int copy_stream(int fd) {
@@ -270,18 +306,19 @@ static int command_cat(int argc, char **argv) {
     return status;
 }
 
-static void command_cd(int argc, char **argv) {
+static int command_cd(int argc, char **argv) {
     char path[SHELL_PATH_MAX];
     const char *target = (argc > 1) ? argv[1] : "/";
     if (!resolve_path(target, path, sizeof(path))) {
         print_line("cd: path too long");
-        return;
+        return 1;
     }
     if (!is_directory(path)) {
         printf("cd: %s: not a directory\n", path);
-        return;
+        return 1;
     }
     strlcpy(cwd, path, sizeof(cwd));
+    return 0;
 }
 
 static void command_ps(void) {
@@ -330,11 +367,56 @@ static void command_uptime(void) {
 
 /* ---- command parsing ---------------------------------------------------- */
 
+static bool name_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+
+/*
+ * Expand the `$NAME` at *cursor (quoted or not -- the rule is the same in both,
+ * which is why it lives here once). An unset variable contributes nothing, a
+ * `$` with no name after it is a literal dollar sign, and a quoted value is
+ * never split again. Returns false when the result does not fit.
+ */
+static bool expand_variable(char **cursor, char *out, size_t size,
+                            size_t *written) {
+    char *at = *cursor + 1; /* just past the '$' */
+    char name[32];
+    size_t name_length = 0;
+
+    while (name_char(*at)) {
+        if (name_length + 1 >= sizeof(name)) {
+            return false;
+        }
+        name[name_length++] = *at++;
+    }
+
+    if (name_length == 0) {
+        if (*written + 1 >= size) {
+            return false;
+        }
+        out[(*written)++] = '$';
+        *cursor = at;
+        return true;
+    }
+
+    name[name_length] = '\0';
+    const char *value = getenv(name);
+    if (value != NULL) {
+        for (size_t i = 0; value[i] != '\0'; i++) {
+            if (*written + 1 >= size) {
+                return false;
+            }
+            out[(*written)++] = value[i];
+        }
+    }
+    *cursor = at;
+    return true;
+}
+
 /*
  * Parse one word: quotes, escapes and `$NAME`. Returns false on an
- * unterminated quote or a word that does not fit. Expansion is deliberately
- * textual: an unset variable becomes the empty string, and a quoted value is
- * never split again.
+ * unterminated quote, a trailing escape or a word that does not fit.
  */
 static bool parse_word(char **cursor, char *out, size_t size) {
     char *at = *cursor;
@@ -342,8 +424,7 @@ static bool parse_word(char **cursor, char *out, size_t size) {
 
     while (*at != '\0' && *at != ' ' && *at != '\t' && *at != '|' &&
            *at != '<' && *at != '>') {
-        char c = *at;
-        if (c == '\'') {
+        if (*at == '\'') {
             at++;
             while (*at != '\0' && *at != '\'') {
                 if (written + 1 >= size) {
@@ -357,96 +438,56 @@ static bool parse_word(char **cursor, char *out, size_t size) {
             at++;
             continue;
         }
-        if (c == '"') {
+        if (*at == '"') {
             at++;
             while (*at != '\0' && *at != '"') {
-                if (*at == '\\' && at[1] != '\0' &&
-                    (at[1] == '"' || at[1] == '\\' || at[1] == '$')) {
+                if (*at == '\\' && (at[1] == '"' || at[1] == '\\' ||
+                                     at[1] == '$')) {
                     at++;
-                    c = *at;
-                } else if (*at == '$') {
-                    at++;
-                    char name[32];
-                    size_t name_length = 0;
-                    while ((*at >= 'a' && *at <= 'z') ||
-                           (*at >= 'A' && *at <= 'Z') ||
-                           (*at >= '0' && *at <= '9') || *at == '_') {
-                        if (name_length + 1 >= sizeof(name)) {
-                            return false;
-                        }
-                        name[name_length++] = *at++;
+                    if (written + 1 >= size) {
+                        return false;
                     }
-                    name[name_length] = '\0';
-                    const char *value = (name_length != 0)
-                                            ? getenv(name)
-                                            : NULL;
-                    if (value != NULL) {
-                        for (size_t i = 0; value[i] != '\0'; i++) {
-                            if (written + 1 >= size) {
-                                return false;
-                            }
-                            out[written++] = value[i];
-                        }
+                    out[written++] = *at++;
+                    continue;
+                }
+                if (*at == '$') {
+                    if (!expand_variable(&at, out, size, &written)) {
+                        return false;
                     }
                     continue;
-                } else {
-                    c = *at++;
                 }
                 if (written + 1 >= size) {
                     return false;
                 }
-                out[written++] = c;
+                out[written++] = *at++;
             }
             if (*at != '"') {
-                return false;
+                return false; /* unterminated */
             }
             at++;
             continue;
         }
-        if (c == '\\') {
+        if (*at == '\\') {
             at++;
             if (*at == '\0') {
+                return false; /* trailing escape */
+            }
+            if (written + 1 >= size) {
                 return false;
             }
-            c = *at++;
-        } else if (c == '$') {
-            at++;
-            char name[32];
-            size_t name_length = 0;
-            while ((*at >= 'a' && *at <= 'z') ||
-                   (*at >= 'A' && *at <= 'Z') ||
-                   (*at >= '0' && *at <= '9') || *at == '_') {
-                if (name_length + 1 >= sizeof(name)) {
-                    return false;
-                }
-                name[name_length++] = *at++;
-            }
-            if (name_length == 0) {
-                /* A lone '$' is a literal dollar sign. */
-                if (written + 1 >= size) {
-                    return false;
-                }
-                out[written++] = '$';
-                continue;
-            }
-            name[name_length] = '\0';
-            const char *value = getenv(name);
-            if (value != NULL) {
-                for (size_t i = 0; value[i] != '\0'; i++) {
-                    if (written + 1 >= size) {
-                        return false;
-                    }
-                    out[written++] = value[i];
-                }
+            out[written++] = *at++;
+            continue;
+        }
+        if (*at == '$') {
+            if (!expand_variable(&at, out, size, &written)) {
+                return false;
             }
             continue;
-        } else {
-            at++;
         }
         if (written + 1 >= size) {
             return false;
         }
-        out[written++] = c;
+        out[written++] = *at++;
     }
 
     out[written] = '\0';
@@ -510,7 +551,8 @@ static int parse_line(char *text, struct shell_stage *stages) {
             }
             if (!parse_word(&at, words[count][stage->argc],
                             sizeof(words[count][stage->argc]))) {
-                print_line("shell: unmatched quote or word too long");
+                print_line("shell: unmatched quote, trailing escape or word "
+                           "too long");
                 return -1;
             }
             stage->argv[stage->argc] = words[count][stage->argc];
@@ -535,11 +577,30 @@ static int parse_line(char *text, struct shell_stage *stages) {
 
 /* ---- external commands --------------------------------------------------- */
 
-/* PATH lookup: a bare name becomes /BIN/<UPPERCASE>.ELF. */
+/*
+ * Command lookup: a bare name becomes $PATH/<UPPERCASE>.ELF, and a name that
+ * contains a '/' is a path, resolved against the working directory. Every
+ * result is absolute because exec() requires it, and an over-long path is
+ * refused instead of silently truncated into a different file.
+ */
 static bool lookup_command(const char *name, char *out, size_t size) {
     if (name[0] == '/') {
+        size_t length = strlen(name);
+        if (length + 1 > size) {
+            return false;
+        }
         strlcpy(out, name, size);
         return true;
+    }
+    const char *slash = NULL;
+    for (const char *cursor = name; *cursor != '\0'; cursor++) {
+        if (*cursor == '/') {
+            slash = cursor;
+            break;
+        }
+    }
+    if (slash != NULL) {
+        return resolve_path(name, out, size);
     }
     const char *path = getenv("PATH");
     if (path == NULL) {
@@ -592,15 +653,13 @@ static int execute_builtin(int argc, char **argv) {
         return 0;
     }
     if (strcmp(name, "ls") == 0) {
-        command_ls(argc, argv);
-        return 0;
+        return command_ls(argc, argv);
     }
     if (strcmp(name, "cat") == 0) {
         return command_cat(argc, argv);
     }
     if (strcmp(name, "cd") == 0) {
-        command_cd(argc, argv);
-        return 0;
+        return command_cd(argc, argv);
     }
     if (strcmp(name, "history") == 0) {
         command_history();
@@ -637,27 +696,31 @@ static __attribute__((noreturn)) void run_stage_child(struct shell_stage *stage,
                                                        int pipe_fds[][2],
                                                        int pipe_count) {
     if (read_fd >= 0 && dup2(read_fd, ECHOS_FD_STDIN) < 0) {
-        print_line("shell: cannot connect the pipe input");
+        complain_line("shell: cannot connect the pipe input");
         exit(1);
     }
     if (write_fd >= 0 && dup2(write_fd, ECHOS_FD_STDOUT) < 0) {
-        print_line("shell: cannot connect the pipe output");
+        complain_line("shell: cannot connect the pipe output");
         exit(1);
     }
 
     if (stage->input != NULL) {
         char path[SHELL_PATH_MAX];
         if (!resolve_path(stage->input, path, sizeof(path))) {
-            print_line("shell: path too long");
+            complain_line("shell: path too long");
             exit(1);
         }
         int fd = open(path, O_RDONLY);
         if (fd < 0) {
-            printf("shell: %s: cannot open\n", path);
+            complain("shell: ");
+            complain(path);
+            complain_line(": cannot open");
             exit(1);
         }
         if (dup2(fd, ECHOS_FD_STDIN) < 0) {
-            printf("shell: %s: cannot redirect input\n", path);
+            complain("shell: ");
+            complain(path);
+            complain_line(": cannot redirect input");
             close(fd);
             exit(1);
         }
@@ -676,19 +739,25 @@ static __attribute__((noreturn)) void run_stage_child(struct shell_stage *stage,
 
     char path[SHELL_PATH_MAX];
     if (!lookup_command(stage->argv[0], path, sizeof(path))) {
-        print_line("shell: command path too long");
+        complain_line("shell: command path too long");
         exit(127);
     }
+    /* argv[0] is the resolved path; every parsed word follows it. A stage has
+     * at most SHELL_ARGS_MAX words, so this array always ends in a NUL. */
     char *child_argv[SHELL_ARGS_MAX + 1];
     child_argv[0] = path;
     int count = 1;
-    for (int i = 1; i < stage->argc && count < SHELL_ARGS_MAX; i++) {
+    for (int i = 1; i < stage->argc; i++) {
         child_argv[count++] = stage->argv[i];
     }
     child_argv[count] = NULL;
     execv(path, child_argv);
 
-    printf("shell: %s: cannot execute (%d)\n", path, errno);
+    complain("shell: ");
+    complain(path);
+    complain(": cannot execute (");
+    complain_uint((uint64_t)errno);
+    complain_line(")");
     exit(127);
 }
 
@@ -753,26 +822,30 @@ static int run_stages(struct shell_stage *stages, int count) {
         close(pipe_fds[i][1]);
     }
 
-    int last_status = 1;
+    /*
+     * The pipeline's status is the last stage's, so only that stage decides
+     * the value reported to the caller; earlier stages are collected for
+     * their resources, not for their status.
+     */
+    int last_status = 1; /* also the status when no stage was started */
     int last_pid = -1;
     bool last_valid = false;
     bool last_faulted = false;
     for (int i = 0; i < started; i++) {
         uint64_t status = 0;
         int collected = waitpid(pids[i], &status);
+        if (i != started - 1) {
+            continue;
+        }
         if (collected < 0) {
             last_status = 1;
             continue;
         }
-        if (i == started - 1) {
-            last_pid = collected;
-            last_valid = true;
-        }
+        last_pid = collected;
+        last_valid = true;
         if (status == (uint64_t)-1) {
             last_status = 1;
-            if (i == started - 1) {
-                last_faulted = true;
-            }
+            last_faulted = true;
         } else {
             last_status = (int)status;
         }

@@ -50,8 +50,18 @@ static uint64_t ready_size = 0;
 static bool preempting = false;
 static struct scheduler_stats stats;
 
+static void ready_remove(struct thread *thread);
+
 /* Append to the ready queue. Caller holds the interrupt lock. */
 static void ready_append(struct thread *thread) {
+    /*
+     * A thread may be on the ready queue at most once. A duplicate entry is
+     * not merely untidy: thread->next is the queue link, so appending a thread
+     * that is already queued overwrites its link and orphans every node behind
+     * it -- those threads keep state THREAD_READY and simply never run again.
+     * That is a permanent deadlock for a process waiting on one of them.
+     */
+    ready_remove(thread);
     thread->next = NULL;
     thread->state = THREAD_READY;
     if (ready_tail != NULL) {
@@ -345,6 +355,12 @@ void schedule(void) {
     if (prev->state == THREAD_DEAD) {
         prev->next = zombies;
         zombies = prev;
+    } else if (prev == next) {
+        /*
+         * The pick came back with the thread that is already running: it was
+         * taken off the queue above and keeps the CPU, so putting it back
+         * would leave a running thread queued as well.
+         */
     } else if (prev->state != THREAD_BLOCKED) {
         /* RUNNING or READY: either way it belongs back on the queue. */
         ready_append(prev);

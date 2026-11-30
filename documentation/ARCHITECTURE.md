@@ -320,6 +320,16 @@ NCQ or hotplug.
   a normal C call boundary. RFLAGS is part of the context so that a thread
   switched in from inside the timer handler does not inherit "interrupts
   disabled": a brand new thread has `IF` set in its initial context.
+- **One queue entry per thread**. `thread->next` is the ready-queue link *and*
+  the zombie-list link, so a thread that appears on the ready queue twice is
+  not merely untidy: re-appending it writes `next = NULL` over its own link and
+  orphans every thread behind it. Those threads keep state `THREAD_READY` and
+  never run again, which deadlocks any process waiting for one of them.
+  `ready_append()` therefore removes any existing entry first, and `schedule()`
+  does not re-queue the thread it just picked (`prev == next`). The 3-stage
+  pipeline test in Milestone 14 is what exposed this: the shell was woken when
+  its first child exited, lost from the queue, and waited forever while all
+  three children sat as zombies.
 - **Scheduler** (`kernel/sched/scheduler.c`). A singly-linked ready queue, a
   sleep list and a zombie list, plus the current thread. `schedule()` picks
   the head of the ready queue, puts the previous thread back on it (or on the
@@ -682,7 +692,9 @@ from the status value; syscalls run with interrupts disabled and are not
 preemptible (blocking calls voluntarily yield through the scheduler); `fork`
 copies eagerly instead of copy-on-write; a process is still exactly one thread;
 there is no dynamic linker or shared library; the environment is fixed; the
-shell has no quoting, redirection, globbing or job control.
+shell has quoting, escapes, `$NAME` expansion, input redirection and pipelines,
+but no output redirection (the filesystem cannot create files), no globbing, no
+command substitution, no job control and no background jobs.
 
 ### Failure handling
 
@@ -920,26 +932,56 @@ saved image and logs any mismatch.
 
 ### Shell and descriptor plumbing
 
-The native shell parses its own lines: single quotes are literal, double
-quotes allow `\` and `$NAME`, backslash escapes one character outside quotes,
-and unquoted `$NAME` expands from the environment. A line is split into up to
-four pipeline stages on unquoted `|`; `<` gives a stage a file on standard
-input. A single built-in runs in the shell process (so `cd` persists); anything
-with a pipe or redirect runs in forked children, which is what POSIX says a
-pipeline does anyway. Output redirection is rejected with an explanation rather
-than accepted and ignored, because nothing can create the target file yet.
+The native shell parses its own lines before executing anything, with a
+grammar small enough to state completely:
+
+```text
+line   := stage ('|' stage)*          at most 4 stages
+stage  := word+ ('<' word)?           one input redirect per stage
+word   := quoted | escaped | $NAME | plain character  (any mix, concatenated)
+```
+
+Single quotes are literal; double quotes allow `\\`, `\"`, `\$` and `$NAME`;
+`\` outside quotes escapes any one character. An unset `$NAME` expands to
+nothing, a `$` with no name after it stays a literal dollar sign in both kinds
+of quotes, and an empty quoted word (`""`) is a real empty argument rather than
+a missing one. A word or line is at most 192 bytes and a stage at most 8 words;
+a line that breaks any of those limits, ends inside a quote or after a
+backslash, or leaves an empty stage is refused with a message and status 2, not
+truncated or partly run.
+
+A single built-in runs in the shell process (so `cd` persists and `pwd` is
+meaningful); anything with a pipe or a redirect runs in forked children, which
+is what POSIX says a pipeline does anyway. Each child sets its ends with
+`dup2()` and then closes every pipe descriptor it inherited, so the only
+references left to a pipe end are the ones that belong to the stage using it:
+end of file therefore arrives exactly when the last writer exits, and a writer
+whose reader is gone gets `-EPIPE`. The parent closes its own copies only after
+every stage has been forked, and if a later `fork()` fails the already-started
+stages see the closed ends and fail instead of blocking, so a half-built
+pipeline cannot hang the shell. The pipeline's status is its last stage's;
+diagnostics from a stage go to descriptor 2, so redirecting standard output
+into the next stage cannot swallow the reason a stage failed. Output
+redirection is rejected with an explanation rather than accepted and ignored,
+because nothing can create the target file yet.
 
 `dup2(oldfd, newfd)` (syscall 33) installs a copy of an open descriptor at a
-chosen number, closing the previous occupant and taking a reference on a shared
-pipe end; the shell uses it to connect pipes to descriptors 0 and 1. The kernel
-table keeps ownership explicit: `fd_table_reset` still releases every reference
-at process exit, so a pipeline that faults its last stage cannot leak a pipe.
+chosen number. It validates both numbers first, is a no-op when they are equal,
+and takes the new reference *before* releasing the old destination, so a
+descriptor that shares its pipe or file with the source cannot be closed out
+from under it, and a refused call never closes anything. A duplicated pipe end
+is one more reference to that end, never an independent pipe; a duplicated
+file descriptor carries its own read position, because EchOS descriptors are
+value copies rather than POSIX open-file descriptions. `fd_table_reset` still
+releases every reference at process exit, so a pipeline that faults its last
+stage cannot leak a pipe.
 
 ### Syscall interface
 
-The ABI is now 33 calls (0–32) with `mmap`, `munmap`, `mprotect`, `memstats`,
-`uname`, `clock_gettime`, `nanosleep`, `getpgrp`, `setpgid`, `getprio`,
-`setprio`, `schedstat`, `fstat` and `stat` added to the Milestone 9 set. Return
+The ABI is now 34 calls (0–33): the Milestone 9 set, the Milestone 11
+additions (`mmap`, `munmap`, `mprotect`, `memstats`, `uname`,
+`clock_gettime`, `nanosleep`, `getpgrp`, `setpgid`, `getprio`, `setprio`,
+`schedstat`, `fstat`, `stat`) and `dup2`. Return
 values are `-errno`; user pointers are validated page by page; `CLOCK_REALTIME`
 is refused because there is no wall clock, and the monotonic clock is the
 calibrated TSC when available with PIT ticks as the fallback.

@@ -43,6 +43,28 @@ void fd_table_init(struct fd_table *table) {
     table->open_count = 3;
 }
 
+/*
+ * Take the reference an entry that was just installed now owns. Every path
+ * that puts a descriptor into a slot -- open, clone, dup2 -- calls this exactly
+ * once, and every path that empties a slot calls fd_release_entry() exactly
+ * once, which is the whole accounting rule of this file.
+ */
+static void fd_acquire_entry(struct file_descriptor *descriptor) {
+    switch (descriptor->kind) {
+        case FD_FILE:
+            open_files++;
+            break;
+        case FD_PIPE_READ:
+            pipe_add_reader(descriptor->pipe);
+            break;
+        case FD_PIPE_WRITE:
+            pipe_add_writer(descriptor->pipe);
+            break;
+        default:
+            break;
+    }
+}
+
 static void fd_release_entry(struct file_descriptor *descriptor) {
     switch (descriptor->kind) {
         case FD_FILE:
@@ -84,19 +106,7 @@ void fd_table_clone(const struct fd_table *source,
     }
     for (uint64_t i = 0; i < ECHOS_FD_MAX; i++) {
         destination->entries[i] = source->entries[i];
-        switch (source->entries[i].kind) {
-            case FD_FILE:
-                open_files++;
-                break;
-            case FD_PIPE_READ:
-                pipe_add_reader(source->entries[i].pipe);
-                break;
-            case FD_PIPE_WRITE:
-                pipe_add_writer(source->entries[i].pipe);
-                break;
-            default:
-                break;
-        }
+        fd_acquire_entry(&destination->entries[i]);
     }
     destination->open_count = source->open_count;
 }
@@ -229,26 +239,20 @@ int fd_dup2(struct fd_table *table, int64_t oldfd, int64_t newfd) {
     }
 
     struct file_descriptor *target = &table->entries[newfd];
-    if (target->kind == FD_UNUSED) {
-        table->open_count++;
-    } else {
-        /* Replacing an open descriptor closes it first, exactly like dup2. */
-        fd_release_entry(target);
-    }
-
+    /*
+     * Take the new reference before releasing the old destination: the two
+     * descriptors may name the same pipe, and dropping the destination first
+     * would briefly release a reference the source still relies on. Both
+     * descriptors have already been validated above, so nothing can fail after
+     * this point and a refused dup2 never closes anything.
+     */
+    bool was_unused = (target->kind == FD_UNUSED);
+    struct file_descriptor replaced = *target;
     *target = *source;
-    switch (target->kind) {
-        case FD_FILE:
-            open_files++;
-            break;
-        case FD_PIPE_READ:
-            pipe_add_reader(target->pipe);
-            break;
-        case FD_PIPE_WRITE:
-            pipe_add_writer(target->pipe);
-            break;
-        default:
-            break;
+    fd_acquire_entry(target);
+    fd_release_entry(&replaced);
+    if (was_unused) {
+        table->open_count++;
     }
     return (int)newfd;
 }
@@ -317,13 +321,24 @@ int64_t fd_write(struct file_descriptor *descriptor, const void *buffer,
             while (written < length && source[written] != '\0') {
                 written++;
             }
-            if (written != 0) {
-                char chunk[length + 1];
-                for (uint64_t i = 0; i < written; i++) {
-                    chunk[i] = source[i];
+            /*
+             * Printed in fixed-size pieces. A 4 KiB write used to put a 4 KiB
+             * array on the 8 KiB kernel stack; a descriptor write must not be
+             * able to overflow the stack it runs on.
+             */
+            uint64_t done = 0;
+            while (done < written) {
+                char chunk[128];
+                uint64_t count = written - done;
+                if (count > sizeof(chunk) - 1) {
+                    count = sizeof(chunk) - 1;
                 }
-                chunk[written] = '\0';
+                for (uint64_t i = 0; i < count; i++) {
+                    chunk[i] = source[done + i];
+                }
+                chunk[count] = '\0';
                 kprintf("%s", chunk);
+                done += count;
             }
             return (int64_t)written;
         }

@@ -13,8 +13,16 @@
 #   nosuchcommand                                       must report the error
 #   exit                                                session ends with 0
 #
+# The Milestone 14 block adds the cases that only an interactive session can
+# show: empty quoted words, adjacent and escaped fragments, a four-stage
+# pipeline, repeated pipelines, refusals for an empty stage / unterminated
+# quote / trailing escape / five stages, a stage that cannot exec, and a
+# consumer that exits before its producer (which must not hang the shell).
+#
 # Every marker below is produced by the shell or the program it launched, never
-# by the test script inventing output.
+# by the test script inventing output. Where the console's keystroke echo would
+# already contain the marker, the check requires the marker to appear one more
+# time instead of merely being present.
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -72,12 +80,12 @@ trap cleanup EXIT INT TERM
 echo "booting entry 5 (interactive shell) in QEMU (BIOS)"
 ECHOS_ISO="$ISO" ECHOS_SERIAL="file:$LOG" ECHOS_DISPLAY=none \
     ECHOS_MONITOR="unix:$SOCKET,server,nowait" \
-    setsid timeout -k 2 150 scripts/run-qemu.sh bios >/dev/null 2>&1 &
+    setsid timeout -k 2 300 scripts/run-qemu.sh bios >/dev/null 2>&1 &
 qemu_pid=$!
 
 # The shell is ready once the kernel reports it started and the prompt appears.
 waited=0
-while [ "$waited" -lt 120 ]; do
+while [ "$waited" -lt 180 ]; do
     if [ -f "$LOG" ] && grep -q "interactive session started" "$LOG" 2>/dev/null &&
        grep -q "echos:/> " "$LOG" 2>/dev/null; then
         break
@@ -142,6 +150,7 @@ def key_name(character):
         "|": "shift-backslash",
         "<": "shift-comma",
         "\\": "backslash",
+        ">": "shift-dot",
     }.get(character)
 
 def send(connection, text):
@@ -197,6 +206,29 @@ def collects_status(connection, before, description):
         print("  FAIL  %s (the shell did not report a status 0)" % description)
         failures.append(description)
 
+def command_new(connection, text, marker, description):
+    """Like command(), but the console echo of the typed line already contains
+    the marker, so it has to appear one more time than it does now."""
+    before = occurrences(marker)
+    send(connection, text + "\n")
+    if wait_for_new(marker, before):
+        print("  ok    %s" % description)
+    else:
+        print("  FAIL  %s (no new %r in the log)" % (description, marker))
+        failures.append(description)
+
+PROMPT = "echos:/BIN> "
+
+def prompt_returns(connection, text, description):
+    """A command that must not hang: the shell has to prompt again."""
+    before = occurrences(PROMPT)
+    send(connection, text + "\n")
+    if wait_for_new(PROMPT, before, 30):
+        print("  ok    %s" % description)
+    else:
+        print("  FAIL  %s (the shell never returned to the prompt)" % description)
+        failures.append(description)
+
 connection = connect()
 
 command(connection, "help", "Built-ins:", "help lists the built-in commands")
@@ -219,9 +251,44 @@ command(connection, "cat < /HELLO.TXT", "EchOS FAT32 read-only test",
 command(connection, 'echo "one two" | cat', "one two",
         "a pipeline connects echo to cat through a real pipe")
 
-history_before = occurrences("  cat < /HELLO.TXT")
+# ---- Milestone 14: parser and pipeline edge cases -------------------------
+command(connection, "echo '<' \"\" '>'", "<  >",
+        "an empty quoted argument survives parsing")
+command(connection, 'echo "max""pipe" | cat | cat | cat', "maxpipe",
+        "a four-stage pipeline connects every stage")
+command_new(connection, 'echo "rep""eat" | cat', "repeat",
+            "a pipeline runs again after it has finished")
+command_new(connection, 'echo "rep""eat" | cat', "repeat",
+            "the same pipeline runs a third time")
+command(connection, "echo a | | cat", "empty command in the pipeline",
+        "an empty pipeline stage is refused")
+command(connection, 'echo "unterminated', "unmatched quote",
+        "an unterminated quote is refused")
+command_new(connection, "echo trailing\\", "unmatched quote",
+            "a trailing escape is refused")
+command(connection, "echo a | cat | cat | cat | cat",
+        "at most 4 pipeline stages", "a five-stage pipeline is refused")
+command(connection, "nosuchcommand | true", "cannot execute",
+        "a failed exec inside a pipeline reports on stderr")
+status_before = occurrences("exited 127")
+command_new(connection, "echo hi | nosuchcommand", "cannot execute",
+            "a pipeline whose last stage cannot exec reports it")
+if wait_for_new("exited 127", status_before):
+    print("  ok    the pipeline reported its last stage's status")
+else:
+    print("  FAIL  the pipeline did not report status 127")
+    failures.append("pipeline status")
+prompt_returns(connection, "cat /HELLO.TXT | true",
+               "an early consumer exit does not hang the pipeline")
+prompt_returns(connection, "cat /HELLO.TXT | cat | cat",
+               "a three-stage pipeline returns to the prompt")
+
+# The ring holds the last eight commands, so the check uses the one that was
+# sent most recently; a leading two-space indent only history lines have
+# separates it from the console echo of the typed command.
+history_before = occurrences("  cat /HELLO.TXT | cat | cat")
 send(connection, "history\n")
-if wait_for_new("  cat < /HELLO.TXT", history_before, 15):
+if wait_for_new("  cat /HELLO.TXT | cat | cat", history_before, 15):
     print("  ok    history lists the commands that ran")
 else:
     print("  FAIL  history did not list the earlier command")

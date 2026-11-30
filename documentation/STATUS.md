@@ -33,6 +33,7 @@ Status vocabulary: `NOT STARTED`, `IN DEVELOPMENT`, `IMPLEMENTED`,
 | 11 | Desktop: graphics, window manager, taskbar, applications | NOT STARTED |
 | 12 | Advanced hardware: USB, NVMe, networking, audio, power management | NOT STARTED |
 | 13 | Release: stability, security review, real hardware validation | NOT STARTED |
+| 14 | Shell, pipeline and descriptor integrity audit: parser edge cases, pipeline ownership and cleanup, `dup2` accounting, scheduler ready-queue invariant | TESTED (QEMU, BIOS + UEFI) — 74 clean exits, 27 printed refusals, 4-stage pipelines, a `dup2` self-test inside PIPETEST, 40 interactive shell checks |
 
 ## Components
 
@@ -245,10 +246,12 @@ Status vocabulary: `NOT STARTED`, `IN DEVELOPMENT`, `IMPLEMENTED`,
   reader drains some, but a single write can still be split; a reader that
   closes its end makes further writes fail with `-EPIPE`. There is no polling
   interface, no `select`, and no non-blocking mode.
-- The shell has no quoting, escaping, redirection, globbing, command
-  substitution or job control, and its line buffer is 128 bytes. External
-  commands are found only as `/BIN/<NAME>.ELF` (a bare name is upper-cased) or
-  by an absolute path. The runtime's `printf` covers `%s %c %d %i %u %x %p %%`
+- The shell supports quotes, backslash escapes, `$NAME` expansion, input
+  redirection and up to four pipeline stages, but not output redirection (the
+  filesystem cannot create files), globbing, command substitution, background
+  jobs or job control. A line and a word are capped at 192 bytes, a stage at 8
+  words. A bare name is looked up as `$PATH/<NAME>.ELF`; a name containing `/`
+  is resolved against the working directory. The runtime's `printf` covers `%s %c %d %i %u %x %p %%`
   and refuses other conversions.
 - The ELF loader supports static `ET_EXEC` x86_64 images only. `ET_DYN` (PIE),
   `ET_REL`, `PT_INTERP` (dynamic linking), shared libraries, TLS and

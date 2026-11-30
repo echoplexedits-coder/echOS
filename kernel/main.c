@@ -1529,6 +1529,47 @@ static void m11_userspace_demo(uint64_t heap_baseline) {
 }
 
 /*
+ * Milestone 14: the shell's own edge cases, each one a real `-c` command run
+ * in the same binary the interactive test types into. They come after the
+ * exact Milestone 8/9 totals have been asserted, so they cannot perturb those
+ * numbers. The expected status is the shell's documented contract:
+ *
+ *   0   the command ran (a pipeline reports its last stage)
+ *   2   the line was refused as unparsable
+ *
+ * Every refusal has to print its message and every accepted line has to print
+ * its output; the expected-log lines check the text, so a parser that silently
+ * dropped a quote, an empty word or a trailing backslash fails here.
+ */
+static void shell_edge_demo(void) {
+    kprintf("Shell edge  : quotes, escapes, empty words, pipelines and "
+            "refusals from ring 3\n");
+
+    run_shell_command("echo one\"two\"'three' four\\ five", 0);
+    run_shell_command("echo '<' \"\" '>'", 0);
+    run_shell_command("echo 'pre$ECHOS' \"post$ECHOS\"", 0);
+    run_shell_command("echo \"a$ b\"", 0);
+    run_shell_command("echo a | cat | cat | cat", 0);
+    run_shell_command("cat /HELLO.TXT | cat | cat", 0);
+    run_shell_command("echo A | true", 0);
+    run_shell_command("echo \"unterminated", 2);
+    run_shell_command("echo trailing\\", 2);
+    run_shell_command("echo a | | cat", 2);
+    run_shell_command("echo a | cat | cat | cat | cat", 2);
+
+    if (vmm_user_space_count() != 0 || vmm_user_frame_count() != 0) {
+        panic("shell edge: an address space or frame outlived its command");
+    }
+    if (process_live_count() != 0 || thread_live_count() != 1 ||
+        fd_total_open_files() != 0 || pipe_live_count() != 0 ||
+        scheduler_blocked_count() != 0) {
+        panic("shell edge: a process, descriptor or pipe was left behind");
+    }
+    kprintf("Shell edge  : 11 commands, 4-stage pipelines and refusals "
+            "verified, 0 leaked descriptors or pipes\n");
+}
+
+/*
  * Entry 5 (`echos.shell=1`): boot straight into the interactive shell.
  *
  * The idle thread keeps assembling console lines and reaping finished
@@ -1832,7 +1873,8 @@ void kmain(void) {
      *   83 exits     = 89 processes - the 6 killed by their own fault; a faulted
      *                  process never reaches SYS_EXIT, so the identity is
      *                  asserted directly below rather than trusted as a number
-     *   9 opens      = the 7 above + DIRTEST's /HELLO.TXT + the shell's cat
+     *   13 opens     = the 9 above + PIPETEST's /HELLO.TXT in its dup2 test,
+     *                  which runs once in the suite and three times in churn
      * read, close, getpid, write and the rejected count are reported, not
      * asserted: they depend on how much data the pipe and file tests move, and
      * the Milestone 8 exact values were already checked above.
@@ -1843,7 +1885,7 @@ void kmain(void) {
     if (syscall_exit_count() + process_kill_count() != process_count()) {
         panic("lifecycle: a process neither exited nor faulted");
     }
-    if (syscall_exit_count() != 83 || syscall_open_count() != 9) {
+    if (syscall_exit_count() != 83 || syscall_open_count() != 13) {
         panic("lifecycle: unexpected syscall counts");
     }
     if (user_fault_count() != 6 || process_kill_count() != 6) {
@@ -1900,6 +1942,8 @@ void kmain(void) {
     }
     kprintf("Milestone 11: allocator, COW, priorities, sync, FPU and the user "
             "memory interface verified\n");
+
+    shell_edge_demo();
 
     /*
      * `make test-shell` boots entry 5, which asks for an interactive session

@@ -5,6 +5,93 @@ actually run; output is quoted, not paraphrased.
 
 ---
 
+## 2026-11-30 — Milestone 14: shell, pipeline and descriptor integrity audit
+
+A fresh-eyes review of the Milestone 13 shell work, with real fixes rather than
+a rewrite.
+
+### Defects found and fixed
+
+- **Scheduler (the important one).** A thread could sit on the ready queue while
+  it was already running; re-appending it wrote `next = NULL` over its own
+  queue link, orphaning every thread behind it. Those threads kept state
+  `THREAD_READY` and never ran again. The 3-stage pipeline exposed it every
+  time: `echo a | cat | cat` woke the shell when its first stage exited, lost
+  the shell from the queue, and left three zombie children and a shell blocked
+  forever in `waitpid`. Instrumentation (process/descriptor dump, wait-path
+  trace, ready-queue trace) showed the shell READY on no list with
+  `ready_size == 2`. `ready_append()` now removes an existing entry first and
+  `schedule()` does not re-queue the thread it just picked. Two-stage pipelines
+  and every earlier test had passed because the corruption needs two children
+  to wake the same parent.
+- **Double-quoted lone `$`.** `echo "a$ b"` dropped the `$`; unquoted `$`
+  stayed literal. Both paths now share one expansion helper and keep the `$`.
+- **Truncated exec arguments.** A stage with the maximum 8 words passed 7 to
+  `execv`; the loop bound dropped the last one silently.
+- **Swallowed pipeline diagnostics.** A failing stage printed its error to
+  stdout, i.e. into the pipe, so `nosuchcommand | true` reported nothing.
+  Child diagnostics now go to descriptor 2.
+- **Silently truncated command paths.** An over-long absolute path was copied
+  with `strlcpy` and exec'd truncated; it is now refused.
+- **Relative command paths.** The header promised "an argument containing `/`
+  is used as given", but only a leading `/` was treated as a path, so
+  `./HELLO.ELF` became `/BIN/./HELLO.ELF`. Names containing `/` now resolve
+  against the working directory.
+- **Built-in exit status.** `ls` and `cd` returned 0 even when they failed;
+  both now return 1.
+- **`dup2` reference ordering.** The destination was released before the source
+  reference was taken. Safe by construction (the source always holds a
+  reference) but the wrong order to rely on; it now copies, acquires, then
+  releases, and the acquire/release logic is one helper shared with
+  `fd_table_clone`.
+- **4 KiB kernel-stack array.** A console write built `char chunk[length + 1]`
+  on an 8 KiB kernel stack. It now prints in 128-byte pieces.
+
+### Simplification
+
+`parse_word()` had the `$NAME` expansion written twice (quoted and unquoted,
+with subtly different lone-`$` behaviour); it is now one `expand_variable()`
+helper. The word scanner became straight-line branches instead of a character
+that was sometimes reassigned and sometimes consumed. `print_size()` was a
+one-line wrapper and is gone. `run_stages()` now says explicitly that only the
+last stage decides the pipeline's status.
+
+### Kept as it was
+
+The built-in name list next to the dispatch chain, the static word buffers and
+the 4-stage cap are deliberate: they are small, and replacing them with a
+table-driven dispatcher would add indirection for no gain.
+
+### New tests
+
+- `scripts/boot-test.sh`: the shell edge cases run through `shell -c`, so the
+  expected text cannot come from a console echo. Adjacent quoted fragments,
+  empty quoted words, escaped spaces, single-quote suppression, double-quote
+  expansion, literal `$`, 4-stage pipelines, and refusals for an unterminated
+  quote (status 2), trailing escape (2), empty stage (2) and five stages (2).
+- `user/bin/pipetest.c`: direct `dup2` checks — `dup2(fd, fd)`, negative and
+  out-of-range descriptors leaving the destination open, a duplicated write end
+  holding the pipe until the last close, a duplicated read end sharing the
+  stream, replacing a read end (the freed reader makes the writer see EPIPE), a
+  duplicated file descriptor keeping its own position, and slot reuse.
+- `scripts/test-shell.sh`: 40 checks now, adding empty quoted words, adjacent
+  and escaped fragments, four-stage pipelines, repeated pipelines, refusal
+  messages, a failed `exec` inside a pipeline, the last stage's status, and two
+  no-hang prompt checks.
+
+### Commands run
+
+```
+make iso testdisk                 # rebuild kernel, ISO and 19-program disk
+scripts/test-shell.sh             # PASS (40 checks, interactive BIOS session)
+scripts/boot-test.sh bios         # PASS
+scripts/boot-test.sh uefi         # PASS
+```
+
+All results are QEMU results. No physical hardware was used.
+
+---
+
 ## 2026-11-30 — Milestone 13: a real shell grammar and dup2
 
 The shell now tokenizes before executing: single and double quotes, backslash

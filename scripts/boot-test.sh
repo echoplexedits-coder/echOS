@@ -15,9 +15,10 @@ MODE="${1:-bios}"
 ISO="build/echos.iso"
 EXPECTED="tests/expected/$MODE.txt"
 LOG="build/serial-$MODE.log"
-# The Milestone 9 lifecycle suite keeps the guest busy for about a minute of
-# wall time under TCG, so the default has to cover the whole run to idle.
-TIMEOUT="${ECHOS_BOOT_TIMEOUT:-120}"
+# The Milestone 9 lifecycle suite and the Milestone 14 shell edge cases keep
+# the guest busy for well over a minute of wall time under TCG, so the default
+# has to cover the whole run to idle.
+TIMEOUT="${ECHOS_BOOT_TIMEOUT:-180}"
 
 case "$MODE" in
     bios|uefi) ;;
@@ -193,6 +194,9 @@ check_order "WAITTEST: blocking wait, zombies, ECHILD and multi-child order all 
 check_order "PIPETEST: 2000 bytes through a 1024-byte pipe, blocking both ways" "SLEEPTEST: durations, rounding, zero sleep, yield and wake order correct"
 check_order "DIRTEST: enumeration and every error path correct" "Dir check   : 5 root entries"
 check_order "Built-ins:" "milestone nine"
+check_order "PIPETEST: 2000 bytes through a 1024-byte pipe, blocking both ways" "PIPETEST: descriptor numbers are reused after close"
+check_order "Milestone 11: allocator, COW, priorities, sync, FPU and the user memory interface verified" "Shell edge  : quotes, escapes, empty words, pipelines and refusals from ring 3"
+check_order "Shell edge  : quotes, escapes, empty words, pipelines and refusals from ring 3" "Shell edge  : 11 commands, 4-stage pipelines and refusals verified, 0 leaked descriptors or pipes"
 check_order "shell: /BIN/NOSUCHCOMMAND.ELF: cannot execute (2)" "Lifecycle   : 3 churn rounds"
 check_order "Lifecycle   : 3 churn rounds" "User test   : 89 processes created"
 
@@ -211,19 +215,18 @@ else
 fi
 
 # Descriptor, dispatch and lifecycle errors must be reported, not swallowed.
-# The kernel's own counter reports 29 refused calls (asserted verbatim in the
-# expected file); 23 of them are interesting enough to print, and those must
-# carry the documented error codes: the Milestone 8 four (closed descriptor
-# read, missing-path open, write open on the read-only volume, unknown syscall),
+# 27 refusals are printed: the Milestone 8 four (closed descriptor read,
+# missing-path open, write open on the read-only volume, unknown syscall),
 # EBADF/EEXEC/ENOTDIR/ENOEXEC/EINVAL from directory and exec failures, EPIPE
-# from a pipe whose reader is gone, and the ten malformed pointers, lengths and
-# descriptors BADCALL deliberately passes. Both counts are pinned, so a newly
-# swallowed refusal fails the test.
+# from a pipe whose reader is gone, the ten malformed pointers, lengths and
+# descriptors BADCALL deliberately passes, and the four EPIPE writes PIPETEST's
+# dup2 test makes into a pipe whose replaced read end is gone (one per run).
+# The count is pinned, so a newly swallowed refusal fails the test.
 refusals=$(printf '%s\n' "$plain_log" | grep -c '^Syscall     : ' || true)
-if [ "$refusals" -eq 23 ]; then
-    echo "  ok    23 refused calls printed their error codes (29 refused in total)"
+if [ "$refusals" -eq 27 ]; then
+    echo "  ok    27 refused calls printed their error codes"
 else
-    echo "  FAIL  $refusals refused calls logged (expected 23; 29 refused in total)"
+    echo "  FAIL  $refusals refused calls logged (expected 27)"
     fail=1
 fi
 for detail in 'refused (-9' 'refused (2, ok)' 'refused (3, ok)' 'refused (4, bad magic)' 'refused (-32)'; do
@@ -238,13 +241,16 @@ done
 # Exit statuses are the applications' own. The Milestone 9 suite creates 89
 # processes, 6 of which die of their own fault, so 83 reach SYS_EXIT; 55 of
 # those use status 0. Milestone 11 adds two self-checking programs (mmaptest and
-# fputest) that also exit 0 on success, hence 58. A program whose self-check
-# failed exits 1, which the next check catches separately.
+# fputest) that also exit 0 on success, hence 58. The Milestone 14 shell edge
+# cases add seven single-command runs and nine pipeline stages, sixteen of
+# which exit 0 (the refused lines exit 2 and are deliberately not counted),
+# hence 74. A program whose self-check failed exits 1, which the next check
+# catches separately.
 clean_exits=$(printf '%s\n' "$plain_log" | grep -c -F 'exited with code 0' || true)
-if [ "$clean_exits" -eq 58 ]; then
-    echo "  ok    58 processes exited with code 0"
+if [ "$clean_exits" -eq 74 ]; then
+    echo "  ok    74 processes exited with code 0"
 else
-    echo "  FAIL  $clean_exits processes exited with code 0 (expected 58)"
+    echo "  FAIL  $clean_exits processes exited with code 0 (expected 74)"
     fail=1
 fi
 
