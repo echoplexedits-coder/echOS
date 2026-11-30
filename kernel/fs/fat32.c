@@ -524,13 +524,41 @@ bool fat32_mount(struct fat32_volume *volume, struct block_device *device) {
         return false;
     }
 
+    /*
+     * Geometry must be self-consistent *and* fit the actual device. A boot
+     * sector that merely carries 0x55AA is not trusted beyond these checks:
+     * every region the driver will touch (FAT, data area, root cluster) is
+     * bounded against the values read from the BPB and the device capacity.
+     */
+    if (total_sectors > device->sector_count) {
+        return false; /* the BPB claims more sectors than the disk holds */
+    }
+    if ((uint64_t)reserved + fat_area > device->sector_count) {
+        return false; /* the FAT area runs past the device */
+    }
+
     uint64_t data_sectors = total_sectors - reserved - fat_area;
     uint64_t cluster_count = data_sectors / sectors_per_cluster;
     if (cluster_count == 0 || cluster_count > 0x0FFFFFF5u) {
         return false;
     }
-    if (cluster_count + 2 > device->sector_count) {
-        return false; /* the BPB claims more clusters than the disk holds */
+
+    /* A cluster index must land inside the FAT region, or fat_read_entry()
+     * would read outside the FAT and into the data area. */
+    uint64_t fat_entries = ((uint64_t)fat_size32 * bytes_per_sector) / 4;
+    if (fat_entries < cluster_count + 2) {
+        return false;
+    }
+
+    /* The root is a cluster, and it must be a real data cluster. */
+    if (root_cluster < 2 || (uint64_t)root_cluster >= cluster_count + 2) {
+        return false;
+    }
+
+    /* The driver's static cluster buffer is FAT32_MAX_CLUSTER_BYTES. */
+    if ((uint64_t)sectors_per_cluster * bytes_per_sector >
+        FAT32_MAX_CLUSTER_BYTES) {
+        return false;
     }
 
     volume->device = device;
@@ -974,16 +1002,6 @@ static bool dir_advance(struct fat32_volume *volume, struct dir_slot *slot) {
     slot->cluster = next;
     slot->offset = 0;
     return true;
-}
-
-static int dir_write_slot(struct fat32_volume *volume, struct dir_slot slot) {
-    if (!read_cluster(volume, slot.cluster)) {
-        return -ECHOS_EIO;
-    }
-    if (!write_cluster(volume, slot.cluster)) {
-        return -ECHOS_EIO;
-    }
-    return 0;
 }
 
 /* Copy one 32-byte entry into the directory cluster and write it back. */
@@ -1758,6 +1776,58 @@ static bool fat32_readdir(void *fs, const struct vfs_node *directory,
     return false;
 }
 
+/*
+ * The body of one write, with fs_lock already held. `offset` is absolute in
+ * the file; this routine trusts the metadata it reads back from the directory
+ * entry, never a descriptor's cached size.
+ */
+static int fat32_write_locked(struct fat32_volume *volume,
+                              struct vfs_node *node, uint64_t offset,
+                              const void *buffer, size_t length,
+                              size_t *written) {
+    uint64_t end = offset + length;
+    if (end < offset || end > 0xFFFFFFFFull) {
+        return -ECHOS_EFBIG; /* the directory entry stores a 32-bit size */
+    }
+
+    struct entry_info info;
+    bool found = false;
+    int status = 0;
+    if (!dir_find(volume, (uint32_t)node->parent, node->name, &info, &found) ||
+        !found) {
+        return -ECHOS_ENOENT;
+    }
+
+    uint32_t first = info.first_cluster;
+    uint64_t old_size = info.size;
+
+    if (end > old_size) {
+        status = ensure_capacity(volume, &first, old_size, end);
+        if (status < 0) {
+            return status;
+        }
+    }
+
+    if (!write_bytes(volume, first, offset, buffer, length)) {
+        return -ECHOS_EIO;
+    }
+
+    uint64_t new_size = end > old_size ? end : old_size;
+    status = dir_update_meta(volume, (uint32_t)node->parent, node->name, first,
+                             (uint32_t)new_size);
+    if (status < 0) {
+        return status;
+    }
+    if (!fat32_sync(volume)) {
+        return -ECHOS_EIO; /* the device could not confirm the write */
+    }
+
+    node->size = new_size;
+    node->cookie = first;
+    *written = length;
+    return 0;
+}
+
 static int fat32_write(void *fs, struct vfs_node *node, uint64_t offset,
                        const void *buffer, size_t length, size_t *written) {
     struct fat32_volume *volume = fs;
@@ -1771,9 +1841,34 @@ static int fat32_write(void *fs, struct vfs_node *node, uint64_t offset,
     if (length == 0) {
         return 0;
     }
-    uint64_t end = offset + length;
-    if (end < offset || end > 0xFFFFFFFFull) {
-        return -ECHOS_EFBIG; /* the directory entry stores a 32-bit size */
+
+    uint64_t flags;
+    fs_lock_acquire(&flags);
+    int status = fat32_write_locked(volume, node, offset, buffer, length,
+                                    written);
+    fs_lock_release(flags);
+    return status;
+}
+
+/*
+ * Atomic append. The position comes from the directory entry on disk, read
+ * under fs_lock, and the same lock covers the write and the metadata update,
+ * so two descriptors opened O_APPEND before either wrote cannot choose the
+ * same offset: the second append observes the size the first just stored.
+ */
+static int fat32_append(void *fs, struct vfs_node *node, const void *buffer,
+                        size_t length, size_t *written, uint64_t *position) {
+    struct fat32_volume *volume = fs;
+    *written = 0;
+    *position = 0;
+    if (!volume->writable) {
+        return -ECHOS_EROFS;
+    }
+    if (node->type != VFS_NODE_FILE) {
+        return -ECHOS_EISDIR;
+    }
+    if (length == 0) {
+        return 0; /* nothing to place; the file is unchanged */
     }
 
     uint64_t flags;
@@ -1781,48 +1876,43 @@ static int fat32_write(void *fs, struct vfs_node *node, uint64_t offset,
 
     struct entry_info info;
     bool found = false;
-    int status = 0;
+    int status;
     if (!dir_find(volume, (uint32_t)node->parent, node->name, &info, &found) ||
         !found) {
         status = -ECHOS_ENOENT;
         goto done;
     }
-
-    uint32_t first = info.first_cluster;
-    uint64_t old_size = info.size;
-
-    if (end > old_size) {
-        status = ensure_capacity(volume, &first, old_size, end);
-        if (status < 0) {
-            goto done;
-        }
+    if ((info.attributes & FAT32_ATTR_DIRECTORY) != 0) {
+        status = -ECHOS_EISDIR;
+        goto done;
     }
-
-    if (!write_bytes(volume, first, offset, buffer, length)) {
-        status = -ECHOS_EIO;
+    if (info.size > 0xFFFFFFFFull - length) {
+        status = -ECHOS_EFBIG;
         goto done;
     }
 
-    uint64_t new_size = end > old_size ? end : old_size;
-    status = dir_update_meta(volume, (uint32_t)node->parent, node->name, first,
-                             (uint32_t)new_size);
-    if (status < 0) {
-        goto done;
-    }
-    if (!fat32_sync(volume)) {
-        status = -ECHOS_EIO; /* the device could not confirm the write */
-        goto done;
-    }
-
-    node->size = new_size;
-    node->cookie = first;
-    *written = length;
-
+    *position = info.size;
+    status = fat32_write_locked(volume, node, info.size, buffer, length,
+                                written);
 done:
     fs_lock_release(flags);
     return status;
 }
 
+/*
+ * Truncate with the directory entry published *before* any cluster is freed.
+ *
+ * FAT32 has no journal, so the only defensible ordering is "leak, never
+ * dangle": if a later step fails, unreferenced clusters are lost but no
+ * directory entry ever names a cluster the FAT has already released. The old
+ * order (free the chain, then update the entry) could leave a live file
+ * pointing at freed clusters and let another file reuse them.
+ *
+ *   1. publish the new size (and first cluster when shrinking to zero);
+ *   2. detach the tail from the retained chain (EOC on the last kept node);
+ *   3. free the detached tail;
+ *   4. flush the device cache.
+ */
 static int fat32_truncate(void *fs, struct vfs_node *node, uint64_t size) {
     struct fat32_volume *volume = fs;
     if (!volume->writable) {
@@ -1846,19 +1936,20 @@ static int fat32_truncate(void *fs, struct vfs_node *node, uint64_t size) {
 
     uint32_t first = info.first_cluster;
     uint64_t old_size = info.size;
+    uint32_t new_first = first;
+    uint32_t detached = 0;    /* chain to free after the entry is published */
+    uint32_t detach_last = 0; /* node whose link to `detached` is cut     */
+    bool cut_link = false;
 
     if (size < old_size) {
         if (size == 0) {
-            status = free_chain(volume, first);
-            if (status < 0) {
-                goto done;
-            }
-            first = 0;
+            new_first = 0;
+            detached = first;
         } else {
             uint64_t keep = (size + volume->cluster_bytes - 1) /
                             volume->cluster_bytes;
             uint32_t last;
-            if (!chain_nth(volume, first, keep - 1, &last)) {
+            if (keep == 0 || !chain_nth(volume, first, keep - 1, &last)) {
                 status = -ECHOS_EIO;
                 goto done;
             }
@@ -1868,34 +1959,51 @@ static int fat32_truncate(void *fs, struct vfs_node *node, uint64_t size) {
                 goto done;
             }
             if (tail != 0) {
-                if (!fat_write_entry(volume, last, FAT32_EOC_MARK)) {
-                    status = -ECHOS_EIO;
-                    goto done;
-                }
-                status = free_chain(volume, tail);
-                if (status < 0) {
-                    goto done;
-                }
+                cut_link = true;
+                detach_last = last;
+                detached = tail;
             }
         }
     } else if (size > old_size) {
-        status = ensure_capacity(volume, &first, old_size, size);
+        status = ensure_capacity(volume, &new_first, old_size, size);
         if (status < 0) {
             goto done;
         }
     }
 
-    status = dir_update_meta(volume, (uint32_t)node->parent, node->name, first,
-                             (uint32_t)size);
+    /* 1. Publish new metadata. Nothing has been freed yet, so a failure here
+     *    leaves the file exactly as it was. */
+    status = dir_update_meta(volume, (uint32_t)node->parent, node->name,
+                             new_first, (uint32_t)size);
     if (status < 0) {
         goto done;
     }
+
+    /* 2. Detach the tail. If this fails the entry already reports the smaller
+     *    size, so the extra clusters are unreachable and merely leaked. */
+    if (cut_link && !fat_write_entry(volume, detach_last, FAT32_EOC_MARK)) {
+        status = -ECHOS_EIO;
+        goto done;
+    }
+
+    /* 3. Release the detached chain exactly once. A failure here leaks
+     *    clusters; the directory entry is already consistent. */
+    if (detached >= 2) {
+        int freed = free_chain(volume, detached);
+        if (freed < 0) {
+            status = freed;
+            goto done;
+        }
+    }
+
+    /* 4. Flush the device cache; a refusal is reported, never hidden. */
     if (!fat32_sync(volume)) {
         status = -ECHOS_EIO;
         goto done;
     }
+
     node->size = size;
-    node->cookie = first;
+    node->cookie = new_first;
 
 done:
     fs_lock_release(flags);
@@ -2156,6 +2264,7 @@ static const struct vfs_ops fat32_ops = {
     .read = fat32_read,
     .readdir = fat32_readdir,
     .write = fat32_write,
+    .append = fat32_append,
     .truncate = fat32_truncate,
     .create = fat32_create,
     .mkdir = fat32_mkdir,

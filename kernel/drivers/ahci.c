@@ -172,9 +172,9 @@ static bool port_start(uint32_t port) {
  * cache flush). A command without data has no PRDT entry, so the device never
  * touches memory for it.
  */
-static bool issue_command(uint32_t port, uint8_t command, uint64_t lba,
-                          uint16_t count, bool write, void *buffer,
-                          uint32_t bytes) {
+static bool issue_command(uint32_t port, uint8_t command, bool lba48,
+                          uint64_t lba, uint16_t count, bool write,
+                          void *buffer, uint32_t bytes) {
     if (bytes > 512) {
         return false;
     }
@@ -203,15 +203,29 @@ static bool issue_command(uint32_t port, uint8_t command, uint64_t lba,
     fis[0] = 0x27; /* host-to-device register FIS */
     fis[1] = 0x80; /* clear the busy bit */
     fis[2] = command;
-    fis[4] = (uint8_t)(lba & 0xFF);
-    fis[5] = (uint8_t)((lba >> 8) & 0xFF);
-    fis[6] = (uint8_t)((lba >> 16) & 0xFF);
-    fis[7] = 0x40; /* LBA mode */
-    fis[8] = (uint8_t)((lba >> 24) & 0xFF);
-    fis[9] = (uint8_t)((lba >> 32) & 0xFF);
-    fis[10] = (uint8_t)((lba >> 40) & 0xFF);
-    fis[12] = (uint8_t)(count & 0xFF);
-    fis[13] = (uint8_t)((count >> 8) & 0xFF);
+    if (lba48) {
+        fis[4] = (uint8_t)(lba & 0xFF);
+        fis[5] = (uint8_t)((lba >> 8) & 0xFF);
+        fis[6] = (uint8_t)((lba >> 16) & 0xFF);
+        fis[7] = 0x40; /* LBA mode */
+        fis[8] = (uint8_t)((lba >> 24) & 0xFF);
+        fis[9] = (uint8_t)((lba >> 32) & 0xFF);
+        fis[10] = (uint8_t)((lba >> 40) & 0xFF);
+        fis[12] = (uint8_t)(count & 0xFF);
+        fis[13] = (uint8_t)((count >> 8) & 0xFF);
+    } else {
+        /* LBA28: 24 address bits in the sector registers, bits 24-27 in the
+         * device register, and an 8-bit sector count (256 encoded as 0). */
+        if (lba >= 0x10000000ull || count > 256) {
+            return false;
+        }
+        fis[4] = (uint8_t)(lba & 0xFF);
+        fis[5] = (uint8_t)((lba >> 8) & 0xFF);
+        fis[6] = (uint8_t)((lba >> 16) & 0xFF);
+        fis[7] = (uint8_t)(0xE0 | ((lba >> 24) & 0x0F));
+        fis[12] = (uint8_t)(count & 0xFF);
+        fis[13] = 0;
+    }
 
     if (bytes != 0) {
         uint64_t data = vmm_virt_to_phys((uint64_t)buffer);
@@ -244,7 +258,8 @@ static bool issue_command(uint32_t port, uint8_t command, uint64_t lba,
 }
 
 static bool identify_disk(uint32_t port, struct ahci_disk *disk) {
-    if (!issue_command(port, 0xEC, 0, 0, false, data_buffer, 512)) {
+    /* IDENTIFY carries no address, so the LBA mode is irrelevant here. */
+    if (!issue_command(port, 0xEC, true, 0, 0, false, data_buffer, 512)) {
         return false;
     }
 
@@ -294,9 +309,14 @@ static bool ahci_read(struct block_device *device, uint64_t lba,
     if (lba >= disk->sector_count || count > disk->sector_count - lba) {
         return false;
     }
+    if (!disk->lba48 &&
+        (lba >= 0x10000000ull || count > 0x10000000ull - lba)) {
+        return false; /* the device only addresses 28 bits */
+    }
+    uint8_t cmd = disk->lba48 ? 0x25 : 0xC8; /* READ DMA EXT / READ DMA */
     for (uint32_t sector = 0; sector < count; sector++) {
-        if (!issue_command(disk->port, 0x25, lba + sector, 1, false,
-                           data_buffer, 512)) {
+        if (!issue_command(disk->port, cmd, disk->lba48, lba + sector, 1,
+                           false, data_buffer, 512)) {
             return false;
         }
         for (uint32_t i = 0; i < 512; i++) {
@@ -324,11 +344,16 @@ static bool ahci_write(struct block_device *device, uint64_t lba,
     if (lba >= disk->sector_count || count > disk->sector_count - lba) {
         return false;
     }
+    if (!disk->lba48 &&
+        (lba >= 0x10000000ull || count > 0x10000000ull - lba)) {
+        return false; /* the device only addresses 28 bits */
+    }
+    uint8_t cmd = disk->lba48 ? 0x35 : 0xCA; /* WRITE DMA EXT / WRITE DMA */
     for (uint32_t sector = 0; sector < count; sector++) {
         for (uint32_t i = 0; i < 512; i++) {
             data_buffer[i] = input[sector * 512 + i];
         }
-        if (!issue_command(disk->port, 0x35, lba + sector, 1, true,
+        if (!issue_command(disk->port, cmd, disk->lba48, lba + sector, 1, true,
                            data_buffer, 512)) {
             return false;
         }
@@ -339,7 +364,7 @@ static bool ahci_write(struct block_device *device, uint64_t lba,
 /* FLUSH CACHE EXT: the device reports when its own write cache is on medium. */
 static bool ahci_flush(struct block_device *device) {
     struct ahci_disk *disk = device->driver_data;
-    return issue_command(disk->port, 0xE7, 0, 0, false, NULL, 0);
+    return issue_command(disk->port, 0xE7, disk->lba48, 0, 0, false, NULL, 0);
 }
 
 bool ahci_init(void) {

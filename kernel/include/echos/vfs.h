@@ -53,6 +53,15 @@ struct vfs_ops {
      * unless the filesystem ran out of space partway. */
     int (*write)(void *fs, struct vfs_node *node, uint64_t offset,
                  const void *buffer, size_t length, size_t *written);
+    /*
+     * Atomic append: pick the position from the filesystem's authoritative
+     * size and store the bytes as one logical operation, so two O_APPEND
+     * descriptors opened before either wrote cannot choose the same offset.
+     * `position` receives the offset the bytes landed at. Optional; when NULL,
+     * vfs_append() falls back to writing at node->size.
+     */
+    int (*append)(void *fs, struct vfs_node *node, const void *buffer,
+                  size_t length, size_t *written, uint64_t *position);
     /* Change the size: free clusters above it, zero-fill when it grows. */
     int (*truncate)(void *fs, struct vfs_node *node, uint64_t size);
     /* Create a file (attributes 0x20) in `parent` and return its node. */
@@ -124,6 +133,14 @@ int vfs_rename(const char *from, const char *to);
 /* 0 or -errno. `written` receives the number of bytes stored. */
 int vfs_write(const struct vfs_node *node, uint64_t offset, const void *buffer,
               size_t length, size_t *written);
+/*
+ * Append through the filesystem's atomic append operation when it has one.
+ * `position` receives the offset the bytes were stored at. A filesystem with
+ * no append operation falls back to node->size, which is only safe when the
+ * caller serialises appenders itself.
+ */
+int vfs_append(struct vfs_node *node, const void *buffer, size_t length,
+               size_t *written, uint64_t *position);
 int vfs_truncate(struct vfs_node *node, uint64_t size);
 
 /* True when the node's filesystem offers mutation at all. */

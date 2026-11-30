@@ -381,6 +381,37 @@ int vfs_write(const struct vfs_node *node, uint64_t offset, const void *buffer,
                             length, written);
 }
 
+int vfs_append(struct vfs_node *node, const void *buffer, size_t length,
+               size_t *written, uint64_t *position) {
+    if (node == NULL || written == NULL || position == NULL) {
+        return -ECHOS_EINVAL;
+    }
+    *written = 0;
+    *position = 0;
+    if (node->ops == NULL) {
+        return -ECHOS_EROFS;
+    }
+    if (node->type != VFS_NODE_FILE) {
+        return -ECHOS_EISDIR;
+    }
+    if (node->ops->append != NULL) {
+        return node->ops->append(node->fs, node, buffer, length, written,
+                                 position);
+    }
+    if (node->ops->write == NULL) {
+        return -ECHOS_EROFS;
+    }
+    /*
+     * No atomic append on this filesystem: fall back to its cached size. This
+     * is the pre-existing behaviour and is only correct when the caller
+     * serialises appenders; every writable filesystem in the tree provides a
+     * real append operation, so this path is a compatibility fallback.
+     */
+    *position = node->size;
+    return node->ops->write(node->fs, node, node->size, buffer, length,
+                            written);
+}
+
 int vfs_sync_all(void) {
     int result = 0;
     for (uint64_t i = 0; i < mount_count; i++) {

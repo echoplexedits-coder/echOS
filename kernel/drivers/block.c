@@ -37,7 +37,8 @@ struct block_device *block_at(uint64_t index) {
  */
 static bool block_range_ok(const struct block_device *device, uint64_t lba,
                            uint32_t count) {
-    if (device == NULL || device->sector_size != BLOCK_SECTOR_SIZE) {
+    if (device == NULL || device->sector_size != BLOCK_SECTOR_SIZE ||
+        device->sector_count == 0) {
         return false;
     }
     if (count == 0) {
@@ -51,6 +52,9 @@ static bool block_range_ok(const struct block_device *device, uint64_t lba,
 
 bool block_read(struct block_device *device, uint64_t lba, uint32_t count,
                 void *buffer) {
+    if (device == NULL || device->read == NULL) {
+        return false;
+    }
     if (!block_range_ok(device, lba, count)) {
         return false;
     }

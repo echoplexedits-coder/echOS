@@ -359,14 +359,25 @@ int64_t fd_write(struct file_descriptor *descriptor, const void *buffer,
                 return -ECHOS_EBADF; /* opened for reading only */
             }
             /*
-             * O_APPEND always writes at the current end of the file, so two
-             * descriptors opened that way do not overwrite each other's
-             * output. Otherwise the write lands at the descriptor's own
-             * offset, which is what a shell redirect and cp both want.
+             * O_APPEND asks the filesystem for the authoritative end of the
+             * file and stores in one operation. The descriptor's cached
+             * node.size is never used to pick the position: two descriptors
+             * opened before either wrote would both see the same stale size
+             * and overwrite each other. A plain write uses the descriptor's
+             * own offset, which is what a shell redirect and cp both want.
              */
-            uint64_t position = (descriptor->flags & O_APPEND) != 0
-                                    ? descriptor->node.size
-                                    : descriptor->offset;
+            if ((descriptor->flags & O_APPEND) != 0) {
+                size_t appended = 0;
+                uint64_t position = 0;
+                int status = vfs_append(&descriptor->node, buffer,
+                                        (size_t)length, &appended, &position);
+                if (status < 0) {
+                    return status;
+                }
+                descriptor->offset = position + appended;
+                return (int64_t)appended;
+            }
+            uint64_t position = descriptor->offset;
             size_t written = 0;
             int status = vfs_write(&descriptor->node, position, buffer,
                                    (size_t)length, &written);
