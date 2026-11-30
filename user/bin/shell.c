@@ -8,7 +8,7 @@
  * The line grammar is deliberately small but real:
  *
  *   line    := stage ('|' stage)*                  at most 4 stages
- *   stage   := word+ ('<' word)?                   one input redirect
+ *   stage   := word+ ('<' word)? ('>' word | '>>' word)?
  *   word    := ('\'' literal '\'' | '"' quoted '"' | '\\' char | $NAME | char)+
  *
  * Single quotes are literal, double quotes allow `\$`, `\"`, `\\` and
@@ -18,9 +18,11 @@
  * bytes per word or line. Anything the grammar does not accept is refused with
  * a message and status 2 rather than truncated or half-run.
  *
- * Output redirection is refused with an explanation because the filesystem is
- * still read-only — the shell does not pretend a redirect succeeded when there
- * is nothing that can write the file.
+ * `<` reads a stage's input from a file, `>` truncates and writes a stage's
+ * output to one, and `>>` appends. The redirect is set up in the child before
+ * the command runs, so a file that cannot be created fails that stage without
+ * running it, and a stage that also has a pipe sends its output to the file.
+ * The shell itself is never redirected.
  *
  * Built-ins are implemented here (cd and pwd need shell state, echo and help
  * are text, clear/ps/mem/uptime and history use shell state or syscalls); any
@@ -52,12 +54,15 @@ static char line[SHELL_LINE_MAX];
 struct shell_stage {
     int argc;
     char *argv[SHELL_ARGS_MAX + 1];
-    char *input; /* path for `<`, or NULL */
+    char *input;  /* path for `<`, or NULL  */
+    char *output; /* path for `>`/`>>`, or NULL */
+    bool append;  /* `>>` instead of `>` */
 };
 
 /* Parsed words live here; a line is parsed exactly once. */
 static char words[SHELL_STAGES_MAX][SHELL_ARGS_MAX][SHELL_LINE_MAX];
 static char inputs[SHELL_STAGES_MAX][SHELL_PATH_MAX];
+static char outputs[SHELL_STAGES_MAX][SHELL_PATH_MAX];
 
 /* ---- history ------------------------------------------------------------ */
 
@@ -220,8 +225,8 @@ static void command_help(void) {
     print_line("  mem             memory statistics");
     print_line("  uptime          time since boot");
     print_line("  exit            leave the shell");
-    print_line("Quote arguments, use $NAME, pipe with | and redirect input with <.");
-    print_line("Anything else runs /BIN/<NAME>.ELF (or an absolute path).");
+    print_line("Quote arguments, use $NAME, pipe with | and redirect with < > >>.");
+    print_line("Anything else runs $PATH/<NAME>.ELF, or a path containing /.");
 }
 
 static void command_echo(int argc, char **argv) {
@@ -518,6 +523,8 @@ static int parse_line(char *text, struct shell_stage *stages) {
         struct shell_stage *stage = &stages[count];
         stage->argc = 0;
         stage->input = NULL;
+        stage->output = NULL;
+        stage->append = false;
         stage->argv[0] = NULL;
 
         for (;;) {
@@ -526,8 +533,30 @@ static int parse_line(char *text, struct shell_stage *stages) {
                 break;
             }
             if (*at == '>') {
-                print_line("shell: output redirection needs a writable filesystem");
-                return -1;
+                /*
+                 * `>` and `>>` are separate words: the parser stops a word
+                 * at '>', so `echo hi>f` splits the same way the operator
+                 * does when it is surrounded by blanks.
+                 */
+                at++;
+                bool append = false;
+                if (*at == '>') {
+                    append = true;
+                    at++;
+                }
+                skip_blanks(&at);
+                if (stage->output != NULL) {
+                    print_line("shell: only one output redirect per command");
+                    return -1;
+                }
+                if (!parse_word(&at, outputs[count], sizeof(outputs[count])) ||
+                    outputs[count][0] == '\0') {
+                    print_line("shell: > needs a file name");
+                    return -1;
+                }
+                stage->output = outputs[count];
+                stage->append = append;
+                continue;
             }
             if (*at == '<') {
                 at++;
@@ -727,6 +756,37 @@ static __attribute__((noreturn)) void run_stage_child(struct shell_stage *stage,
         close(fd);
     }
 
+    /*
+     * Output redirection is applied after the pipe is connected, so a stage
+     * that has both sends its output to the file: `cat | cat > out` writes
+     * the pipeline's result to out. A file that cannot be created is a
+     * failure of the stage, and the command is not run at all.
+     */
+    if (stage->output != NULL) {
+        char path[SHELL_PATH_MAX];
+        if (!resolve_path(stage->output, path, sizeof(path))) {
+            complain_line("shell: path too long");
+            exit(1);
+        }
+        int flags = O_WRONLY | O_CREAT | (stage->append ? O_APPEND : O_TRUNC);
+        int fd = open(path, flags);
+        if (fd < 0) {
+            complain("shell: ");
+            complain(path);
+            complain(": cannot create");
+            complain_line("");
+            exit(1);
+        }
+        if (dup2(fd, ECHOS_FD_STDOUT) < 0) {
+            complain("shell: ");
+            complain(path);
+            complain_line(": cannot redirect output");
+            close(fd);
+            exit(1);
+        }
+        close(fd);
+    }
+
     for (int i = 0; i < pipe_count; i++) {
         close(pipe_fds[i][0]);
         close(pipe_fds[i][1]);
@@ -782,7 +842,7 @@ static bool is_builtin_name(const char *name) {
  * Returns the last stage's status.
  */
 static int run_stages(struct shell_stage *stages, int count) {
-    if (count == 1 && stages[0].input == NULL &&
+    if (count == 1 && stages[0].input == NULL && stages[0].output == NULL &&
         is_builtin_name(stages[0].argv[0])) {
         return execute_builtin(stages[0].argc, stages[0].argv);
     }

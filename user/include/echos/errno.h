@@ -28,6 +28,9 @@
 #define ENOSYS  ECHOS_ENOSYS
 #define ESRCH   ECHOS_ESRCH
 #define ENOTSUP ECHOS_ENOTSUP
+#define EEXIST  ECHOS_EEXIST
+#define ENOTEMPTY ECHOS_ENOTEMPTY
+#define EXDEV   ECHOS_EXDEV
 
 /* Last error of this process, set by the wrappers in <echos/unistd.h>. */
 extern int errno;

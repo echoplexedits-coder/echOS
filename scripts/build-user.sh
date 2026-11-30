@@ -66,6 +66,13 @@ sources="user/bin/hello.c \
          user/bin/mmaptest.c \
          user/bin/fputest.c \
          user/bin/badcall.c \
+         user/bin/storagetest.c \
+         user/bin/persist.c \
+         user/bin/touch.c \
+         user/bin/mkdir.c \
+         user/bin/rm.c \
+         user/bin/cp.c \
+         user/bin/mv.c \
          user/bin/shell.c"
 
 runtime="user/runtime/crt0.S \

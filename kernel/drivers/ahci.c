@@ -7,6 +7,11 @@
  * time and polled: the kernel has no interrupt-driven block layer yet, and
  * polled commands are the smallest honest implementation.
  *
+ * Reads use READ DMA EXT (0x25) and writes WRITE DMA EXT (0x35), one sector
+ * per command, through the controller's single DMA buffer. FLUSH CACHE EXT
+ * (0xE7) backs block_flush(). Each command polls PORT_CI with a bounded
+ * iteration count and reports failure instead of looping forever.
+ *
  * ATAPI ports (the QEMU CD-ROM) are detected by signature and skipped; this
  * driver speaks ATA only.
  */
@@ -162,15 +167,22 @@ static bool port_start(uint32_t port) {
     return true;
 }
 
+/*
+ * `bytes` is the transfer length, or 0 for a command that carries no data (a
+ * cache flush). A command without data has no PRDT entry, so the device never
+ * touches memory for it.
+ */
 static bool issue_command(uint32_t port, uint8_t command, uint64_t lba,
                           uint16_t count, bool write, void *buffer,
                           uint32_t bytes) {
-    if (bytes == 0 || bytes > 512) {
+    if (bytes > 512) {
+        return false;
+    }
+    if (bytes != 0 && buffer == NULL) {
         return false;
     }
     uint64_t table = vmm_virt_to_phys((uint64_t)&command_table);
-    uint64_t data = vmm_virt_to_phys((uint64_t)buffer);
-    if (table == 0 || data == 0) {
+    if (table == 0) {
         return false;
     }
 
@@ -182,7 +194,8 @@ static bool issue_command(uint32_t port, uint8_t command, uint64_t lba,
     }
 
     struct ahci_command_header *header = &command_list[0];
-    header->flags = 5u | (write ? (1u << 6) : 0) | (1u << 16);
+    header->flags = 5u | (write ? (1u << 6) : 0) |
+                    (bytes != 0 ? (1u << 16) : 0);
     header->table_low = (uint32_t)table;
     header->table_high = (uint32_t)(table >> 32);
 
@@ -200,9 +213,15 @@ static bool issue_command(uint32_t port, uint8_t command, uint64_t lba,
     fis[12] = (uint8_t)(count & 0xFF);
     fis[13] = (uint8_t)((count >> 8) & 0xFF);
 
-    command_table.entries[0].address_low = (uint32_t)data;
-    command_table.entries[0].address_high = (uint32_t)(data >> 32);
-    command_table.entries[0].byte_count = (bytes - 1) & 0x3FFFFF;
+    if (bytes != 0) {
+        uint64_t data = vmm_virt_to_phys((uint64_t)buffer);
+        if (data == 0) {
+            return false;
+        }
+        command_table.entries[0].address_low = (uint32_t)data;
+        command_table.entries[0].address_high = (uint32_t)(data >> 32);
+        command_table.entries[0].byte_count = (bytes - 1) & 0x3FFFFF;
+    }
 
     port_write(port, PORT_IS, 0xFFFFFFFF);
     port_write(port, PORT_CI, 1);
@@ -285,6 +304,42 @@ static bool ahci_read(struct block_device *device, uint64_t lba,
         }
     }
     return true;
+}
+
+/*
+ * One sector per WRITE DMA EXT command, copied through the controller's DMA
+ * buffer first: the caller's buffer may be anywhere in the kernel's direct
+ * map, while the controller needs a physically addressed single sector. A
+ * failed command reports false immediately, so a write is all-or-nothing per
+ * sector and the caller sees the first sector that did not reach the device.
+ */
+static bool ahci_write(struct block_device *device, uint64_t lba,
+                       uint32_t count, const void *buffer) {
+    struct ahci_disk *disk = device->driver_data;
+    const uint8_t *input = buffer;
+
+    if (buffer == NULL && count != 0) {
+        return false;
+    }
+    if (lba >= disk->sector_count || count > disk->sector_count - lba) {
+        return false;
+    }
+    for (uint32_t sector = 0; sector < count; sector++) {
+        for (uint32_t i = 0; i < 512; i++) {
+            data_buffer[i] = input[sector * 512 + i];
+        }
+        if (!issue_command(disk->port, 0x35, lba + sector, 1, true,
+                           data_buffer, 512)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* FLUSH CACHE EXT: the device reports when its own write cache is on medium. */
+static bool ahci_flush(struct block_device *device) {
+    struct ahci_disk *disk = device->driver_data;
+    return issue_command(disk->port, 0xE7, 0, 0, false, NULL, 0);
 }
 
 bool ahci_init(void) {
@@ -371,6 +426,8 @@ bool ahci_init(void) {
         disk->device.sector_count = disk->sector_count;
         disk->device.sector_size = 512;
         disk->device.read = ahci_read;
+        disk->device.write = ahci_write;
+        disk->device.flush = ahci_flush;
         disk->device.driver_data = disk;
 
         if (!block_register(&disk->device)) {
@@ -378,7 +435,7 @@ bool ahci_init(void) {
             continue;
         }
 
-        kprintf("Disk        : %s, %llu sectors (%llu MiB)%s\n",
+        kprintf("Disk        : %s, %llu sectors (%llu MiB)%s, writable\n",
                 disk->model[0] != '\0' ? disk->model : "SATA disk",
                 disk->sector_count,
                 (disk->sector_count * 512) / (1024 * 1024),

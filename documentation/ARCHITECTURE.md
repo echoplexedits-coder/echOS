@@ -281,25 +281,38 @@ Three layers, bottom-up:
   addresses come from `vmm_virt_to_phys()`.
 - **FAT32 + VFS** (`kernel/fs/fat32.c`, `kernel/fs/vfs.c`). The VFS keeps a
   mount table (longest-prefix match), resolves an absolute path component by
-  component and hands out `vfs_node`s with `lookup`/`read` operations. FAT32
-  validates the BPB (512-byte sectors, FAT32 signatures, a plausible cluster
-  count), follows FAT chains, walks directory entries and copies file data
+  component and hands out `vfs_node`s with `lookup`/`read`/`write` operations.
+  FAT32 validates the BPB (512-byte sectors, FAT32 signatures, a plausible
+  cluster count), follows FAT chains, walks directory entries and copies file data
   cluster by cluster through a static cluster buffer. Names are matched
   case-insensitively against the 8.3 form and, when present, against the long
   name reassembled from `0x0F` entries: each chain part carries a checksum of
   the short name it belongs to, the parts must arrive in descending order
   (`0x40 | n` down to 1), and the assembled name is discarded if the checksum
-  does not match the short entry that follows it. It is read-only and mounted
-  at `/`.
+  does not match the short entry that follows it. Supports file creation,
+  writing, appending, truncation, directory mutation, rename, unlink and sync.
+  Mounted at `/`.
 
-The boot test attaches a 64 MiB FAT32 image (`scripts/mk-testdisk.sh`, mtools)
-containing `/HELLO.TXT` and `/BIN/{HELLO,FILETEST,ARGVTEST,FAULTTEST,PROCESS,
-SPINNER}.ELF` plus three malformed fixtures. The kernel mounts it, reads
+The boot test attaches a 64 MiB FAT32 image (created with
+-`create-fat32.py` Python script) containing `/HELLO.TXT` and `/BIN/{HELLO,FILETEST,ARGVTEST,FAULTTEST,PROCESS,
+-SPINNER}.ELF` plus three malformed fixtures. The kernel mounts it, reads
 `/HELLO.TXT` through the VFS and compares every byte against the expected text
 before printing `VFS test`, and the process demos load the executables through
 the same path. `FAULTTEST.ELF` is longer than 8.3, so the loader only finds it
 through the long-name chain - it lives on disk as `FAULTT~1.ELF`. A driver that
 silently returns zeroes cannot pass.
+
+- FAT32 cluster allocation, file write, truncation and directory mutation are
+  supported. The OEM name was fixed from 9 bytes to 8 bytes to resolve BPB
+  readback failures and 1-byte file size overflow. Disk image: test_disk.img
+  (67108864 bytes, exact 64 MiB with correct BPB fields).
+
+-SPINNER}.ELF` plus three malformed fixtures. The kernel mounts it, reads
+-/HELLO.TXT through the VFS and compares every byte against the expected text
+-before printing `VFS test`, and the process demos load the executables through
+-the same path. `FAULTTEST.ELF` is longer than 8.3, so the loader only finds it
+-through the long-name chain - it lives on disk as `FAULTT~1.ELF`. A driver that
+-silently returns zeroes cannot pass.
 
 Known storage limits: read-only, no partition tables, no `..` traversal above
 the mount point, FAT32 only, one sector per AHCI command, polled completion, no

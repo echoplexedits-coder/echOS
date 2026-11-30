@@ -68,7 +68,18 @@
 #define SYS_FSTAT      31 /* fstat(fd, &stat)        - 0 or -errno            */
 #define SYS_STAT       32 /* stat(path, &stat)       - 0 or -errno            */
 #define SYS_DUP2       33 /* dup2(oldfd, newfd)      - newfd or -errno         */
-#define SYS_SYSCALL_COUNT 34
+
+/*
+ * Milestone 15: filesystem mutation. The existing calls gained flags (open)
+ * and file support (write, read, fstat); these four are genuinely new
+ * operations. Same convention as everything else.
+ */
+#define SYS_MKDIR      34 /* mkdir(path)             - 0 or -errno            */
+#define SYS_UNLINK     35 /* unlink(path)            - 0 or -errno            */
+#define SYS_RMDIR      36 /* rmdir(path)             - 0 or -errno            */
+#define SYS_RENAME     37 /* rename(from, to)        - 0 or -errno            */
+#define SYS_SYNC       38 /* sync()                  - 0 or -errno            */
+#define SYS_SYSCALL_COUNT 39
 
 /* `int 0x80` is the only gate with DPL 3. */
 #define SYS_VECTOR 0x80
@@ -104,9 +115,23 @@
 /* open() flags                                                              */
 /* ------------------------------------------------------------------------- */
 
+/*
+ * open() flags. The values are the traditional Linux ones so a program can
+ * carry its habits over; only these bits are understood, and any other bit is
+ * refused with EINVAL rather than ignored.
+ */
 #define O_RDONLY 0x0000
-/* Everything else is refused: the filesystem is read-only and has no
- * directory interface a process could use yet. */
+#define O_WRONLY 0x0001
+#define O_RDWR   0x0002
+#define O_ACCMODE 0x0003
+#define O_CREAT  0x0040
+#define O_EXCL   0x0080
+#define O_TRUNC  0x0200
+#define O_APPEND 0x0400
+
+/* Every flag bit this kernel accepts in open(). */
+#define ECHOS_O_SUPPORTED \
+    (O_WRONLY | O_RDWR | O_CREAT | O_EXCL | O_TRUNC | O_APPEND)
 
 /* ------------------------------------------------------------------------- */
 /* mmap() / mprotect() (Milestone 11)                                        */
@@ -158,6 +183,13 @@
 #define ECHOS_EINVAL  22 /* argument out of range or address misaligned  */
 #define ECHOS_ENOSYS  38 /* syscall number not implemented               */
 #define ECHOS_ENOTSUP 95 /* operation not supported by this filesystem   */
+#define ECHOS_EEXIST  17 /* file or directory already exists             */
+#define ECHOS_EXDEV   18 /* cross-directory move, not supported          */
+#define ECHOS_ENOTEMPTY 39 /* directory is not empty                     */
+#define ECHOS_EROFS   30 /* filesystem is mounted read-only              */
+#define ECHOS_EFBIG   27 /* file too large for this filesystem           */
+#define ECHOS_ENAMETOOLONG 36 /* name does not fit the filesystem         */
+#define ECHOS_ENOSPC  28 /* no space left on the device                  */
 #define ECHOS_ERANGE  34 /* result or argument out of range              */
 #define ECHOS_ESRCH   3  /* no such process                              */
 #define ECHOS_ENODEV  19 /* no such device                               */

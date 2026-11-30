@@ -14,6 +14,7 @@
 
 #include <echos/fd.h>
 #include <echos/vfs.h>
+#include <echos/abi.h>
 #include <echos/pipe.h>
 #include <echos/console_input.h>
 #include <echos/kprintf.h>
@@ -125,7 +126,8 @@ static int fd_alloc(struct fd_table *table) {
     return -1;
 }
 
-int fd_open(struct fd_table *table, const struct vfs_node *node) {
+int fd_open(struct fd_table *table, const struct vfs_node *node,
+            uint32_t flags) {
     if (table == NULL || node == NULL) {
         return -ECHOS_EINVAL;
     }
@@ -142,6 +144,7 @@ int fd_open(struct fd_table *table, const struct vfs_node *node) {
     descriptor->node = *node;
     descriptor->offset = 0;
     descriptor->dir_index = 0;
+    descriptor->flags = flags;
     descriptor->pipe = NULL;
     table->open_count++;
     open_files++;
@@ -165,6 +168,7 @@ int fd_opendir(struct fd_table *table, const struct vfs_node *node) {
     descriptor->node = *node;
     descriptor->offset = 0;
     descriptor->dir_index = 0;
+    descriptor->flags = 0;
     descriptor->pipe = NULL;
     table->open_count++;
     return slot;
@@ -201,12 +205,14 @@ int fd_pipe(struct fd_table *table, int *fds) {
     read_end->kind = FD_PIPE_READ;
     read_end->offset = 0;
     read_end->dir_index = 0;
+    read_end->flags = 0;
     read_end->pipe = pipe;
 
     struct file_descriptor *write_end = &table->entries[write_slot];
     write_end->kind = FD_PIPE_WRITE;
     write_end->offset = 0;
     write_end->dir_index = 0;
+    write_end->flags = 0;
     write_end->pipe = pipe;
 
     table->open_count += 2;
@@ -284,6 +290,9 @@ int64_t fd_read(struct file_descriptor *descriptor, void *buffer,
         case FD_PIPE_READ:
             return pipe_read(descriptor->pipe, buffer, length);
         case FD_FILE:
+            if ((descriptor->flags & O_ACCMODE) == O_WRONLY) {
+                return -ECHOS_EBADF; /* opened for writing only */
+            }
             break;
         case FD_DIRECTORY:
             return -ECHOS_EISDIR;
@@ -344,6 +353,29 @@ int64_t fd_write(struct file_descriptor *descriptor, const void *buffer,
         }
         case FD_PIPE_WRITE:
             return pipe_write(descriptor->pipe, buffer, length);
+        case FD_FILE: {
+            if (descriptor->flags == 0 ||
+                (descriptor->flags & O_ACCMODE) == O_RDONLY) {
+                return -ECHOS_EBADF; /* opened for reading only */
+            }
+            /*
+             * O_APPEND always writes at the current end of the file, so two
+             * descriptors opened that way do not overwrite each other's
+             * output. Otherwise the write lands at the descriptor's own
+             * offset, which is what a shell redirect and cp both want.
+             */
+            uint64_t position = (descriptor->flags & O_APPEND) != 0
+                                    ? descriptor->node.size
+                                    : descriptor->offset;
+            size_t written = 0;
+            int status = vfs_write(&descriptor->node, position, buffer,
+                                   (size_t)length, &written);
+            if (status < 0) {
+                return status;
+            }
+            descriptor->offset = position + written;
+            return (int64_t)written;
+        }
         default:
             return -ECHOS_EBADF;
     }
@@ -362,15 +394,26 @@ bool fd_readdir(struct file_descriptor *descriptor, struct vfs_dirent *entry) {
 }
 
 bool fd_readable(const struct file_descriptor *descriptor) {
-    return descriptor != NULL &&
-           (descriptor->kind == FD_CONSOLE_IN ||
-            descriptor->kind == FD_PIPE_READ || descriptor->kind == FD_FILE ||
-            descriptor->kind == FD_DIRECTORY);
+    if (descriptor == NULL) {
+        return false;
+    }
+    if (descriptor->kind == FD_FILE) {
+        return (descriptor->flags & O_ACCMODE) != O_WRONLY;
+    }
+    return descriptor->kind == FD_CONSOLE_IN ||
+           descriptor->kind == FD_PIPE_READ ||
+           descriptor->kind == FD_DIRECTORY;
 }
 
 bool fd_writable(const struct file_descriptor *descriptor) {
-    return descriptor != NULL && (descriptor->kind == FD_CONSOLE_OUT ||
-                                  descriptor->kind == FD_PIPE_WRITE);
+    if (descriptor == NULL) {
+        return false;
+    }
+    if (descriptor->kind == FD_FILE) {
+        return (descriptor->flags & O_ACCMODE) != O_RDONLY;
+    }
+    return descriptor->kind == FD_CONSOLE_OUT ||
+           descriptor->kind == FD_PIPE_WRITE;
 }
 
 uint64_t fd_open_count(const struct fd_table *table) {

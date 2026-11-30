@@ -40,8 +40,13 @@ ssize_t write(int fd, const void *buffer, size_t length);
  */
 ssize_t read(int fd, void *buffer, size_t length);
 
-/* Open a file by absolute path. The filesystem is read-only, so flags must be
- * O_RDONLY and anything else fails with EINVAL. */
+/*
+ * Open a file by absolute path. `flags` is O_RDONLY, O_WRONLY or O_RDWR, plus
+ * any of O_CREAT, O_EXCL, O_TRUNC and O_APPEND (see <echos/abi.h>). Returns a
+ * descriptor, or -1 with errno: ENOENT without O_CREAT, EEXIST for
+ * O_CREAT|O_EXCL on an existing file, EISDIR for a directory, EROFS on a
+ * read-only filesystem, EINVAL for a flag combination that cannot be honoured.
+ */
 int open(const char *path, int flags);
 
 /* Release a descriptor. Closing 0/1/2 is allowed and only frees the slot. */
@@ -174,5 +179,23 @@ int schedstat(struct echos_schedstat *out);
 /* Metadata of an open descriptor, or of a path. */
 int fstat(int fd, struct echos_stat *out);
 int stat(const char *path, struct echos_stat *out);
+
+/* ---- Milestone 15: filesystem mutation ---------------------------------- */
+
+/* Create a directory (the parent must exist). */
+int mkdir(const char *path);
+
+/* Remove a file, releasing its clusters. Fails with EISDIR on a directory. */
+int unlink(const char *path);
+
+/* Remove an empty directory; ENOTEMPTY when it still holds entries. */
+int rmdir(const char *path);
+
+/* Rename within one directory. EXDEV when the two parents differ: this
+ * filesystem has no atomic cross-directory move. */
+int rename(const char *from, const char *to);
+
+/* Ask the storage stack to flush its caches to the medium. */
+int sync(void);
 
 #endif /* ECHOS_USER_UNISTD_H */

@@ -38,8 +38,9 @@ struct pipe;
 struct file_descriptor {
     enum fd_kind kind;
     struct vfs_node node;  /* FD_FILE / FD_DIRECTORY */
-    uint64_t offset;       /* read position, for files */
+    uint64_t offset;       /* read/write position, for files */
     uint64_t dir_index;    /* next entry, for directories */
+    uint32_t flags;        /* O_* flags for FD_FILE */
     struct pipe *pipe;     /* FD_PIPE_READ / FD_PIPE_WRITE */
 };
 
@@ -57,8 +58,14 @@ void fd_table_reset(struct fd_table *table);
 /* Copy `source` into `destination`, taking a pipe reference per pipe end. */
 void fd_table_clone(const struct fd_table *source, struct fd_table *destination);
 
-/* Install `node` at the lowest free descriptor; returns the fd or -errno. */
-int fd_open(struct fd_table *table, const struct vfs_node *node);
+/*
+ * Install `node` at the lowest free descriptor; returns the fd or -errno.
+ * `flags` is the open() flag set, kept on the descriptor so every later
+ * read or write is checked against what the caller asked for (O_RDONLY,
+ * O_WRONLY, O_RDWR, O_APPEND).
+ */
+int fd_open(struct fd_table *table, const struct vfs_node *node,
+            uint32_t flags);
 
 /* Install a directory node, readable through fd_readdir(). */
 int fd_opendir(struct fd_table *table, const struct vfs_node *node);
@@ -90,7 +97,10 @@ int64_t fd_read(struct file_descriptor *descriptor, void *buffer,
 
 /*
  * Write to a descriptor. Console writes stop at a NUL in the buffer and return
- * the number of characters printed; pipe writes are binary safe and may block.
+ * the number of characters printed; pipe writes are binary safe and may block;
+ * file writes go through the VFS at the descriptor's offset (or at the file's
+ * current size when the descriptor was opened O_APPEND) and update the
+ * descriptor's copy of the size.
  */
 int64_t fd_write(struct file_descriptor *descriptor, const void *buffer,
                  uint64_t length);
@@ -101,7 +111,8 @@ bool fd_readdir(struct file_descriptor *descriptor, struct vfs_dirent *entry);
 /* True when `descriptor` can be read from at all. */
 bool fd_readable(const struct file_descriptor *descriptor);
 
-/* True when `fd` may be written to (the console and pipe write ends). */
+/* True when `descriptor` may be written to (console, pipe write ends and
+ * files opened for writing). */
 bool fd_writable(const struct file_descriptor *descriptor);
 
 /* Descriptors in use, for the leak report. */

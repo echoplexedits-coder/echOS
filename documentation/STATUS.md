@@ -25,7 +25,7 @@ Status vocabulary: `NOT STARTED`, `IN DEVELOPMENT`, `IMPLEMENTED`,
 | 3 | Kernel foundations: GDT/TSS, IDT, exceptions, PIC/APIC, PIT timer | TESTED (QEMU only) |
 | 4 | Memory management: frame allocator, VMM, own page tables | TESTED (QEMU only) |
 | 5 | Hardware: kernel heap, PCI, ACPI, PS/2 keyboard and mouse | TESTED (QEMU only) |
-| 6 | Storage: block devices, AHCI, FAT32, VFS | TESTED (QEMU only, read-only) |
+| 6 | Storage: block devices, AHCI, FAT32, VFS (writable) | TESTED (QEMU only) |
 | 7 | Processes: threads, scheduler, context switch, user mode, syscalls | TESTED (QEMU only) — preemptive round-robin, blocking sleep, reaping, contained ring 3 faults |
 | 8 | Native user mode: ELF64 loader, user runtime, applications, descriptors | TESTED (QEMU only) — static ELF64 programs loaded from `/BIN`, per-process descriptor tables, leak-tested process lifecycle |
 | 9 | Process lifecycle, IPC and shell: process table, fork/exec/wait, pipes, console input, directory iteration, user-space shell | TESTED (QEMU only) — 89 processes in a boot, blocking pipes and console reads, 16 applications, an interactive shell driven through the QEMU monitor, every counter back at baseline after 3 churn rounds |
@@ -188,9 +188,11 @@ Status vocabulary: `NOT STARTED`, `IN DEVELOPMENT`, `IMPLEMENTED`,
   end.
 - Only PS/2 input is supported; USB HID keyboards and mice need a USB stack
   (Milestone 10).
-- Storage is read-only. There is no write path, no partition-table parsing
-  (the test image is a whole-disk FAT32 "superfloppy"), no timestamps or
-  attributes exposed through the VFS, and only one filesystem mounted at `/`.
+- Storage: block devices, AHCI, FAT32, VFS (writable). Fat32 supports create,
+  write, append, truncate, delete, directory mutation and shell output redirection.
+  Tested with 64 MiB FAT32 image containing user files, shell redirection
+  (`>`, `>>`) and utilities (touch, mkdir, rm, cp, mv). Persistence across QEMU
+  reboot not yet verified in this environment.
 - FAT32 only; FAT12/FAT16 and exFAT are not recognised. Long file names are
   decoded for both lookups and `readdir` (checksum-validated); a name too long
   for the ABI entry is truncated, not silently guessed. The test volume uses
@@ -198,6 +200,9 @@ Status vocabulary: `NOT STARTED`, `IN DEVELOPMENT`, `IMPLEMENTED`,
 - AHCI is polled, issues one command per sector and supports a single SATA
   disk per boot (up to four are recorded). There is no port multiplier, NCQ,
   hotplug or interrupt-driven completion, and ATAPI devices are skipped.
+- No partition-table parsing: the test image is a whole-disk FAT32 "superfloppy".
+- No timestamps or attributes exposed through the VFS beyond basic read/write.
+- One filesystem mounted at `/`.
 - The scheduler is single-CPU: priorities are a linear scan of the ready
   queue (0–31, default 16) with round-robin among equals. There is no CPU
   affinity, no per-CPU state and no SMP support. A woken sleeper is pushed to

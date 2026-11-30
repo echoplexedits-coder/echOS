@@ -214,6 +214,29 @@ int stat(const char *path, struct echos_stat *out) {
                                      (long)(uintptr_t)out, 0));
 }
 
+/* ---- Milestone 15 ------------------------------------------------------- */
+
+int mkdir(const char *path) {
+    return (int)check(echos_syscall3(SYS_MKDIR, (long)(uintptr_t)path, 0, 0));
+}
+
+int unlink(const char *path) {
+    return (int)check(echos_syscall3(SYS_UNLINK, (long)(uintptr_t)path, 0, 0));
+}
+
+int rmdir(const char *path) {
+    return (int)check(echos_syscall3(SYS_RMDIR, (long)(uintptr_t)path, 0, 0));
+}
+
+int rename(const char *from, const char *to) {
+    return (int)check(echos_syscall3(SYS_RENAME, (long)(uintptr_t)from,
+                                     (long)(uintptr_t)to, 0));
+}
+
+int sync(void) {
+    return (int)check(echos_syscall3(SYS_SYNC, 0, 0, 0));
+}
+
 const char *process_state_name(uint32_t state) {
     switch (state) {
         case ECHOS_PROC_CREATED: return "created";

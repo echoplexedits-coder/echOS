@@ -202,11 +202,30 @@ static int64_t sys_read(uint64_t space, struct process *process, uint64_t fd,
     return got;
 }
 
+/*
+ * open() with the flag set from <echos/abi.h>. The combination is validated
+ * before the filesystem is touched, so an unsupported request cannot create a
+ * file it then refuses to hand back: O_TRUNC without write access and O_EXCL
+ * without O_CREAT are both errors, not best-effort requests.
+ *
+ * O_APPEND is kept on the descriptor and applied at each write; O_TRUNC is
+ * applied once, here, so the file exists and is empty even if the caller never
+ * writes to it.
+ */
 static int64_t sys_open(uint64_t space, struct process *process, uint64_t path,
                         uint64_t flags) {
-    if (flags != O_RDONLY) {
-        /* The FAT32 driver is read-only; refusing is the documented answer. */
-        return -ECHOS_ENOTSUP;
+    if ((flags & ~(uint64_t)ECHOS_O_SUPPORTED) != 0) {
+        return -ECHOS_EINVAL;
+    }
+    uint32_t access = (uint32_t)flags & O_ACCMODE;
+    if (access != O_RDONLY && access != O_WRONLY && access != O_RDWR) {
+        return -ECHOS_EINVAL;
+    }
+    if ((flags & O_TRUNC) != 0 && access == O_RDONLY) {
+        return -ECHOS_EINVAL;
+    }
+    if ((flags & O_EXCL) != 0 && (flags & O_CREAT) == 0) {
+        return -ECHOS_EINVAL;
     }
 
     char copy[SYS_PATH_MAX];
@@ -217,15 +236,93 @@ static int64_t sys_open(uint64_t space, struct process *process, uint64_t path,
     if (length == 0 || copy[0] != '/') {
         return -ECHOS_EINVAL; /* only absolute paths are resolvable */
     }
+    if (copy[length - 1] == '/') {
+        return -ECHOS_EISDIR; /* a trailing slash names a directory */
+    }
 
     struct vfs_node node;
-    if (!vfs_lookup(copy, &node)) {
-        return -ECHOS_ENOENT;
-    }
-    if (node.type != VFS_NODE_FILE) {
+    bool exists = vfs_lookup(copy, &node);
+    if (exists && node.type == VFS_NODE_DIRECTORY) {
         return -ECHOS_EISDIR;
     }
-    return fd_open(process_fd_table(process), &node);
+    if (!exists) {
+        if ((flags & O_CREAT) == 0) {
+            return -ECHOS_ENOENT;
+        }
+        int status = vfs_create(copy, &node);
+        if (status < 0) {
+            return status;
+        }
+    } else if ((flags & O_CREAT) != 0 && (flags & O_EXCL) != 0) {
+        return -ECHOS_EEXIST;
+    }
+
+    if ((flags & O_TRUNC) != 0 && access != O_RDONLY) {
+        int status = vfs_truncate(&node, 0);
+        if (status < 0) {
+            if (!exists) {
+                (void)vfs_unlink(copy); /* do not leave a half-made file */
+            }
+            return status;
+        }
+    }
+
+    return fd_open(process_fd_table(process), &node, (uint32_t)flags);
+}
+
+/* Copy an absolute path argument, shared by the mutation calls below. */
+static int64_t open_path_argument(uint64_t space, uint64_t pointer, char *copy,
+                                  size_t size) {
+    int64_t length = copy_user_string(space, pointer, copy, size);
+    if (length < 0) {
+        return length;
+    }
+    if (length == 0 || copy[0] != '/') {
+        return -ECHOS_EINVAL;
+    }
+    return 0;
+}
+
+static int64_t sys_mkdir(uint64_t space, uint64_t path) {
+    char copy[SYS_PATH_MAX];
+    int64_t status = open_path_argument(space, path, copy, sizeof(copy));
+    if (status < 0) {
+        return status;
+    }
+    struct vfs_node node;
+    return vfs_mkdir(copy, &node);
+}
+
+static int64_t sys_unlink(uint64_t space, uint64_t path) {
+    char copy[SYS_PATH_MAX];
+    int64_t status = open_path_argument(space, path, copy, sizeof(copy));
+    if (status < 0) {
+        return status;
+    }
+    return vfs_unlink(copy);
+}
+
+static int64_t sys_rmdir(uint64_t space, uint64_t path) {
+    char copy[SYS_PATH_MAX];
+    int64_t status = open_path_argument(space, path, copy, sizeof(copy));
+    if (status < 0) {
+        return status;
+    }
+    return vfs_rmdir(copy);
+}
+
+static int64_t sys_rename(uint64_t space, uint64_t from, uint64_t to) {
+    char old_path[SYS_PATH_MAX];
+    char new_path[SYS_PATH_MAX];
+    int64_t status = open_path_argument(space, from, old_path, sizeof(old_path));
+    if (status < 0) {
+        return status;
+    }
+    status = open_path_argument(space, to, new_path, sizeof(new_path));
+    if (status < 0) {
+        return status;
+    }
+    return vfs_rename(old_path, new_path);
 }
 
 static int64_t sys_close(struct process *process, uint64_t fd) {
@@ -1153,6 +1250,38 @@ void syscall_dispatch(struct interrupt_frame *frame) {
             if (result < 0) {
                 syscall_rejects++;
             }
+            break;
+
+        case SYS_MKDIR:
+            result = sys_mkdir(space, frame->rdi);
+            if (result < 0) {
+                syscall_rejects++;
+            }
+            break;
+
+        case SYS_UNLINK:
+            result = sys_unlink(space, frame->rdi);
+            if (result < 0) {
+                syscall_rejects++;
+            }
+            break;
+
+        case SYS_RMDIR:
+            result = sys_rmdir(space, frame->rdi);
+            if (result < 0) {
+                syscall_rejects++;
+            }
+            break;
+
+        case SYS_RENAME:
+            result = sys_rename(space, frame->rdi, frame->rsi);
+            if (result < 0) {
+                syscall_rejects++;
+            }
+            break;
+
+        case SYS_SYNC:
+            result = vfs_sync_all();
             break;
 
         default:
