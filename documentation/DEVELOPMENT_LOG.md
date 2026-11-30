@@ -5,6 +5,45 @@ actually run; output is quoted, not paraphrased.
 
 ---
 
+## 2026-11-30 — Milestone 13: a real shell grammar and dup2
+
+The shell now tokenizes before executing: single and double quotes, backslash
+escapes, `$NAME` expansion from the environment, up to four pipeline stages
+joined by unquoted `|`, input redirection with `<`, and an eight-line command
+history (`history`). A single built-in still runs in the shell process so `cd`
+persists; pipeline and redirected stages run in forked children. Output
+redirection is refused with a message because no writable filesystem exists —
+it is not silently accepted.
+
+`dup2(oldfd, newfd)` was added as syscall 33 (34 calls total), with the same
+reference rules as `fork`: shared pipe ends gain a reference and the old
+destination is closed first. The shell connects pipes with it; close and exit
+still release every reference.
+
+### Bugs found while testing
+
+- The first pipeline run exposed that the shell never printed an external
+  command's exit status after the rewrite. Status reporting is now explicit for
+  external and pipeline stages and suppressed for a single built-in.
+- The test driver had no QEMU key names for `"`, `$`, `|`, `<` or `:`, so the
+  new syntax could not be typed until the mapping was extended; that is a test
+  harness fix, not a kernel one.
+
+### Commands run
+
+```
+make iso testdisk                 # rebuild kernel, ISO and 19-program disk
+scripts/test-shell.sh             # PASS (interactive BIOS session)
+scripts/boot-test.sh bios         # PASS
+scripts/boot-test.sh uefi         # PASS
+```
+
+All results are QEMU-only; no physical hardware was available. Writable FAT32,
+networking/sockets, page cache, USB, NVMe and SMP remain unimplemented and are
+listed as blockers rather than approximated.
+
+---
+
 ## 2026-11-29 (latest) — Milestone 11: memory, CPU state and process infrastructure
 
 Physical frames now carry reference counts and a double release panics.

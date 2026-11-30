@@ -67,7 +67,8 @@
 #define SYS_SCHEDSTAT  30 /* schedstat(&stats)       - 0 or -errno            */
 #define SYS_FSTAT      31 /* fstat(fd, &stat)        - 0 or -errno            */
 #define SYS_STAT       32 /* stat(path, &stat)       - 0 or -errno            */
-#define SYS_SYSCALL_COUNT 33
+#define SYS_DUP2       33 /* dup2(oldfd, newfd)      - newfd or -errno         */
+#define SYS_SYSCALL_COUNT 34
 
 /* `int 0x80` is the only gate with DPL 3. */
 #define SYS_VECTOR 0x80

@@ -135,7 +135,13 @@ def key_name(character):
         ",": "comma",
         "=": "equal",
         ";": "semicolon",
+        ":": "shift-semicolon",
         "'": "apostrophe",
+        '"': "shift-apostrophe",
+        "$": "shift-4",
+        "|": "shift-backslash",
+        "<": "shift-comma",
+        "\\": "backslash",
     }.get(character)
 
 def send(connection, text):
@@ -204,6 +210,22 @@ command(connection, "ls", "SHELL.ELF", "ls after cd lists /BIN")
 command(connection, "ps", "PID  PPID  STATE", "ps reads the process table")
 command(connection, "mem", "frames : ", "mem reports real frame counts")
 command(connection, "uptime", "up ", "uptime reports the PIT uptime")
+command(connection, 'echo "quoted" "words"', "quoted words",
+        "double quotes keep separate arguments intact")
+command(connection, 'echo "value:$ECHOS"', "value:1",
+        "$NAME expands inside double quotes")
+command(connection, "cat < /HELLO.TXT", "EchOS FAT32 read-only test",
+        "< redirects a real file to cat's stdin")
+command(connection, 'echo "one two" | cat', "one two",
+        "a pipeline connects echo to cat through a real pipe")
+
+history_before = occurrences("  cat < /HELLO.TXT")
+send(connection, "history\n")
+if wait_for_new("  cat < /HELLO.TXT", history_before, 15):
+    print("  ok    history lists the commands that ran")
+else:
+    print("  FAIL  history did not list the earlier command")
+    failures.append("history")
 
 status_marker = "exited 0"
 status_before = occurrences(status_marker)

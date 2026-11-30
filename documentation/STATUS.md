@@ -308,6 +308,8 @@ are listed as blockers rather than claimed.
 | Process groups, sessions, per-process priority | TESTED | `getpgrp`/`setpgid`/`getprio`/`setprio`; fork inherits group, session and priority |
 | Syscalls 19–32 and user wrappers | TESTED | `mmaptest`, `fputest`, shell and existing suites exercise every new call, including invalid-input refusals |
 | Malformed-user-program containment | TESTED | `BADCALL`: 25 malformed calls (null/wild pointers, wrapped lengths, bad descriptors, misaligned mappings) are refused with their documented errno; the process continues, maps and unmaps a page, and exits 0 |
+| Shell grammar: quotes, `$NAME`, history, pipelines, `<` redirect | TESTED | interactive QEMU session: quoted arguments, `$ECHOS` expansion, `cat < /HELLO.TXT`, `echo "one two" | cat`, `history`, plus the existing built-ins and external exec |
+| `dup2` and descriptor plumbing | TESTED | pipelines run through real pipes and `dup2`; the boot suite still reports zero leaked descriptors and pipes after every process |
 
 Limitations introduced or still present:
 

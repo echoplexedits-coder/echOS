@@ -116,6 +116,10 @@ int pipe(int fds[2]) {
     return (int)check(echos_syscall3(SYS_PIPE, (long)(uintptr_t)fds, 0, 0));
 }
 
+int dup2(int oldfd, int newfd) {
+    return (int)check(echos_syscall3(SYS_DUP2, oldfd, newfd, 0));
+}
+
 int getinfo(unsigned index, struct echos_procinfo *out) {
     return (int)check(
         echos_syscall3(SYS_GETINFO, (long)index, (long)(uintptr_t)out, 0));

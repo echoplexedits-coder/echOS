@@ -216,6 +216,43 @@ struct file_descriptor *fd_lookup(struct fd_table *table, int64_t fd) {
     return descriptor;
 }
 
+int fd_dup2(struct fd_table *table, int64_t oldfd, int64_t newfd) {
+    if (table == NULL || newfd < 0 || newfd >= ECHOS_FD_MAX) {
+        return -ECHOS_EBADF;
+    }
+    struct file_descriptor *source = fd_lookup(table, oldfd);
+    if (source == NULL) {
+        return -ECHOS_EBADF;
+    }
+    if (oldfd == newfd) {
+        return (int)newfd;
+    }
+
+    struct file_descriptor *target = &table->entries[newfd];
+    if (target->kind == FD_UNUSED) {
+        table->open_count++;
+    } else {
+        /* Replacing an open descriptor closes it first, exactly like dup2. */
+        fd_release_entry(target);
+    }
+
+    *target = *source;
+    switch (target->kind) {
+        case FD_FILE:
+            open_files++;
+            break;
+        case FD_PIPE_READ:
+            pipe_add_reader(target->pipe);
+            break;
+        case FD_PIPE_WRITE:
+            pipe_add_writer(target->pipe);
+            break;
+        default:
+            break;
+    }
+    return (int)newfd;
+}
+
 int fd_close(struct fd_table *table, int64_t fd) {
     struct file_descriptor *descriptor = fd_lookup(table, (int64_t)fd);
     if (descriptor == NULL) {

@@ -92,6 +92,7 @@ int yield(void);
 
 /* Create a pipe; fds[0] reads, fds[1] writes. */
 int pipe(int fds[2]);
+int dup2(int oldfd, int newfd);
 
 /* The `index`-th live process, in a `struct echos_procinfo` (<echos/abi.h>).
  * Returns 1 when an entry was stored, 0 at the end of the table, -1 with

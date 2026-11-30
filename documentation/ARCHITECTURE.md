@@ -918,6 +918,23 @@ are present, and leaves floating point disabled otherwise. AVX/XSAVE is
 deliberately not enabled. `fpu_restore` checks the installed MXCSR against the
 saved image and logs any mismatch.
 
+### Shell and descriptor plumbing
+
+The native shell parses its own lines: single quotes are literal, double
+quotes allow `\` and `$NAME`, backslash escapes one character outside quotes,
+and unquoted `$NAME` expands from the environment. A line is split into up to
+four pipeline stages on unquoted `|`; `<` gives a stage a file on standard
+input. A single built-in runs in the shell process (so `cd` persists); anything
+with a pipe or redirect runs in forked children, which is what POSIX says a
+pipeline does anyway. Output redirection is rejected with an explanation rather
+than accepted and ignored, because nothing can create the target file yet.
+
+`dup2(oldfd, newfd)` (syscall 33) installs a copy of an open descriptor at a
+chosen number, closing the previous occupant and taking a reference on a shared
+pipe end; the shell uses it to connect pipes to descriptors 0 and 1. The kernel
+table keeps ownership explicit: `fd_table_reset` still releases every reference
+at process exit, so a pipeline that faults its last stage cannot leak a pipe.
+
 ### Syscall interface
 
 The ABI is now 33 calls (0–32) with `mmap`, `munmap`, `mprotect`, `memstats`,

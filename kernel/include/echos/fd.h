@@ -73,6 +73,13 @@ struct file_descriptor *fd_lookup(struct fd_table *table, int64_t fd);
 int fd_close(struct fd_table *table, int64_t fd);
 
 /*
+ * Make `newfd` a copy of `oldfd` (POSIX dup2 semantics): the old destination
+ * is closed silently, shared pipe ends gain a reference, and using the same
+ * number twice is a successful no-op. Returns `newfd` or -errno.
+ */
+int fd_dup2(struct fd_table *table, int64_t oldfd, int64_t newfd);
+
+/*
  * Read from a file descriptor into a kernel buffer. Callers validate the user
  * pointer and copy the result out; this layer talks to the VFS, the pipe
  * buffer, or the console input queue. Returns bytes read (0 at end of file) or

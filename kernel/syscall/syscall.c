@@ -1147,6 +1147,14 @@ void syscall_dispatch(struct interrupt_frame *frame) {
             result = sys_stat(space, frame->rdi, frame->rsi);
             break;
 
+        case SYS_DUP2:
+            result = fd_dup2(process_fd_table(process), (int64_t)frame->rdi,
+                             (int64_t)frame->rsi);
+            if (result < 0) {
+                syscall_rejects++;
+            }
+            break;
+
         default:
             syscall_rejects++;
             kprintf("Syscall     : thread \"%s\" called unknown syscall %llu\n",

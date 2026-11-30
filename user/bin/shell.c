@@ -5,11 +5,20 @@
  * application, and everything it does goes through syscalls. There is no
  * command parsing in the kernel.
  *
+ * The line grammar is deliberately small but real: single and double quotes,
+ * backslash escapes, `$NAME` expansion, pipelines of up to four stages with
+ * `|`, and input redirection with `<`. Output redirection is refused with an
+ * explanation because the filesystem is still read-only — the shell does not
+ * pretend a redirect succeeded when there is nothing that can write the file.
+ *
  * Built-ins are implemented here (cd and pwd need shell state, echo and help
- * are text, and clear/ps/mem/uptime use the corresponding syscalls); any other
- * command is a real executable: the shell forks, the child execs the program
- * and the parent waits for it, printing the exit status. A bare name is looked
- * up in $PATH as NAME.ELF, an argument containing '/' is used as given.
+ * are text, clear/ps/mem/uptime and history use shell state or syscalls); any
+ * other command is a real executable: the shell forks, the child execs the
+ * program and the parent waits for it, printing the exit status. A bare name is
+ * looked up in $PATH as NAME.ELF, an argument containing '/' is used as given.
+ *
+ * A pipeline runs every stage in its own child process, connected with real
+ * pipes and dup2(), so built-ins and external programs compose the same way.
  */
 #include <echos/runtime.h>
 #include <echos/string.h>
@@ -17,12 +26,51 @@
 #include <echos/types.h>
 #include <echos/abi.h>
 
-#define SHELL_LINE_MAX 128
+#define SHELL_LINE_MAX 192
 #define SHELL_ARGS_MAX 8
+#define SHELL_STAGES_MAX 4
 #define SHELL_PATH_MAX 128
+#define SHELL_HISTORY_MAX 8
 
 static char cwd[SHELL_PATH_MAX];
 static char line[SHELL_LINE_MAX];
+
+struct shell_stage {
+    int argc;
+    char *argv[SHELL_ARGS_MAX + 1];
+    char *input; /* path for `<`, or NULL */
+};
+
+/* Parsed words live here; a line is parsed exactly once. */
+static char words[SHELL_STAGES_MAX][SHELL_ARGS_MAX][SHELL_LINE_MAX];
+static char inputs[SHELL_STAGES_MAX][SHELL_PATH_MAX];
+
+/* ---- history ------------------------------------------------------------ */
+
+static char history[SHELL_HISTORY_MAX][SHELL_LINE_MAX];
+static int history_count;
+static int history_next;
+
+static void history_add(const char *text) {
+    if (text[0] == '\0') {
+        return;
+    }
+    strlcpy(history[history_next], text, SHELL_LINE_MAX);
+    history_next = (history_next + 1) % SHELL_HISTORY_MAX;
+    if (history_count < SHELL_HISTORY_MAX) {
+        history_count++;
+    }
+}
+
+static void command_history(void) {
+    int first = (history_count < SHELL_HISTORY_MAX)
+                    ? 0
+                    : history_next; /* oldest surviving entry */
+    for (int i = 0; i < history_count; i++) {
+        int index = (first + i) % SHELL_HISTORY_MAX;
+        printf("  %u  %s\n", (unsigned)(i + 1), history[index]);
+    }
+}
 
 /* ---- paths -------------------------------------------------------------- */
 
@@ -130,12 +178,14 @@ static void command_help(void) {
     print_line("  echo [words]    print the words");
     print_line("  pwd             print the working directory");
     print_line("  ls [path]       list a directory");
-    print_line("  cat <file>      print a file");
+    print_line("  cat [file]      print a file, or stdin when no file is given");
     print_line("  cd [path]       change the working directory");
+    print_line("  history         the last few commands");
     print_line("  ps              list processes");
     print_line("  mem             memory statistics");
     print_line("  uptime          time since boot");
     print_line("  exit            leave the shell");
+    print_line("Quote arguments, use $NAME, pipe with | and redirect input with <.");
     print_line("Anything else runs /BIN/<NAME>.ELF (or an absolute path).");
 }
 
@@ -181,40 +231,43 @@ static void command_ls(int argc, char **argv) {
     close(fd);
 }
 
-static void command_cat(int argc, char **argv) {
-    if (argc < 2) {
-        print_line("cat: missing file name");
-        return;
-    }
-    char path[SHELL_PATH_MAX];
-    if (!resolve_path(argv[1], path, sizeof(path))) {
-        print_line("cat: path too long");
-        return;
-    }
-
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) {
-        printf("cat: %s: cannot open\n", path);
-        return;
-    }
-
+static int copy_stream(int fd) {
     char buffer[SYS_READ_MAX];
     for (;;) {
         ssize_t got = read(fd, buffer, sizeof(buffer));
         if (got < 0) {
             print_line("cat: read error");
-            break;
+            return 1;
         }
         if (got == 0) {
-            break;
+            return 0;
         }
-        ssize_t written = write(ECHOS_FD_STDOUT, buffer, (size_t)got);
-        if (written < 0) {
+        if (write(ECHOS_FD_STDOUT, buffer, (size_t)got) < 0) {
             print_line("cat: write error");
-            break;
+            return 1;
         }
     }
+}
+
+static int command_cat(int argc, char **argv) {
+    if (argc < 2) {
+        /* `cat < file` and `... | cat` both use the standard input stream. */
+        return copy_stream(ECHOS_FD_STDIN);
+    }
+    char path[SHELL_PATH_MAX];
+    if (!resolve_path(argv[1], path, sizeof(path))) {
+        print_line("cat: path too long");
+        return 1;
+    }
+
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        printf("cat: %s: cannot open\n", path);
+        return 1;
+    }
+    int status = copy_stream(fd);
     close(fd);
+    return status;
 }
 
 static void command_cd(int argc, char **argv) {
@@ -275,6 +328,211 @@ static void command_uptime(void) {
            (unsigned)((ticks % hz) * 100 / hz), (unsigned)ticks, (unsigned)hz);
 }
 
+/* ---- command parsing ---------------------------------------------------- */
+
+/*
+ * Parse one word: quotes, escapes and `$NAME`. Returns false on an
+ * unterminated quote or a word that does not fit. Expansion is deliberately
+ * textual: an unset variable becomes the empty string, and a quoted value is
+ * never split again.
+ */
+static bool parse_word(char **cursor, char *out, size_t size) {
+    char *at = *cursor;
+    size_t written = 0;
+
+    while (*at != '\0' && *at != ' ' && *at != '\t' && *at != '|' &&
+           *at != '<' && *at != '>') {
+        char c = *at;
+        if (c == '\'') {
+            at++;
+            while (*at != '\0' && *at != '\'') {
+                if (written + 1 >= size) {
+                    return false;
+                }
+                out[written++] = *at++;
+            }
+            if (*at != '\'') {
+                return false; /* unterminated */
+            }
+            at++;
+            continue;
+        }
+        if (c == '"') {
+            at++;
+            while (*at != '\0' && *at != '"') {
+                if (*at == '\\' && at[1] != '\0' &&
+                    (at[1] == '"' || at[1] == '\\' || at[1] == '$')) {
+                    at++;
+                    c = *at;
+                } else if (*at == '$') {
+                    at++;
+                    char name[32];
+                    size_t name_length = 0;
+                    while ((*at >= 'a' && *at <= 'z') ||
+                           (*at >= 'A' && *at <= 'Z') ||
+                           (*at >= '0' && *at <= '9') || *at == '_') {
+                        if (name_length + 1 >= sizeof(name)) {
+                            return false;
+                        }
+                        name[name_length++] = *at++;
+                    }
+                    name[name_length] = '\0';
+                    const char *value = (name_length != 0)
+                                            ? getenv(name)
+                                            : NULL;
+                    if (value != NULL) {
+                        for (size_t i = 0; value[i] != '\0'; i++) {
+                            if (written + 1 >= size) {
+                                return false;
+                            }
+                            out[written++] = value[i];
+                        }
+                    }
+                    continue;
+                } else {
+                    c = *at++;
+                }
+                if (written + 1 >= size) {
+                    return false;
+                }
+                out[written++] = c;
+            }
+            if (*at != '"') {
+                return false;
+            }
+            at++;
+            continue;
+        }
+        if (c == '\\') {
+            at++;
+            if (*at == '\0') {
+                return false;
+            }
+            c = *at++;
+        } else if (c == '$') {
+            at++;
+            char name[32];
+            size_t name_length = 0;
+            while ((*at >= 'a' && *at <= 'z') ||
+                   (*at >= 'A' && *at <= 'Z') ||
+                   (*at >= '0' && *at <= '9') || *at == '_') {
+                if (name_length + 1 >= sizeof(name)) {
+                    return false;
+                }
+                name[name_length++] = *at++;
+            }
+            if (name_length == 0) {
+                /* A lone '$' is a literal dollar sign. */
+                if (written + 1 >= size) {
+                    return false;
+                }
+                out[written++] = '$';
+                continue;
+            }
+            name[name_length] = '\0';
+            const char *value = getenv(name);
+            if (value != NULL) {
+                for (size_t i = 0; value[i] != '\0'; i++) {
+                    if (written + 1 >= size) {
+                        return false;
+                    }
+                    out[written++] = value[i];
+                }
+            }
+            continue;
+        } else {
+            at++;
+        }
+        if (written + 1 >= size) {
+            return false;
+        }
+        out[written++] = c;
+    }
+
+    out[written] = '\0';
+    *cursor = at;
+    return true;
+}
+
+static void skip_blanks(char **cursor) {
+    while (**cursor == ' ' || **cursor == '\t') {
+        (*cursor)++;
+    }
+}
+
+/*
+ * Split one line into stages. Returns the stage count, or -1 after printing a
+ * description of the syntax error. The line is consumed, not kept.
+ */
+static int parse_line(char *text, struct shell_stage *stages) {
+    char *at = text;
+    int count = 0;
+
+    for (;;) {
+        if (count >= SHELL_STAGES_MAX) {
+            printf("shell: at most %u pipeline stages are supported\n",
+                   (unsigned)SHELL_STAGES_MAX);
+            return -1;
+        }
+        struct shell_stage *stage = &stages[count];
+        stage->argc = 0;
+        stage->input = NULL;
+        stage->argv[0] = NULL;
+
+        for (;;) {
+            skip_blanks(&at);
+            if (*at == '\0' || *at == '|') {
+                break;
+            }
+            if (*at == '>') {
+                print_line("shell: output redirection needs a writable filesystem");
+                return -1;
+            }
+            if (*at == '<') {
+                at++;
+                skip_blanks(&at);
+                if (stage->input != NULL) {
+                    print_line("shell: only one input redirect per command");
+                    return -1;
+                }
+                if (!parse_word(&at, inputs[count], sizeof(inputs[count])) ||
+                    inputs[count][0] == '\0') {
+                    print_line("shell: < needs a file name");
+                    return -1;
+                }
+                stage->input = inputs[count];
+                continue;
+            }
+            if (stage->argc >= SHELL_ARGS_MAX) {
+                printf("shell: at most %u arguments are supported\n",
+                       (unsigned)SHELL_ARGS_MAX);
+                return -1;
+            }
+            if (!parse_word(&at, words[count][stage->argc],
+                            sizeof(words[count][stage->argc]))) {
+                print_line("shell: unmatched quote or word too long");
+                return -1;
+            }
+            stage->argv[stage->argc] = words[count][stage->argc];
+            stage->argc++;
+            stage->argv[stage->argc] = NULL;
+        }
+
+        if (stage->argc == 0) {
+            print_line("shell: empty command in the pipeline");
+            return -1;
+        }
+        count++;
+
+        if (*at == '|') {
+            at++;
+            continue;
+        }
+        break;
+    }
+    return count;
+}
+
 /* ---- external commands --------------------------------------------------- */
 
 /* PATH lookup: a bare name becomes /BIN/<UPPERCASE>.ELF. */
@@ -312,60 +570,11 @@ static bool lookup_command(const char *name, char *out, size_t size) {
 }
 
 /*
- * Run a program: fork, in the child exec it, in the parent wait for it. The
- * exit status is printed for the foreground command, like a real shell.
- * Returns the child's status, or -1 when it could not be started.
+ * Built-in dispatch. Returns the command's status, or -2 when the name is not
+ * a built-in (the caller then resolves it as an external program).
  */
-static int run_program(char *const argv[], int argc) {
-    char path[SHELL_PATH_MAX];
-    if (!lookup_command(argv[0], path, sizeof(path))) {
-        print_line("shell: command path too long");
-        return -1;
-    }
-
-    int pid = fork();
-    if (pid < 0) {
-        print_line("shell: fork failed");
-        return -1;
-    }
-    if (pid == 0) {
-        char *child_argv[SHELL_ARGS_MAX + 1];
-        child_argv[0] = path;
-        int count = 1;
-        for (int i = 1; i < argc && count < SHELL_ARGS_MAX; i++) {
-            child_argv[count++] = argv[i];
-        }
-        child_argv[count] = NULL;
-        execv(path, child_argv);
-
-        /* exec failed: say why and exit with a status the parent can see. */
-        printf("shell: %s: cannot execute (%d)\n", path, errno);
-        exit(127);
-    }
-
-    uint64_t status = 0;
-    int collected = waitpid(pid, &status);
-    if (collected < 0) {
-        print_line("shell: wait failed");
-        return -1;
-    }
-    if (status == (uint64_t)-1) {
-        print_line("shell: process killed by a fault");
-    } else {
-        printf("shell: process %u exited %u\n", (unsigned)collected,
-               (unsigned)status);
-    }
-    return (int)status;
-}
-
-/* ---- command dispatch ---------------------------------------------------- */
-
-static int execute(int argc, char **argv) {
-    if (argc == 0) {
-        return 0;
-    }
+static int execute_builtin(int argc, char **argv) {
     const char *name = argv[0];
-
     if (strcmp(name, "help") == 0) {
         command_help();
         return 0;
@@ -387,11 +596,14 @@ static int execute(int argc, char **argv) {
         return 0;
     }
     if (strcmp(name, "cat") == 0) {
-        command_cat(argc, argv);
-        return 0;
+        return command_cat(argc, argv);
     }
     if (strcmp(name, "cd") == 0) {
         command_cd(argc, argv);
+        return 0;
+    }
+    if (strcmp(name, "history") == 0) {
+        command_history();
         return 0;
     }
     if (strcmp(name, "ps") == 0) {
@@ -406,38 +618,181 @@ static int execute(int argc, char **argv) {
         command_uptime();
         return 0;
     }
-    if (strcmp(name, "exit") == 0) {
-        return -1; /* the caller leaves the loop */
+    if (strcmp(name, "true") == 0) {
+        return 0;
     }
-    return run_program(argv, argc);
+    if (strcmp(name, "false") == 0) {
+        return 1;
+    }
+    if (strcmp(name, "exit") == 0) {
+        exit(0);
+    }
+    return -2;
 }
 
-/* Split a line in place on spaces and tabs. Returns the argument count. */
-static int tokenize(char *text, char **argv, int max) {
-    int count = 0;
-    char *at = text;
-    while (*at != '\0' && count < max) {
-        while (*at == ' ' || *at == '\t') {
-            at++;
+/* Run one stage in a freshly forked child and exit with its status. */
+static __attribute__((noreturn)) void run_stage_child(struct shell_stage *stage,
+                                                       int read_fd,
+                                                       int write_fd,
+                                                       int pipe_fds[][2],
+                                                       int pipe_count) {
+    if (read_fd >= 0 && dup2(read_fd, ECHOS_FD_STDIN) < 0) {
+        print_line("shell: cannot connect the pipe input");
+        exit(1);
+    }
+    if (write_fd >= 0 && dup2(write_fd, ECHOS_FD_STDOUT) < 0) {
+        print_line("shell: cannot connect the pipe output");
+        exit(1);
+    }
+
+    if (stage->input != NULL) {
+        char path[SHELL_PATH_MAX];
+        if (!resolve_path(stage->input, path, sizeof(path))) {
+            print_line("shell: path too long");
+            exit(1);
         }
-        if (*at == '\0') {
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) {
+            printf("shell: %s: cannot open\n", path);
+            exit(1);
+        }
+        if (dup2(fd, ECHOS_FD_STDIN) < 0) {
+            printf("shell: %s: cannot redirect input\n", path);
+            close(fd);
+            exit(1);
+        }
+        close(fd);
+    }
+
+    for (int i = 0; i < pipe_count; i++) {
+        close(pipe_fds[i][0]);
+        close(pipe_fds[i][1]);
+    }
+
+    int status = execute_builtin(stage->argc, stage->argv);
+    if (status != -2) {
+        exit(status);
+    }
+
+    char path[SHELL_PATH_MAX];
+    if (!lookup_command(stage->argv[0], path, sizeof(path))) {
+        print_line("shell: command path too long");
+        exit(127);
+    }
+    char *child_argv[SHELL_ARGS_MAX + 1];
+    child_argv[0] = path;
+    int count = 1;
+    for (int i = 1; i < stage->argc && count < SHELL_ARGS_MAX; i++) {
+        child_argv[count++] = stage->argv[i];
+    }
+    child_argv[count] = NULL;
+    execv(path, child_argv);
+
+    printf("shell: %s: cannot execute (%d)\n", path, errno);
+    exit(127);
+}
+
+/* Name-only check, so dispatch can decide without running the command twice. */
+static bool is_builtin_name(const char *name) {
+    static const char *const names[] = {
+        "help", "clear", "echo",  "pwd",   "ls",   "cat",   "cd",
+        "history", "ps", "mem", "uptime", "true", "false", "exit",
+    };
+    for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (strcmp(name, names[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * Execute a parsed line. A single built-in without redirection runs in the
+ * shell itself so `cd` and shell state persist; everything else runs in child
+ * processes so pipelines and redirection behave like a real shell.
+ * Returns the last stage's status.
+ */
+static int run_stages(struct shell_stage *stages, int count) {
+    if (count == 1 && stages[0].input == NULL &&
+        is_builtin_name(stages[0].argv[0])) {
+        return execute_builtin(stages[0].argc, stages[0].argv);
+    }
+
+    int pipe_fds[SHELL_STAGES_MAX - 1][2];
+    int pipe_count = count - 1;
+    for (int i = 0; i < pipe_count; i++) {
+        if (pipe(pipe_fds[i]) < 0) {
+            print_line("shell: cannot create a pipe");
+            while (--i >= 0) {
+                close(pipe_fds[i][0]);
+                close(pipe_fds[i][1]);
+            }
+            return 1;
+        }
+    }
+
+    int pids[SHELL_STAGES_MAX];
+    int started = 0;
+    for (int i = 0; i < count; i++) {
+        int read_fd = (i > 0) ? pipe_fds[i - 1][0] : -1;
+        int write_fd = (i < count - 1) ? pipe_fds[i][1] : -1;
+        int pid = fork();
+        if (pid < 0) {
+            print_line("shell: fork failed");
             break;
         }
-        argv[count++] = at;
-        while (*at != '\0' && *at != ' ' && *at != '\t') {
-            at++;
+        if (pid == 0) {
+            run_stage_child(&stages[i], read_fd, write_fd, pipe_fds,
+                            pipe_count);
         }
-        if (*at != '\0') {
-            *at++ = '\0';
+        pids[started++] = pid;
+    }
+
+    for (int i = 0; i < pipe_count; i++) {
+        close(pipe_fds[i][0]);
+        close(pipe_fds[i][1]);
+    }
+
+    int last_status = 1;
+    int last_pid = -1;
+    bool last_valid = false;
+    bool last_faulted = false;
+    for (int i = 0; i < started; i++) {
+        uint64_t status = 0;
+        int collected = waitpid(pids[i], &status);
+        if (collected < 0) {
+            last_status = 1;
+            continue;
+        }
+        if (i == started - 1) {
+            last_pid = collected;
+            last_valid = true;
+        }
+        if (status == (uint64_t)-1) {
+            last_status = 1;
+            if (i == started - 1) {
+                last_faulted = true;
+            }
+        } else {
+            last_status = (int)status;
         }
     }
-    return count;
-}
 
-static int run_line(char *text) {
-    char *argv[SHELL_ARGS_MAX];
-    int argc = tokenize(text, argv, SHELL_ARGS_MAX);
-    return execute(argc, argv);
+    /*
+     * Report the last stage's status for external programs and pipelines,
+     * like a job-aware shell. A single built-in is not a job and prints
+     * nothing extra.
+     */
+    bool last_is_builtin = is_builtin_name(stages[count - 1].argv[0]);
+    if (last_valid && (count > 1 || !last_is_builtin)) {
+        if (last_faulted) {
+            print_line("shell: process killed by a fault");
+        } else {
+            printf("shell: process %u exited %u\n", (unsigned)last_pid,
+                   (unsigned)last_status);
+        }
+    }
+    return (started == count) ? last_status : 1;
 }
 
 int main(int argc, char **argv, char **envp) {
@@ -457,7 +812,12 @@ int main(int argc, char **argv, char **envp) {
             return 2;
         }
         strlcpy(buffer, argv[2], sizeof(buffer));
-        int status = run_line(buffer);
+        struct shell_stage stages[SHELL_STAGES_MAX];
+        int count = parse_line(buffer, stages);
+        if (count < 0) {
+            return 2;
+        }
+        int status = run_stages(stages, count);
         return (status < 0) ? 1 : status;
     }
     if (argc == 2 && strcmp(argv[1], "-c") == 0) {
@@ -489,10 +849,20 @@ int main(int argc, char **argv, char **envp) {
             continue;
         }
 
-        int status = run_line(line);
-        if (status == -1 && strcmp(line, "exit") == 0) {
+        if (strcmp(line, "exit") == 0) {
             print_line("bye");
             return 0;
         }
+
+        struct shell_stage stages[SHELL_STAGES_MAX];
+        char saved[SHELL_LINE_MAX];
+        strlcpy(saved, line, sizeof(saved));
+        int count = parse_line(line, stages);
+        if (count < 0) {
+            continue;
+        }
+        int status = run_stages(stages, count);
+        (void)status;
+        history_add(saved);
     }
 }
