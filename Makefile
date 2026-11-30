@@ -62,7 +62,7 @@ LDFLAGS := -nostdlib -no-pie \
 export PATH := $(ECHOS_TOOLS)/usr/bin:$(ECHOS_TOOLS)/bin:$(PATH)
 export LD_LIBRARY_PATH := $(ECHOS_TOOLS)/usr/lib/x86_64-linux-gnu:$(ECHOS_TOOLS)/lib/x86_64-linux-gnu:$(LD_LIBRARY_PATH)
 
-.PHONY: all kernel user iso iso-bios iso-uefi run run-bios run-uefi test test-exceptions test-input test-shell testdisk tools toolchain clean help
+.PHONY: all kernel user iso iso-bios iso-uefi run run-bios run-uefi test test-exceptions test-input test-shell testdisk test-storage test-persist tools toolchain clean help
 
 all: iso
 
@@ -81,6 +81,8 @@ help:
 	@echo "  make test-input  inject PS/2 keyboard and mouse events through QEMU's monitor"
 	@echo "  make user        build the native user programs (build/user/bin/*.ELF)"
 	@echo "  make testdisk    build the 64 MiB FAT32 disk image used by the tests"
+	@echo "  make test-storage  run STORAGETEST and APPENDTEST in a live shell"
+	@echo "  make test-persist  write, power off QEMU, reboot the same disk, verify"
 	@echo "  make clean       remove build output"
 
 toolchain:
@@ -149,6 +151,14 @@ test-input: iso
 
 test-shell: iso testdisk
 	@scripts/test-shell.sh
+
+# The writable-storage regression programs, driven through the live shell.
+test-storage: iso testdisk
+	@scripts/test-storage.sh
+
+# Full QEMU power-cycle: write, quit, boot the same image again, verify.
+test-persist: iso testdisk
+	@scripts/test-persist.sh
 
 clean:
 	rm -rf $(BUILD_DIR)

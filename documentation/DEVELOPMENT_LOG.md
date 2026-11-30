@@ -5,6 +5,62 @@ actually run; output is quoted, not paraphrased.
 
 ---
 
+## 2026-11-30 — Milestone 16: filesystem integrity and storage reliability
+
+A focused pass over the writable-storage path, fixing the defects that can lose
+or corrupt user data rather than adding features.
+
+### Defects found and fixed
+
+- **`O_APPEND` wrote at a stale offset.** `fd_write()` chose the append
+  position from `descriptor->node.size`, a copy taken when the file was opened.
+  Two descriptors opened `O_APPEND` before either wrote both saw the same size
+  and wrote to the same offset; the second silently overwrote the first. Fixed
+  by adding a filesystem append operation (`vfs_ops.append`, `vfs_append()`):
+  FAT32 reads the authoritative size from the directory entry under its
+  spinlock and performs lookup, write and metadata update as one locked
+  operation. The descriptor's cached size is no longer consulted.
+- **`fat32_truncate()` freed clusters before updating the directory entry.** If
+  the metadata update then failed, the entry still named clusters the FAT had
+  marked free, and a second file could be given them. Reordered to publish the
+  new size (and first cluster, when truncating to zero) first, then detach the
+  tail with an end-of-chain marker, then free it, then flush. A failure now
+  leaks clusters instead of dangling a live file.
+- **Volume geometry was under-validated.** `fat32_mount()` accepted a BPB whose
+  total sector count or FAT area exceeded the device, whose FAT had no entry
+  for the highest cluster, or whose root cluster lay outside the data region.
+  All of these are now rejected, along with a cluster larger than the driver's
+  static cluster buffer.
+- **AHCI always emitted LBA48 commands.** `issue_command()` always wrote the
+  48-bit FIS and the read/write paths hard-coded 0x25/0x35, so a drive without
+  48-bit support would be sent commands it cannot execute. The driver now
+  selects READ/WRITE DMA EXT (0x25/0x35) or READ/WRITE DMA (0xC8/0xCA) from the
+  drive's IDENTIFY result, builds the matching FIS, and rejects addresses
+  beyond 28 bits on an LBA28-only device.
+- **`block_read()` did not check the read function.** A device with a NULL
+  read callback (or a zero capacity) is now refused before the call.
+
+### Tests added
+
+- `user/bin/appendtest.c` (`APPENDTEST.ELF`): append to an empty file; two
+descriptors opened before either wrote (the regression case); a multi-cluster
+append; append after truncation; append after reopening; and append after a
+failed write. Every check compares exact bytes, not just the size.
+- `scripts/test-storage.sh` (`make test-storage`) boots the shell and runs
+  `STORAGETEST.ELF` and `APPENDTEST.ELF`, failing on any `FAIL` line.
+- `scripts/test-persist.sh` (`make test-persist`) writes, powers the whole QEMU
+  process off, hashes the disk image, boots the same image again, verifies every
+  byte, and checks the image hash did not change during the read phase.
+
+### Verification performed
+
+`make kernel` links with no warnings; `make user` builds 27 programs including
+`APPENDTEST.ELF`. QEMU, xorriso and mtools are not installed here, so the live
+storage and persistence suites could not be executed and are recorded as
+UNVERIFIED, not passed.
+
+---
+
 ## 2026-11-30 — Milestone 14: shell, pipeline and descriptor integrity audit
 
 A fresh-eyes review of the Milestone 13 shell work, with real fixes rather than

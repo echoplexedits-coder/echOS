@@ -314,9 +314,56 @@ silently returns zeroes cannot pass.
 -through the long-name chain - it lives on disk as `FAULTT~1.ELF`. A driver that
 -silently returns zeroes cannot pass.
 
-Known storage limits: read-only, no partition tables, no `..` traversal above
-the mount point, FAT32 only, one sector per AHCI command, polled completion, no
-NCQ or hotplug.
+#### Block-device contract
+
+`block_read`/`block_write` validate the sector size, a non-NULL callback, a
+non-zero capacity, and the whole `[lba, lba + count)` range (using
+`count <= sector_count - lba`, never an addition that can wrap) before the
+driver is called. A zero-sector request is a successful no-op; a NULL buffer or
+out-of-range request returns false. A successful write means the driver's
+command completed without an error bit; the AHCI driver keeps no write-back
+cache. `block_flush` returns false when the device has no flush command, so a
+filesystem treats false as "unknown", never as durable success. The AHCI driver
+selects READ/WRITE DMA EXT (0x25/0x35, 48-bit FIS) or READ/WRITE DMA
+(0xC8/0xCA, 28-bit address and 8-bit count) from the drive's IDENTIFY result,
+and rejects an address beyond the drive's range before issuing anything.
+
+#### Append and truncation semantics
+
+`O_APPEND` is applied by the filesystem, not by the descriptor layer: fd_write()
+calls `vfs_append()`, which dispatches to `fat32_append()`. That reads the file's
+size from its directory entry under `fs_lock` and performs lookup, write and
+metadata update as one locked operation, so two `O_APPEND` descriptors opened
+before either wrote cannot choose the same position. The descriptor's cached
+`node.size` is never used to pick an append offset.
+
+Truncation publishes the new directory entry first (new size, and first cluster
+when shrinking to zero), then detaches the old tail with an end-of-chain marker,
+then frees the detached chain, then flushes. FAT32 has no journal, so this is
+"leak, never dangle": a failure after the entry is published can leak clusters
+but cannot leave a live file naming freed clusters. Allocation and chain walks
+are bounded by the cluster count, so a cyclic or out-of-range chain is refused
+rather than traversed forever.
+
+#### Lock ordering
+
+The storage stack uses one lock at a time, taken in this order and never nested
+in the opposite direction:
+
+1. `fs_lock` (`kernel/fs/fat32.c`) — serialises every FAT32 mutation and guards
+   the static cluster/sector buffers. Taken with interrupts disabled; the disk
+   is polled, and no operation sleeps while holding it.
+2. VFS and descriptor structures — no lock of their own; they are reached from a
+   single thread inside a syscall, which runs with interrupts disabled.
+
+The AHCI driver is polled and issues one command at a time, so it needs no lock
+of its own while the kernel is single-CPU. This is a single-CPU design; it is
+documented as such and does not claim SMP correctness.
+
+Known storage limits: FAT32 only (no FAT12/16 or exFAT), no partition tables,
+no `..` traversal above the mount point, no journal (power loss can leak
+clusters), no open-file retention on unlink, one filesystem mounted, one sector
+per AHCI command, polled completion, no NCQ or hotplug.
 
 ### Scheduler and threads
 

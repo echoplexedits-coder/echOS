@@ -1,17 +1,15 @@
 # EchOS — development dashboard
 
-Last updated: 2026-11-29
-Version: 0.1 (Milestone 11)
-Current milestone: **11 — memory, CPU state and process infrastructure**
-(complete: refcounted frames, copy-on-write fork, demand-paged mmap, heap
-diagnostics, synchronization primitives, per-thread FPU state, priorities and
-process groups; earlier milestones remain in place: a
-32-slot process table with PIDs, parents, children and enforced states, real
-`fork`/`exec`/`waitpid`, blocking wait channels, sleep and yield, 1024-byte
-pipes, a line-buffered console input path, directory iteration, a process
-information syscall, and a native user-space shell that runs built-ins and
-external ELF commands; 33 syscalls and 18 applications, all exercised on
-every boot in QEMU)
+Last updated: 2026-11-30
+Version: 0.2 (Milestone 16)
+Current milestone: **16 — filesystem integrity, storage reliability and
+kernel hardening** (complete: atomic `O_APPEND` across descriptors, failure-safe
+FAT32 truncation ordering, hardened volume-geometry and root-cluster
+validation, bounded cluster-chain traversal, LBA28/LBA48 selection in the AHCI
+driver, and a writable-storage regression suite wired into the build. Every
+earlier milestone remains in place. QEMU is not installed in the current
+development environment, so the live-storage and reboot-persistence suites are
+compiled and scripted but **UNVERIFIED** here.)
 
 Status vocabulary: `NOT STARTED`, `IN DEVELOPMENT`, `IMPLEMENTED`,
 `TESTED` (covered by an automated or scripted test), `VERIFIED ON HARDWARE`.
@@ -34,6 +32,8 @@ Status vocabulary: `NOT STARTED`, `IN DEVELOPMENT`, `IMPLEMENTED`,
 | 12 | Advanced hardware: USB, NVMe, networking, audio, power management | NOT STARTED |
 | 13 | Release: stability, security review, real hardware validation | NOT STARTED |
 | 14 | Shell, pipeline and descriptor integrity audit: parser edge cases, pipeline ownership and cleanup, `dup2` accounting, scheduler ready-queue invariant | TESTED (QEMU, BIOS + UEFI) — 74 clean exits, 27 printed refusals, 4-stage pipelines, a `dup2` self-test inside PIPETEST, 40 interactive shell checks |
+| 15 | Writable storage: AHCI write path, FAT32 mutation, VFS write semantics, shell `>`/`>>`, user utilities | COMPILED + STORAGE SUITE WRITTEN; live QEMU run UNVERIFIED in this environment |
+| 16 | Filesystem integrity and storage reliability: atomic append, failure-safe truncation, mount validation, LBA28/48, append/truncation tests, persistence harness | COMPILED, warning-free; `STORAGETEST`/`APPENDTEST`/persistence wired; QEMU execution UNVERIFIED here |
 
 ## Components
 
@@ -188,11 +188,32 @@ Status vocabulary: `NOT STARTED`, `IN DEVELOPMENT`, `IMPLEMENTED`,
   end.
 - Only PS/2 input is supported; USB HID keyboards and mice need a USB stack
   (Milestone 10).
-- Storage: block devices, AHCI, FAT32, VFS (writable). Fat32 supports create,
-  write, append, truncate, delete, directory mutation and shell output redirection.
-  Tested with 64 MiB FAT32 image containing user files, shell redirection
-  (`>`, `>>`) and utilities (touch, mkdir, rm, cp, mv). Persistence across QEMU
-  reboot not yet verified in this environment.
+- Storage: block devices, AHCI, FAT32, VFS (writable). FAT32 supports create,
+  write, append, truncate, delete, directory mutation and shell output
+  redirection (`>`, `>>`); utilities touch/mkdir/rm/cp/mv exist.
+- **`O_APPEND` is atomic (Milestone 16).** The append position comes from the
+  directory entry on disk, read under the filesystem spinlock, and the same
+  lock covers the write and the metadata update. It is never taken from a
+  descriptor's cached `node.size`, so two descriptors opened before either
+  wrote cannot write to the same offset.
+- **Truncation is failure-safe (Milestone 16).** The directory entry (new size
+  and first cluster) is published *before* any cluster is freed. A failure
+  after that point leaks clusters but never leaves a live file pointing at
+  freed clusters. There is no journal; the guarantee is "leak, never dangle".
+- **Mount validation is hardened (Milestone 16).** The BPB is rejected unless
+  the total sector count and FAT area fit the device, the FAT has an entry for
+  every cluster, the root cluster is a real data cluster, and a cluster fits
+  the driver's static cluster buffer. A valid `0xAA55` signature is not
+  treated as sufficient.
+- **AHCI selects LBA28 or LBA48 (Milestone 16).** LBA48-capable drives use
+  READ/WRITE DMA EXT (0x25/0x35); drives without 48-bit capacity use READ/WRITE
+  DMA (0xC8/0xCA) with a 28-bit address and 8-bit count, and addresses beyond
+  the device's range are rejected before a command is issued.
+- **Reboot persistence is scripted but UNVERIFIED here.** `scripts/test-persist.sh`
+  writes, powers the whole QEMU process off, records the image hash, boots the
+  same image again, verifies every byte and `sync`s. QEMU, xorriso and mtools
+  are absent from this environment, so it could not be executed; it must be run
+  on a machine with those tools before persistence is claimed.
 - FAT32 only; FAT12/FAT16 and exFAT are not recognised. Long file names are
   decoded for both lookups and `readdir` (checksum-validated); a name too long
   for the ABI entry is truncated, not silently guessed. The test volume uses
@@ -292,6 +313,34 @@ Status vocabulary: `NOT STARTED`, `IN DEVELOPMENT`, `IMPLEMENTED`,
 | Physical x86_64 machines | — | not tested |
 
 No physical hardware compatibility is claimed.
+
+## Milestone 16 — filesystem integrity and storage reliability
+
+Status: source complete and compiled warning-free. The live execution of the
+storage suite and the reboot-persistence suite is **UNVERIFIED** here because
+QEMU/xorriso/mtools are not installed in this environment. Nothing below is
+claimed as a QEMU pass.
+
+| Component | Status | Evidence |
+| --- | --- | --- |
+| Atomic `O_APPEND` (position from on-disk size, one lock covers lookup+write) | COMPILED | `kernel/fs/fat32.c` `fat32_append`; `kernel/fs/fd.c` calls `vfs_append` |
+| VFS append operation with fallback | COMPILED | `vfs_ops.append`, `vfs_append()` in `kernel/fs/vfs.c` |
+| Failure-safe truncation (publish entry, detach tail, then free) | COMPILED | `fat32_truncate` rewritten in `kernel/fs/fat32.c` |
+| Mount geometry validation (device capacity, FAT capacity, root cluster, cluster size) | COMPILED | `fat32_mount` bounds checks |
+| Bounded cluster-chain traversal (cycle guard) | COMPILED | `chain_count`, `chain_nth`, `dir_find` guards (pre-existing, re-audited) |
+| AHCI LBA28/LBA48 selection and range rejection | COMPILED | `issue_command(..., bool lba48, ...)`, `ahci_read`/`ahci_write` |
+| Block read NULL/zero-capacity validation | COMPILED | `block_read`, `block_range_ok` |
+| Multiple-descriptor append regression test | COMPILED | `user/bin/appendtest.c` → `APPENDTEST.ELF` |
+| Writable-storage disk image integration | COMPILED | `scripts/mk-testdisk.sh` installs STORAGETEST/PERSIST/APPENDTEST |
+| Live storage suite (`make test-storage`) | UNVERIFIED | `scripts/test-storage.sh` (needs QEMU + mtools) |
+| Reboot persistence (`make test-persist`) | UNVERIFIED | `scripts/test-persist.sh` (needs QEMU + xorriso + mtools) |
+
+Known limitations kept honest: FAT32 has no journal, so arbitrary power loss can
+leave leaked clusters (never a live file pointing at freed ones, given the new
+truncation order); directory-entry creation is not transactional; there is no
+open-unlink retention (a file removed while open is freed immediately); only one
+filesystem is mounted; and the AHCI driver still issues one sector per polled
+command with no NCQ or hotplug.
 
 ## Milestone 11 — memory and process infrastructure
 
