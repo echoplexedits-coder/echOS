@@ -271,10 +271,14 @@ static void print_boot_report(void) {
             pmm_free_frame_count(), pmm_total_frames(), (void *)vmm_cr3());
     kprintf("Input       : PS/2 keyboard IRQ1, mouse IRQ12, PIC cascade open\n");
     kprintf("Storage/FS  : %s\n",
-            storage_verified
-                ? "FAT32 at / (read-only), /HELLO.TXT verified"
-                : (storage_mounted ? "FAT32 at / (read-only)"
-                                   : "no mounted filesystem"));
+            !storage_mounted
+                ? "no mounted filesystem"
+                : (storage_verified
+                       ? (storage_volume.writable
+                              ? "FAT32 at / (writable), /HELLO.TXT verified"
+                              : "FAT32 at / (read-only), /HELLO.TXT verified")
+                       : (storage_volume.writable ? "FAT32 at / (writable)"
+                                                  : "FAT32 at / (read-only)")));
 }
 
 static void storage_self_test(void) {
@@ -1825,15 +1829,29 @@ void kmain(void) {
      * Exact totals for the Milestone 8 workload, asserted at the point where
      * that workload ends so adding Milestone 9 programs cannot blur them:
      *   exit   16 = HELLO, ARGVTEST, FILETEST, PROCESS, 2 x SPINNER, 10 churn
-     *   open    7 = FILETEST 1 + FAULTTEST 6
-     *   read    2 = FILETEST's data read and its end-of-file read
-     *   close   1 = FILETEST closes its descriptor once
+     *   open    9 = FILETEST 3 + FAULTTEST 6
+     *   read    3 = FILETEST's data read, its end-of-file read and the read
+     *               back of the file it created
+     *   close   3 = FILETEST closes /HELLO.TXT, the descriptor it wrote through
+     *               and the one it read the created file back through
      *   getpid  7 = PROCESS 1 + FAULTTEST 6
-     *   reject  4 = FILETEST's EBADF, ENOENT and ENOTSUP + PROCESS's ENOSYS
+     *   reject  4 = FILETEST's EBADF, ENOENT and post-unlink ENOENT + PROCESS's
+     *               ENOSYS. FILETEST no longer probes a read-only volume, so its
+     *               third refusal is now the reopened name that unlink removed --
+     *               still three refusals, and a swallowed one still fails here.
+     *
+     * FILETEST's three opens are /HELLO.TXT, the scratch file it creates and the
+     * same file reopened for the read-back; a refused open increments the reject
+     * counter, not the open one.
      */
-    if (syscall_exit_count() != 16 || syscall_open_count() != 7 ||
-        syscall_read_count() != 2 || syscall_close_count() != 1 ||
+    if (syscall_exit_count() != 16 || syscall_open_count() != 9 ||
+        syscall_read_count() != 3 || syscall_close_count() != 3 ||
         syscall_getpid_count() != 7 || syscall_reject_count() != 4) {
+        kprintf("Syscalls    : observed %llu exit, %llu open, %llu read, "
+                "%llu close, %llu getpid, %llu rejected\n",
+                syscall_exit_count(), syscall_open_count(),
+                syscall_read_count(), syscall_close_count(),
+                syscall_getpid_count(), syscall_reject_count());
         panic("user: unexpected syscall counts");
     }
     if (user_fault_count() != 6 || process_kill_count() != 6) {
@@ -1881,8 +1899,10 @@ void kmain(void) {
      *   83 exits     = 89 processes - the 6 killed by their own fault; a faulted
      *                  process never reaches SYS_EXIT, so the identity is
      *                  asserted directly below rather than trusted as a number
-     *   13 opens     = the 9 above + PIPETEST's /HELLO.TXT in its dup2 test,
-     *                  which runs once in the suite and three times in churn
+     *   15 opens     = the 9 above + PIPETEST's /HELLO.TXT in its dup2 test,
+     *                  which runs once in the suite and three times in churn.
+     *                  (FILETEST's write round trip added the two that the
+     *                  Milestone 8 assertion above now expects.)
      * read, close, getpid, write and the rejected count are reported, not
      * asserted: they depend on how much data the pipe and file tests move, and
      * the Milestone 8 exact values were already checked above.
@@ -1893,7 +1913,7 @@ void kmain(void) {
     if (syscall_exit_count() + process_kill_count() != process_count()) {
         panic("lifecycle: a process neither exited nor faulted");
     }
-    if (syscall_exit_count() != 83 || syscall_open_count() != 13) {
+    if (syscall_exit_count() != 83 || syscall_open_count() != 15) {
         panic("lifecycle: unexpected syscall counts");
     }
     if (user_fault_count() != 6 || process_kill_count() != 6) {

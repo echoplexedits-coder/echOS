@@ -1785,6 +1785,16 @@ bool process_info_get(uint32_t index, struct process_info *out) {
             if (out->ticks != 0) {
                 out->ticks = timer_ticks() - out->ticks;
             }
+            /*
+             * Zero the whole field before copying. copy_string() stops at the
+             * terminator and leaves the rest of the array untouched, so a
+             * shorter name used to hand the remaining bytes of this (stack)
+             * structure to ring 3 verbatim -- an information leak, and enough
+             * to make PROCESSTEST's "names are terminated" check fail.
+             */
+            for (uint32_t c = 0; c < PROCESS_NAME_MAX; c++) {
+                out->name[c] = '\0';
+            }
             copy_string(out->name, process->name, PROCESS_NAME_MAX);
             irq_restore(flags);
             return true;

@@ -88,14 +88,100 @@ int main(int argc, char **argv, char **envp) {
     print_int(errno);
     print_line("");
 
-    /* The filesystem is read-only: opening for writing must be refused. */
-    int write_attempt = open(path, 1);
-    if (write_attempt >= 0) {
-        print_line("FILETEST: opening for write succeeded on a read-only fs");
-        close(write_attempt);
+    /*
+     * The volume is writable (the test disk is a real FAT32 image), so the
+     * write path is exercised here rather than asserted to fail: create a
+     * scratch file, write a known payload, close it, reopen it read-only and
+     * compare every byte, then unlink it and prove the name is really gone.
+     *
+     * This used to assert that opening for write returned EROFS, which was
+     * true when the filesystem was read-only. Once FAT32 gained write support
+     * that assertion described the old system, and failing it aborted the whole
+     * boot self-test. A round trip is the property that actually matters: the
+     * descriptor layer, the VFS and FAT32 must agree about a file the kernel
+     * did not create.
+     */
+    static const char scratch_path[] = "/FILETEST.TMP";
+    static const char payload[] = "FILETEST round trip\n";
+    const ssize_t payload_length = (ssize_t)(sizeof(payload) - 1);
+
+    int scratch = open(scratch_path, O_CREAT | O_TRUNC | O_WRONLY);
+    if (scratch < 0) {
+        print("FILETEST: create ");
+        print(scratch_path);
+        print(" failed, errno ");
+        print_int(errno);
+        print_line("");
         return 1;
     }
-    print("FILETEST: read-only open refused, errno ");
+
+    ssize_t wrote = write(scratch, payload, (size_t)payload_length);
+    if (wrote != payload_length) {
+        print("FILETEST: write returned ");
+        print_int((int)wrote);
+        print(" of ");
+        print_int((int)payload_length);
+        print_line("");
+        close(scratch);
+        (void)unlink(scratch_path);
+        return 1;
+    }
+    if (close(scratch) != 0) {
+        print("FILETEST: close after write failed, errno ");
+        print_int(errno);
+        print_line("");
+        return 1;
+    }
+
+    int reread = open(scratch_path, O_RDONLY);
+    if (reread < 0) {
+        print("FILETEST: reopen failed, errno ");
+        print_int(errno);
+        print_line("");
+        return 1;
+    }
+
+    char check[CHUNK + 1];
+    ssize_t got = read(reread, check, CHUNK);
+    if (got != payload_length) {
+        print("FILETEST: read back returned ");
+        print_int((int)got);
+        print(" of ");
+        print_int((int)payload_length);
+        print_line("");
+        close(reread);
+        return 1;
+    }
+    for (ssize_t i = 0; i < payload_length; i++) {
+        if (check[i] != payload[i]) {
+            print("FILETEST: byte ");
+            print_int((int)i);
+            print_line(" differs on read back");
+            close(reread);
+            return 1;
+        }
+    }
+    close(reread);
+
+    print("FILETEST: wrote and read back ");
+    print_int((int)payload_length);
+    print_line(" bytes through a created file");
+
+    if (unlink(scratch_path) != 0) {
+        print("FILETEST: unlink failed, errno ");
+        print_int(errno);
+        print_line("");
+        return 1;
+    }
+
+    /* The name must be gone, and the failure must be ENOENT, not a stale hit. */
+    int gone = open(scratch_path, O_RDONLY);
+    if (gone >= 0) {
+        print_line("FILETEST: the unlinked name still opened");
+        close(gone);
+        return 1;
+    }
+    print("FILETEST: unlinked, reopen refused, errno ");
     print_int(errno);
     print_line("");
 

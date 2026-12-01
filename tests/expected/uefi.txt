@@ -72,7 +72,8 @@ FILETEST: read EchOS FAT32 read-only test
 FILETEST: total bytes 27
 FILETEST: read of the closed descriptor failed, errno 9
 FILETEST: missing path failed, errno 2
-FILETEST: read-only open refused, errno 95
+FILETEST: wrote and read back 20 bytes through a created file
+FILETEST: unlinked, reopen refused, errno 2
 Process 3   : exited with status 0
 Process 4   : /BIN/PROCESS.ELF, cr3 0x
 PROCESS: pid 4, started at tick
@@ -138,7 +139,7 @@ PROCESSTEST: child sees 2 processes, parent blocked
 PROCESSTEST: process table and memory counters are consistent
 DIRTEST: root has 5 entries
 DIRTEST: root entries, types, sizes and long names correct
-DIRTEST: /BIN has 22 entries
+DIRTEST: /BIN has 40 entries
 DIRTEST: empty directory lists nothing and stops cleanly
 DIRTEST: nested directory has DEEP.TXT (27 bytes), /LEVEL1 has 1 entries
 DIRTEST: enumeration and every error path correct
@@ -154,7 +155,7 @@ shell: /BIN/NOSUCHCOMMAND.ELF: cannot execute (2)
 shell: process
 Lifecycle   : 3 churn rounds, 27 processes, 0 leaked spaces, frames, pipes, descriptors or heap
 Scheduler : 92 threads created, 92 reaped, 0 ready after the lifecycle tests
-Syscalls    : 83 exit, 13 open,
+Syscalls    : 83 exit, 15 open,
 , 40 rejected,
 User test   : 89 processes created, 83 reaped cleanly, 6 killed by their own fault, 29 refused
 User test   : same virtual page in every space, separate frames, heap back to

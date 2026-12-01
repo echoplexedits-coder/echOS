@@ -14,7 +14,7 @@
 #include <echos/string.h>
 #include <echos/unistd.h>
 
-#define LISTED 32
+#define LISTED 64
 
 static int fail(const char *message) {
     printf("DIRTEST: FAILED - %s\n", message);

@@ -613,7 +613,16 @@ static int64_t sys_getinfo(uint64_t space, uint64_t index, uint64_t out_ptr) {
     if (!process_info_get((uint32_t)index, &info)) {
         return 0;
     }
+    /*
+     * Every byte handed to ring 3 is written here, explicitly: the structure
+     * lives on the kernel stack, and a field left unset would publish whatever
+     * the previous frame left behind.
+     */
     struct echos_procinfo copy;
+    uint8_t *raw = (uint8_t *)&copy;
+    for (uint64_t i = 0; i < sizeof(copy); i++) {
+        raw[i] = 0;
+    }
     copy.pid = info.pid;
     copy.ppid = info.ppid;
     copy.state = info.state;
