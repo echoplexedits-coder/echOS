@@ -237,6 +237,102 @@ int sync(void) {
     return (int)check(echos_syscall3(SYS_SYNC, 0, 0, 0));
 }
 
+/* ---- Milestone 18: signals, sessions, terminal -------------------------- */
+
+void (*signal(int signum, void (*handler)(int)))(int) {
+    struct echos_sigaction act;
+    struct echos_sigaction old;
+    act.handler = (uint64_t)(uintptr_t)handler;
+    act.restorer = (uint64_t)(uintptr_t)__echos_signal_restorer;
+    act.mask = 0;
+    act.flags = 0;
+    if (sigaction(signum, &act, &old) < 0) {
+        return SIG_ERR;
+    }
+    return (void (*)(int))(uintptr_t)old.handler;
+}
+
+int sigaction_simple(int signum, void (*handler)(int), echos_sigset_t mask) {
+    struct echos_sigaction act;
+    act.handler = (uint64_t)(uintptr_t)handler;
+    act.restorer = (uint64_t)(uintptr_t)__echos_signal_restorer;
+    act.mask = (uint64_t)mask;
+    act.flags = 0;
+    return (int)check(echos_syscall3(SYS_SIGACTION, signum,
+                                     (long)(uintptr_t)&act, 0));
+}
+
+int sigaction(int signum, const struct echos_sigaction *act,
+              struct echos_sigaction *oldact) {
+    return (int)check(echos_syscall3(SYS_SIGACTION, signum,
+                                     (long)(uintptr_t)act,
+                                     (long)(uintptr_t)oldact));
+}
+
+int sigprocmask(int how, const echos_sigset_t *set, echos_sigset_t *oldset) {
+    return (int)check(echos_syscall3(SYS_SIGPROCMASK, how,
+                                     (long)(uintptr_t)set,
+                                     (long)(uintptr_t)oldset));
+}
+
+int sigpending(echos_sigset_t *set) {
+    return (int)check(
+        echos_syscall3(SYS_SIGPENDING, (long)(uintptr_t)set, 0, 0));
+}
+
+int sigsuspend(const echos_sigset_t *mask) {
+    return (int)check(
+        echos_syscall3(SYS_SIGSUSPEND, (long)(uintptr_t)mask, 0, 0));
+}
+
+int raise(int signum) {
+    return (int)check(echos_syscall3(SYS_KILL, (long)getpid(), signum, 0));
+}
+
+int kill(int pid, int signum) {
+    return (int)check(echos_syscall3(SYS_KILL, pid, signum, 0));
+}
+
+int setsid(void) {
+    return (int)check(echos_syscall3(SYS_SETSID, 0, 0, 0));
+}
+
+int getsid(int pid) {
+    return (int)check(echos_syscall3(SYS_GETSID, pid, 0, 0));
+}
+
+int waitpid_flags(int pid, uint64_t *status, int options) {
+    return (int)check(echos_syscall3(SYS_WAIT, pid,
+                                     (long)(uintptr_t)status, options));
+}
+
+int waitpgid(int pgid, uint64_t *status, int options) {
+    if (pgid <= 0) {
+        return (int)check(echos_syscall3(SYS_WAIT, -1,
+                                         (long)(uintptr_t)status, options));
+    }
+    return (int)check(echos_syscall3(SYS_WAIT, -(long)pgid,
+                                     (long)(uintptr_t)status, options));
+}
+
+int tcgetattr(int fd, struct echos_termios *settings) {
+    return (int)check(echos_syscall3(SYS_TCGETATTR, fd,
+                                     (long)(uintptr_t)settings, 0));
+}
+
+int tcsetattr(int fd, int action, const struct echos_termios *settings) {
+    return (int)check(echos_syscall3(SYS_TCSETATTR, fd, action,
+                                     (long)(uintptr_t)settings));
+}
+
+int tcgetpgrp(int fd) {
+    return (int)check(echos_syscall3(SYS_TCGETPGRP, fd, 0, 0));
+}
+
+int tcsetpgrp(int fd, int pgrp) {
+    return (int)check(echos_syscall3(SYS_TCSETPGRP, fd, pgrp, 0));
+}
+
 const char *process_state_name(uint32_t state) {
     switch (state) {
         case ECHOS_PROC_CREATED: return "created";
@@ -245,6 +341,7 @@ const char *process_state_name(uint32_t state) {
         case ECHOS_PROC_BLOCKED: return "blocked";
         case ECHOS_PROC_ZOMBIE: return "zombie";
         case ECHOS_PROC_REAPED: return "reaped";
+        case ECHOS_PROC_STOPPED: return "stopped";
     }
     return "unknown";
 }

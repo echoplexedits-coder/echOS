@@ -91,6 +91,204 @@ static void command_history(void) {
     }
 }
 
+/* ---- jobs --------------------------------------------------------------- */
+
+/*
+ * A job is one command line, which means one process group: every stage of a
+ * pipeline is forked into the same group, so the terminal can deliver ^C and
+ * ^Z to the whole pipeline at once and `wait` can collect it as a unit.
+ *
+ * The table is fixed-size and small. A job is removed as soon as it is known to
+ * be finished and collected, so the table only holds live work; when it is full
+ * a background command is refused rather than silently untracked.
+ */
+#define SHELL_JOBS_MAX 8
+#define SHELL_JOB_PROCS SHELL_STAGES_MAX
+
+enum job_state {
+    JOB_FREE = 0,
+    JOB_RUNNING,
+    JOB_STOPPED,
+    JOB_DONE,
+};
+
+struct shell_job {
+    enum job_state state;
+    int id;                        /* the number `jobs` prints */
+    int pgid;
+    int procs[SHELL_JOB_PROCS];    /* pids not yet collected   */
+    int nprocs;
+    int last_pid;                  /* the pipeline's last stage */
+    int status;                    /* the last stage's status   */
+    char command[SHELL_LINE_MAX];
+};
+
+static struct shell_job jobs[SHELL_JOBS_MAX];
+static int next_job_id = 1;
+static int shell_pgid;      /* the shell's own process group */
+static bool in_child;       /* execute_builtin() from a forked stage */
+
+static struct shell_job *job_by_id(int id) {
+    for (int i = 0; i < SHELL_JOBS_MAX; i++) {
+        if (jobs[i].state != JOB_FREE && jobs[i].id == id) {
+            return &jobs[i];
+        }
+    }
+    return NULL;
+}
+
+static void job_remove(struct shell_job *job) {
+    if (job == NULL) {
+        return;
+    }
+    job->state = JOB_FREE;
+    job->nprocs = 0;
+    job->id = 0;
+    job->pgid = 0;
+    job->command[0] = '\0';
+}
+
+/* The most recently created job, which is what `fg`/`bg` default to. */
+static struct shell_job *job_most_recent(void) {
+    struct shell_job *best = NULL;
+    for (int i = 0; i < SHELL_JOBS_MAX; i++) {
+        if (jobs[i].state == JOB_FREE) {
+            continue;
+        }
+        if (best == NULL || jobs[i].id > best->id) {
+            best = &jobs[i];
+        }
+    }
+    return best;
+}
+
+static struct shell_job *job_add(int pgid, const int *pids, int count,
+                                 int last_pid, const char *text) {
+    for (int i = 0; i < SHELL_JOBS_MAX; i++) {
+        if (jobs[i].state != JOB_FREE) {
+            continue;
+        }
+        struct shell_job *job = &jobs[i];
+        job->state = JOB_RUNNING;
+        job->id = next_job_id++;
+        job->pgid = pgid;
+        job->nprocs = (count > SHELL_JOB_PROCS) ? SHELL_JOB_PROCS : count;
+        for (int k = 0; k < job->nprocs; k++) {
+            job->procs[k] = pids[k];
+        }
+        job->last_pid = last_pid;
+        job->status = 0;
+        strlcpy(job->command, text, sizeof(job->command));
+        return job;
+    }
+    return NULL;
+}
+
+/* Forget one collected pid in a job. */
+static void job_drop_pid(struct shell_job *job, int pid) {
+    for (int i = 0; i < job->nprocs; i++) {
+        if (job->procs[i] != pid) {
+            continue;
+        }
+        for (int k = i; k + 1 < job->nprocs; k++) {
+            job->procs[k] = job->procs[k + 1];
+        }
+        job->nprocs--;
+        return;
+    }
+}
+
+/*
+ * Collect job state changes. `block` selects between waiting (fg) and a single
+ * non-blocking sweep (the notification pass before each prompt). Returns the
+ * job's state afterwards; a stopped job keeps its remaining processes.
+ */
+static enum job_state job_poll(struct shell_job *job, bool block) {
+    for (;;) {
+        if (job->state == JOB_FREE || job->nprocs == 0) {
+            if (job->state != JOB_FREE) {
+                job->state = JOB_DONE;
+            }
+            return job->state;
+        }
+
+        int options = ECHOS_WUNTRACED | ECHOS_WCONTINUED |
+                      (block ? 0 : ECHOS_WNOHANG);
+        uint64_t status = 0;
+        int pid = waitpid_flags(-job->pgid, &status, options);
+        if (pid == 0) {
+            return job->state; /* WNOHANG: nothing changed */
+        }
+        if (pid < 0) {
+            if (errno == ECHOS_EINTR) {
+                continue;
+            }
+            /* ECHILD: nothing is left to collect in this group. */
+            job->nprocs = 0;
+            if (job->state == JOB_RUNNING) {
+                job->state = JOB_DONE;
+            }
+            return job->state;
+        }
+
+        if (wifstopped(status)) {
+            job->state = JOB_STOPPED;
+            return job->state;
+        }
+        if (wifcontinued(status)) {
+            job->state = JOB_RUNNING;
+            continue;
+        }
+
+        if (pid == job->last_pid) {
+            if (wifsignaled(status)) {
+                job->status = 128 + wtermsig(status);
+            } else {
+                job->status = wexitstatus(status);
+            }
+        }
+        job_drop_pid(job, pid);
+        if (job->nprocs == 0) {
+            job->state = JOB_DONE;
+            return job->state;
+        }
+        if (!block) {
+            return job->state;
+        }
+    }
+}
+
+static const char *job_state_text(enum job_state state) {
+    switch (state) {
+        case JOB_RUNNING: return "Running";
+        case JOB_STOPPED: return "Stopped";
+        case JOB_DONE: return "Done";
+        case JOB_FREE: break;
+    }
+    return "?";
+}
+
+/* Print notifications for jobs that finished or stopped while we were away. */
+static void job_notify(void) {
+    for (int i = 0; i < SHELL_JOBS_MAX; i++) {
+        struct shell_job *job = &jobs[i];
+        if (job->state != JOB_RUNNING && job->state != JOB_STOPPED) {
+            continue;
+        }
+        enum job_state before = job->state;
+        enum job_state after = job_poll(job, false);
+        if (after == before) {
+            continue;
+        }
+        if (after == JOB_DONE) {
+            printf("[%d]+ Done     %s\n", job->id, job->command);
+            job_remove(job);
+        } else if (after == JOB_STOPPED) {
+            printf("[%d]+ Stopped  %s\n", job->id, job->command);
+        }
+    }
+}
+
 /* ---- paths -------------------------------------------------------------- */
 
 /*
@@ -224,8 +422,13 @@ static void command_help(void) {
     print_line("  ps              list processes");
     print_line("  mem             memory statistics");
     print_line("  uptime          time since boot");
+    print_line("  jobs            background and stopped jobs");
+    print_line("  fg [%n]         bring a job to the foreground");
+    print_line("  bg [%n]         continue a stopped job in the background");
+    print_line("  wait            wait for every running job");
     print_line("  exit            leave the shell");
     print_line("Quote arguments, use $NAME, pipe with | and redirect with < > >>.");
+    print_line("Append & to run a job in the background; ^Z stops it, ^C kills it.");
     print_line("Anything else runs $PATH/<NAME>.ELF, or a path containing /.");
 }
 
@@ -370,6 +573,180 @@ static void command_uptime(void) {
            (unsigned)((ticks % hz) * 100 / hz), (unsigned)ticks, (unsigned)hz);
 }
 
+/* ---- job built-ins ------------------------------------------------------ */
+
+/* Decimal argument, or -1 when it is not a plain positive number. */
+static int parse_job_number(const char *text) {
+    if (text == NULL || *text == '\0') {
+        return -1;
+    }
+    int value = 0;
+    for (const char *at = text; *at != '\0'; at++) {
+        if (*at < '0' || *at > '9') {
+            return -1;
+        }
+        value = value * 10 + (*at - '0');
+        if (value > 100000) {
+            return -1;
+        }
+    }
+    return value;
+}
+
+static void command_jobs(void) {
+    bool any = false;
+    for (int i = 0; i < SHELL_JOBS_MAX; i++) {
+        struct shell_job *job = &jobs[i];
+        if (job->state != JOB_RUNNING && job->state != JOB_STOPPED) {
+            continue;
+        }
+        /*
+         * A job that finished while the prompt was idle is reported here, not
+         * silently forgotten: the notification pass only runs when the shell
+         * gets control back, and `jobs` is a place it certainly has it.
+         */
+        (void)job_poll(job, false);
+        if (job->state == JOB_DONE) {
+            printf("[%d]+ Done     %s\n", job->id, job->command);
+            job_remove(job);
+            continue;
+        }
+        printf("[%d]+ %-8s %s\n", job->id, job_state_text(job->state),
+               job->command);
+        any = true;
+    }
+    if (!any) {
+        print_line("no jobs");
+    }
+}
+
+/* Resolve `fg`/`bg`'s argument: an explicit %N or job number, else the newest. */
+static struct shell_job *job_argument(int argc, char **argv) {
+    if (argc > 1) {
+        const char *text = argv[1];
+        if (*text == '%') {
+            text++;
+        }
+        int id = parse_job_number(text);
+        if (id < 0) {
+            printf("%s: %s: not a job number\n", argv[0], argv[1]);
+            return NULL;
+        }
+        struct shell_job *job = job_by_id(id);
+        if (job == NULL) {
+            printf("%s: %s: no such job\n", argv[0], argv[1]);
+        }
+        return job;
+    }
+    struct shell_job *job = job_most_recent();
+    if (job == NULL) {
+        printf("%s: no current job\n", argv[0]);
+    }
+    return job;
+}
+
+static int command_fg(int argc, char **argv) {
+    if (in_child) {
+        print_line("fg: only the shell itself can move a job to the "
+                   "foreground");
+        return 1;
+    }
+    struct shell_job *job = job_argument(argc, argv);
+    if (job == NULL) {
+        return 1;
+    }
+    if (job->state == JOB_DONE) {
+        printf("[%d]+ Done     %s\n", job->id, job->command);
+        job_remove(job);
+        return 1;
+    }
+
+    /*
+     * The order matters: the terminal goes to the job first, then SIGCONT, so
+     * the continued process never reads input that still belongs to the shell.
+     */
+    if (tcsetpgrp(ECHOS_FD_STDIN, job->pgid) < 0) {
+        printf("fg: cannot give the terminal to process group %d\n",
+               job->pgid);
+    }
+    print_line(job->command);
+    if (job->state == JOB_STOPPED) {
+        kill(-job->pgid, SIGCONT);
+        job->state = JOB_RUNNING;
+    }
+
+    (void)job_poll(job, true);
+    tcsetpgrp(ECHOS_FD_STDIN, shell_pgid);
+
+    int status = job->status;
+    if (job->state == JOB_DONE) {
+        printf("[%d]+ Done     %s\n", job->id, job->command);
+        job_remove(job);
+    } else if (job->state == JOB_STOPPED) {
+        printf("\n[%d]+ Stopped  %s\n", job->id, job->command);
+        status = 128 + SIGTSTP;
+    }
+    return status;
+}
+
+static int command_bg(int argc, char **argv) {
+    if (in_child) {
+        print_line("bg: only the shell itself can continue a job");
+        return 1;
+    }
+    struct shell_job *job = job_argument(argc, argv);
+    if (job == NULL) {
+        return 1;
+    }
+    if (job->state == JOB_DONE) {
+        printf("[%d]+ Done     %s\n", job->id, job->command);
+        job_remove(job);
+        return 1;
+    }
+    if (job->state == JOB_RUNNING) {
+        printf("[%d]+ already running\n", job->id);
+        return 0;
+    }
+    /*
+     * A background job keeps the terminal away from it: it was stopped because
+     * it read from a terminal it did not own, and continuing it does not change
+     * that, so a second read stops it again -- which is the correct behaviour.
+     */
+    if (kill(-job->pgid, SIGCONT) < 0) {
+        printf("bg: cannot continue process group %d\n", job->pgid);
+        return 1;
+    }
+    job->state = JOB_RUNNING;
+    printf("[%d]+ %s &\n", job->id, job->command);
+    return 0;
+}
+
+static int command_wait(void) {
+    int status = 0;
+    for (;;) {
+        bool waited = false;
+        for (int i = 0; i < SHELL_JOBS_MAX; i++) {
+            struct shell_job *job = &jobs[i];
+            if (job->state != JOB_RUNNING) {
+                continue;
+            }
+            waited = true;
+            (void)job_poll(job, true);
+            if (job->state == JOB_DONE) {
+                printf("[%d]+ Done     %s\n", job->id, job->command);
+                status = job->status;
+                job_remove(job);
+            } else if (job->state == JOB_STOPPED) {
+                printf("[%d]+ Stopped  %s\n", job->id, job->command);
+            }
+        }
+        if (!waited) {
+            break;
+        }
+    }
+    return status;
+}
+
 /* ---- command parsing ---------------------------------------------------- */
 
 static bool name_char(char c) {
@@ -428,7 +805,7 @@ static bool parse_word(char **cursor, char *out, size_t size) {
     size_t written = 0;
 
     while (*at != '\0' && *at != ' ' && *at != '\t' && *at != '|' &&
-           *at != '<' && *at != '>') {
+           *at != '<' && *at != '>' && *at != '&') {
         if (*at == '\'') {
             at++;
             while (*at != '\0' && *at != '\'') {
@@ -510,9 +887,12 @@ static void skip_blanks(char **cursor) {
  * Split one line into stages. Returns the stage count, or -1 after printing a
  * description of the syntax error. The line is consumed, not kept.
  */
-static int parse_line(char *text, struct shell_stage *stages) {
+static int parse_line(char *text, struct shell_stage *stages,
+                      bool *background) {
     char *at = text;
     int count = 0;
+
+    *background = false;
 
     for (;;) {
         if (count >= SHELL_STAGES_MAX) {
@@ -530,6 +910,25 @@ static int parse_line(char *text, struct shell_stage *stages) {
         for (;;) {
             skip_blanks(&at);
             if (*at == '\0' || *at == '|') {
+                break;
+            }
+            if (*at == '&') {
+                /*
+                 * `&` is an operator only where a word could start, so a
+                 * quoted or escaped '&' is an ordinary character: parse_word()
+                 * consumes those before this code sees them.
+                 */
+                at++;
+                if (*at == '&') {
+                    print_line("shell: '&&' is not supported; use two lines");
+                    return -1;
+                }
+                *background = true;
+                skip_blanks(&at);
+                if (*at != '\0') {
+                    print_line("shell: '&' must end the command line");
+                    return -1;
+                }
                 break;
             }
             if (*at == '>') {
@@ -712,6 +1111,19 @@ static int execute_builtin(int argc, char **argv) {
     if (strcmp(name, "false") == 0) {
         return 1;
     }
+    if (strcmp(name, "jobs") == 0) {
+        command_jobs();
+        return 0;
+    }
+    if (strcmp(name, "fg") == 0) {
+        return command_fg(argc, argv);
+    }
+    if (strcmp(name, "bg") == 0) {
+        return command_bg(argc, argv);
+    }
+    if (strcmp(name, "wait") == 0) {
+        return command_wait();
+    }
     if (strcmp(name, "exit") == 0) {
         exit(0);
     }
@@ -792,6 +1204,8 @@ static __attribute__((noreturn)) void run_stage_child(struct shell_stage *stage,
         close(pipe_fds[i][1]);
     }
 
+    /* Job-table built-ins cannot work in a forked stage; make that explicit. */
+    in_child = true;
     int status = execute_builtin(stage->argc, stage->argv);
     if (status != -2) {
         exit(status);
@@ -825,7 +1239,8 @@ static __attribute__((noreturn)) void run_stage_child(struct shell_stage *stage,
 static bool is_builtin_name(const char *name) {
     static const char *const names[] = {
         "help", "clear", "echo",  "pwd",   "ls",   "cat",   "cd",
-        "history", "ps", "mem", "uptime", "true", "false", "exit",
+        "history", "ps", "mem", "uptime", "jobs", "fg",   "bg",
+        "wait",    "true", "false", "exit",
     };
     for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         if (strcmp(name, names[i]) == 0) {
@@ -841,9 +1256,42 @@ static bool is_builtin_name(const char *name) {
  * processes so pipelines and redirection behave like a real shell.
  * Returns the last stage's status.
  */
-static int run_stages(struct shell_stage *stages, int count) {
-    if (count == 1 && stages[0].input == NULL && stages[0].output == NULL &&
-        is_builtin_name(stages[0].argv[0])) {
+/*
+ * Collect a group with no job slot to track it in. Never leaves a zombie
+ * behind: the table being full must not turn into an unreaped child.
+ */
+static int wait_group_untracked(int pgid, int last_pid) {
+    int status = 1;
+    for (;;) {
+        uint64_t raw = 0;
+        int pid = waitpid_flags(-pgid, &raw, 0);
+        if (pid < 0) {
+            if (errno == ECHOS_EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (pid == last_pid) {
+            status = wifsignaled(raw) ? 128 + wtermsig(raw) : wexitstatus(raw);
+        }
+    }
+    return status;
+}
+
+/*
+ * Execute a parsed line as a job. A single built-in without redirection runs in
+ * the shell itself so `cd` and shell state persist; every other command is a
+ * job: one process group, one entry in the job table, one terminal hand-over.
+ *
+ * A pipeline is one job, not N: every stage is forked into the group led by the
+ * first stage, the terminal's foreground group is set once, and ^C therefore
+ * reaches every stage. Background execution is the same code path with the
+ * terminal and the wait left out.
+ */
+static int run_stages(struct shell_stage *stages, int count, bool background,
+                      const char *text) {
+    if (!background && count == 1 && stages[0].input == NULL &&
+        stages[0].output == NULL && is_builtin_name(stages[0].argv[0])) {
         return execute_builtin(stages[0].argc, stages[0].argv);
     }
 
@@ -862,6 +1310,7 @@ static int run_stages(struct shell_stage *stages, int count) {
 
     int pids[SHELL_STAGES_MAX];
     int started = 0;
+    int pgid = 0;
     for (int i = 0; i < count; i++) {
         int read_fd = (i > 0) ? pipe_fds[i - 1][0] : -1;
         int write_fd = (i < count - 1) ? pipe_fds[i][1] : -1;
@@ -871,9 +1320,20 @@ static int run_stages(struct shell_stage *stages, int count) {
             break;
         }
         if (pid == 0) {
+            /*
+             * Both sides call setpgid(): the child before it execs, the parent
+             * right after fork(). Whoever runs first wins and the other call is
+             * a no-op, which is the standard way to close the window in which
+             * an exec'd program would be in the shell's group.
+             */
+            setpgid(0, pgid);
             run_stage_child(&stages[i], read_fd, write_fd, pipe_fds,
                             pipe_count);
         }
+        if (pgid == 0) {
+            pgid = pid;
+        }
+        setpgid(pid, pgid);
         pids[started++] = pid;
     }
 
@@ -882,55 +1342,88 @@ static int run_stages(struct shell_stage *stages, int count) {
         close(pipe_fds[i][1]);
     }
 
-    /*
-     * The pipeline's status is the last stage's, so only that stage decides
-     * the value reported to the caller; earlier stages are collected for
-     * their resources, not for their status.
-     */
-    int last_status = 1; /* also the status when no stage was started */
-    int last_pid = -1;
-    bool last_valid = false;
-    bool last_faulted = false;
-    for (int i = 0; i < started; i++) {
-        uint64_t status = 0;
-        int collected = waitpid(pids[i], &status);
-        if (i != started - 1) {
-            continue;
-        }
-        if (collected < 0) {
-            last_status = 1;
-            continue;
-        }
-        last_pid = collected;
-        last_valid = true;
-        if (status == (uint64_t)-1) {
-            last_status = 1;
-            last_faulted = true;
-        } else {
-            last_status = (int)status;
-        }
+    if (started == 0) {
+        return 1;
+    }
+    int last_pid = pids[started - 1];
+
+    if (!background && tcsetpgrp(ECHOS_FD_STDIN, pgid) < 0) {
+        /* Not fatal: a shell without a terminal still runs jobs. */
     }
 
-    /*
-     * Report the last stage's status for external programs and pipelines,
-     * like a job-aware shell. A single built-in is not a job and prints
-     * nothing extra.
-     */
-    bool last_is_builtin = is_builtin_name(stages[count - 1].argv[0]);
-    if (last_valid && (count > 1 || !last_is_builtin)) {
-        if (last_faulted) {
-            print_line("shell: process killed by a fault");
-        } else {
-            printf("shell: process %u exited %u\n", (unsigned)last_pid,
-                   (unsigned)last_status);
+    struct shell_job *job = job_add(pgid, pids, started, last_pid, text);
+    if (background) {
+        if (job == NULL) {
+            print_line("shell: job table is full");
+            return 1;
         }
+        printf("[%d] %d\n", job->id, pgid);
+        return 0;
     }
-    return (started == count) ? last_status : 1;
+
+    int status;
+    bool last_is_builtin = is_builtin_name(stages[count - 1].argv[0]);
+    if (job == NULL) {
+        status = wait_group_untracked(pgid, last_pid);
+        tcsetpgrp(ECHOS_FD_STDIN, shell_pgid);
+        if (started == count) {
+            printf("shell: process %u exited %u\n", (unsigned)last_pid,
+                   (unsigned)status);
+        }
+        return (started == count) ? status : 1;
+    }
+
+    (void)job_poll(job, true);
+    status = job->status;
+    bool stopped = (job->state == JOB_STOPPED);
+    tcsetpgrp(ECHOS_FD_STDIN, shell_pgid);
+
+    if (stopped) {
+        printf("\n[%d]+ Stopped  %s\n", job->id, job->command);
+        status = 128 + SIGTSTP;
+    } else {
+        /*
+         * The pipeline's status is the last stage's, like a job-aware shell. A
+         * single built-in is not a job and prints nothing extra.
+         */
+        if (count > 1 || !last_is_builtin) {
+            printf("shell: process %u exited %u\n", (unsigned)last_pid,
+                   (unsigned)status);
+        }
+        job_remove(job);
+    }
+    return (started == count) ? status : 1;
 }
 
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     strlcpy(cwd, "/", sizeof(cwd));
+
+    /*
+     * Job control starts with the shell owning its own session and the
+     * terminal: a shell that stayed in whatever session launched it could not
+     * hand the terminal to a job, and ^C would reach the wrong process group.
+     * Both calls are allowed to fail -- a shell spawned by `shell -c` has no
+     * terminal to claim -- and the shell keeps working either way.
+     */
+    (void)setsid();
+    shell_pgid = getpgrp();
+    if (tcsetpgrp(ECHOS_FD_STDIN, shell_pgid) < 0) {
+        /* No controlling terminal; foreground work still runs, just without
+         * terminal hand-over. */
+    }
+
+    /*
+     * The shell must survive the signals it forwards. SIGINT and SIGQUIT are
+     * generated for the foreground group and the shell is not in it, but a
+     * shell that was put in the background itself would still be stopped by
+     * SIGTTIN/SIGTTOU, so those are ignored as well.
+     */
+    (void)signal(SIGINT, SIG_IGN);
+    (void)signal(SIGQUIT, SIG_IGN);
+    (void)signal(SIGTSTP, SIG_IGN);
+    (void)signal(SIGTTOU, SIG_IGN);
+    (void)signal(SIGTTIN, SIG_IGN);
 
     /*
      * Non-interactive mode: `shell -c "command"`. The kernel's boot test uses
@@ -946,11 +1439,12 @@ int main(int argc, char **argv, char **envp) {
         }
         strlcpy(buffer, argv[2], sizeof(buffer));
         struct shell_stage stages[SHELL_STAGES_MAX];
-        int count = parse_line(buffer, stages);
+        bool background = false;
+        int count = parse_line(buffer, stages, &background);
         if (count < 0) {
             return 2;
         }
-        int status = run_stages(stages, count);
+        int status = run_stages(stages, count, background, buffer);
         return (status < 0) ? 1 : status;
     }
     if (argc == 2 && strcmp(argv[1], "-c") == 0) {
@@ -961,6 +1455,8 @@ int main(int argc, char **argv, char **envp) {
     print_line("EchOS shell. Type help for the command list.");
 
     for (;;) {
+        /* Report jobs that finished or stopped while the prompt was idle. */
+        job_notify();
         printf("echos:%s> ", cwd);
         ssize_t got = read(ECHOS_FD_STDIN, line, sizeof(line) - 1);
         if (got <= 0) {
@@ -990,11 +1486,12 @@ int main(int argc, char **argv, char **envp) {
         struct shell_stage stages[SHELL_STAGES_MAX];
         char saved[SHELL_LINE_MAX];
         strlcpy(saved, line, sizeof(saved));
-        int count = parse_line(line, stages);
+        bool background = false;
+        int count = parse_line(line, stages, &background);
         if (count < 0) {
             continue;
         }
-        int status = run_stages(stages, count);
+        int status = run_stages(stages, count, background, saved);
         (void)status;
         history_add(saved);
     }

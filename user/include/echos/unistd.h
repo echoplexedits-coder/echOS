@@ -21,6 +21,12 @@
 #include <echos/types.h>
 #include <echos/abi.h>
 #include <echos/errno.h>
+/*
+ * Signals, job control and the terminal live in their own header, but they are
+ * part of the same system interface: a program that includes <echos/unistd.h>
+ * gets the whole of it.
+ */
+#include <echos/signal.h>
 
 /* Raw traps: number, three or four arguments, the kernel's raw return value. */
 long echos_syscall3(long number, long a1, long a2, long a3);
@@ -197,5 +203,15 @@ int rename(const char *from, const char *to);
 
 /* Ask the storage stack to flush its caches to the medium. */
 int sync(void);
+
+/* ---- Milestone 18: sessions --------------------------------------------- */
+
+/*
+ * setsid(): start a new session with this process as its leader. Its pid
+ * becomes its process group and session id, and it loses any controlling
+ * terminal. Refused with EPERM when the caller is already a group leader with
+ * other members. Returns the new session id or -1.
+ */
+int setsid(void);
 
 #endif /* ECHOS_USER_UNISTD_H */

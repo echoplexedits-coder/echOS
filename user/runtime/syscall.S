@@ -42,4 +42,27 @@ echos_syscall4:
     ret
 .size echos_syscall4, . - echos_syscall4
 
+#include <echos/syscall_numbers.h>
+
+/*
+ * void __echos_signal_restorer(void)
+ *
+ * The kernel enters a signal handler with a return address that points here and
+ * rsp pointing at the sigcontext the kernel built. The handler's `ret` pops
+ * that address, so on entry rsp *is* &sigcontext -- which is exactly the
+ * argument SYS_SIGRETURN wants. The trap restores the interrupted context and
+ * iretq's into it, so this frame disappears.
+ *
+ * It only returns if the kernel refused the frame; halting is the honest end
+ * for a process whose saved context is gone.
+ */
+.global __echos_signal_restorer
+.type __echos_signal_restorer, @function
+__echos_signal_restorer:
+    movq %rsp, %rdi
+    movq $SYS_SIGRETURN, %rax
+    int $0x80
+    hlt
+.size __echos_signal_restorer, . - __echos_signal_restorer
+
 .section .note.GNU-stack, "", @progbits
