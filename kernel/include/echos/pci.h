@@ -12,6 +12,14 @@ struct pci_address {
     uint8_t function;
 };
 
+struct pci_bar {
+    uint64_t base;
+    uint64_t size;
+    bool     is_io;
+    bool     is_64bit;
+    bool     prefetchable;
+};
+
 struct pci_device {
     uint16_t vendor_id;
     uint16_t device_id;
@@ -23,6 +31,10 @@ struct pci_device {
     uint8_t subclass;
     uint8_t prog_if;
     uint8_t header_type;
+    struct pci_bar bars[6];
+    uint8_t bar_count;
+    uint8_t interrupt_line;
+    uint8_t interrupt_pin;
 };
 
 /*
@@ -38,9 +50,15 @@ const struct pci_device *pci_device_at(uint64_t index);
 /* Find the first device with this class/subclass, or NULL. */
 const struct pci_device *pci_find_class(uint8_t class_code, uint8_t subclass);
 
+/* Print all discovered PCI devices to serial/console (lspci-like). */
+void pci_print_devices(void);
+
 uint32_t pci_config_read32(struct pci_address address, uint8_t offset);
 uint16_t pci_config_read16(struct pci_address address, uint8_t offset);
 uint8_t pci_config_read8(struct pci_address address, uint8_t offset);
 void pci_config_write32(struct pci_address address, uint8_t offset, uint32_t value);
+
+/* Read a BAR and return its base, size and type. */
+void pci_read_bars(struct pci_address address, struct pci_device *device);
 
 #endif /* ECHOS_PCI_H */

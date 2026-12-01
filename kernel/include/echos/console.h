@@ -26,6 +26,17 @@ bool console_ready(void);
 
 /* Basic drawing primitives used by the console and by later milestones. */
 void console_draw_rect(uint64_t x, uint64_t y, uint64_t w, uint64_t h, uint32_t rgb);
+void console_draw_line(uint64_t x0, uint64_t y0, uint64_t x1, uint64_t y1, uint32_t rgb);
+void console_draw_circle(uint64_t cx, uint64_t cy, uint64_t r, uint32_t rgb);
+void console_blit(uint64_t x, uint64_t y, uint64_t w, uint64_t h, const uint32_t *pixels);
 void console_draw_text(uint64_t x, uint64_t y, const char *text, uint32_t rgb);
+
+/* Cursor rendering. */
+void console_draw_cursor(uint64_t x, uint64_t y, uint64_t w, uint64_t h);
+void console_hide_cursor(void);
+
+/* Double buffering. */
+void console_swap_buffers(void);
+bool console_double_buffered(void);
 
 #endif /* ECHOS_CONSOLE_H */

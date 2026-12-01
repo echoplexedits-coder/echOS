@@ -234,3 +234,104 @@ void console_draw_text(uint64_t x, uint64_t y, const char *text, uint32_t rgb) {
         text++;
     }
 }
+
+void console_draw_line(uint64_t x0, uint64_t y0, uint64_t x1, uint64_t y1,
+                       uint32_t rgb) {
+    if (!con.ready) {
+        return;
+    }
+    /* Bresenham's line algorithm */
+    int64_t dx = (int64_t)x1 - (int64_t)x0;
+    int64_t dy = (int64_t)y1 - (int64_t)y0;
+    int64_t sx = dx >= 0 ? 1 : -1;
+    int64_t sy = dy >= 0 ? 1 : -1;
+    if (dx < 0) dx = -dx;
+    if (dy < 0) dy = -dy;
+    int64_t err = dx - dy;
+
+    uint64_t x = x0, y = y0;
+    for (;;) {
+        console_draw_rect(x, y, 1, 1, rgb);
+        if (x == x1 && y == y1) break;
+        int64_t e2 = 2 * err;
+        if (e2 > -dy) { err -= dy; x += (uint64_t)sx; }
+        if (e2 < dx) { err += dx; y += (uint64_t)sy; }
+    }
+}
+
+void console_draw_circle(uint64_t cx, uint64_t cy, uint64_t r, uint32_t rgb) {
+    if (!con.ready || r == 0) {
+        return;
+    }
+    /* Midpoint circle algorithm */
+    int64_t x = (int64_t)r;
+    int64_t y = 0;
+    int64_t d = 1 - (int64_t)r;
+    while (x >= y) {
+        console_draw_rect((uint64_t)(cx + x), (uint64_t)(cy + y), 1, 1, rgb);
+        console_draw_rect((uint64_t)(cx - x), (uint64_t)(cy + y), 1, 1, rgb);
+        console_draw_rect((uint64_t)(cx + x), (uint64_t)(cy - y), 1, 1, rgb);
+        console_draw_rect((uint64_t)(cx - x), (uint64_t)(cy - y), 1, 1, rgb);
+        console_draw_rect((uint64_t)(cx + y), (uint64_t)(cy + x), 1, 1, rgb);
+        console_draw_rect((uint64_t)(cx - y), (uint64_t)(cy + x), 1, 1, rgb);
+        console_draw_rect((uint64_t)(cx + y), (uint64_t)(cy - x), 1, 1, rgb);
+        console_draw_rect((uint64_t)(cx - y), (uint64_t)(cy - x), 1, 1, rgb);
+        y++;
+        if (d <= 0) {
+            d += 2 * y + 1;
+        } else {
+            x--;
+            d += 2 * (y - x) + 1;
+        }
+    }
+}
+
+void console_blit(uint64_t x, uint64_t y, uint64_t w, uint64_t h,
+                  const uint32_t *pixels) {
+    if (!con.ready || pixels == NULL || w == 0 || h == 0) {
+        return;
+    }
+    if (x >= con.width || y >= con.height) {
+        return;
+    }
+    if (x + w > con.width) w = con.width - x;
+    if (y + h > con.height) h = con.height - y;
+
+    for (uint64_t row = 0; row < h; row++) {
+        uint32_t *line = (uint32_t *)(con.fb + (y + row) * con.pitch) + x;
+        for (uint64_t col = 0; col < w; col++) {
+            line[col] = pack_rgb(pixels[row * w + col]);
+        }
+    }
+}
+
+/* Cursor rendering - simple arrow cursor. */
+static uint64_t cursor_x = 0, cursor_y = 0;
+static bool cursor_visible = false;
+
+void console_draw_cursor(uint64_t x, uint64_t y, uint64_t w, uint64_t h) {
+    if (!con.ready) return;
+    cursor_x = x;
+    cursor_y = y;
+    cursor_visible = true;
+    /* Draw a simple 16x16 cursor as a triangle. */
+    for (uint64_t i = 0; i < 16; i++) {
+        console_draw_rect(x, y + i, 1, 1, 0xFFFFFF);
+        if (i < 8) {
+            console_draw_rect(x + 1, y + i, i, 1, 0xFFFFFF);
+        }
+    }
+}
+
+void console_hide_cursor(void) {
+    cursor_visible = false;
+}
+
+/* Double buffering - for now, single buffer (no-op swap). */
+void console_swap_buffers(void) {
+    /* No-op: single buffer mode. */
+}
+
+bool console_double_buffered(void) {
+    return false;
+}

@@ -31,6 +31,7 @@
 #include <echos/heap.h>
 #include <echos/clock.h>
 #include <echos/console.h>
+#include <echos/pci.h>
 #include <echos/pipe.h>
 #include <echos/signal.h>
 #include <echos/tty.h>
@@ -1639,6 +1640,11 @@ void syscall_dispatch(struct interrupt_frame *frame) {
             if (result < 0) {
                 syscall_rejects++;
             }
+            break;
+
+        case SYS_PCILIST:
+            pci_print_devices();
+            result = 0;
             break;
 
         default:

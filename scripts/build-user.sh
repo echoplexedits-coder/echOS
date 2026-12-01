@@ -84,7 +84,9 @@ sources="user/bin/hello.c \
          user/bin/rm.c \
          user/bin/cp.c \
          user/bin/mv.c \
-         user/bin/shell.c"
+         user/bin/shell.c \
+         user/bin/lspci.c \
+         user/bin/echopkg.c"
 
 runtime="user/runtime/crt0.S \
          user/runtime/syscall.S \

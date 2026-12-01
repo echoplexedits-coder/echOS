@@ -62,7 +62,7 @@ LDFLAGS := -nostdlib -no-pie \
 export PATH := $(ECHOS_TOOLS)/usr/bin:$(ECHOS_TOOLS)/bin:$(PATH)
 export LD_LIBRARY_PATH := $(ECHOS_TOOLS)/usr/lib/x86_64-linux-gnu:$(ECHOS_TOOLS)/lib/x86_64-linux-gnu:$(LD_LIBRARY_PATH)
 
-.PHONY: all kernel user iso iso-bios iso-uefi run run-bios run-uefi test test-exceptions test-input test-shell testdisk test-storage test-persist test-signals test-jobs test-process-control tools toolchain clean help
+.PHONY: all kernel user iso iso-bios iso-uefi run run-bios run-uefi test test-exceptions test-input test-shell testdisk test-storage test-persist test-signals test-jobs test-process-control test-network tools toolchain clean help release
 
 all: iso
 
@@ -173,6 +173,12 @@ test-jobs: iso testdisk
 	@scripts/test-jobs.sh
 
 test-process-control: test-signals test-jobs
+
+test-network: iso testdisk
+	@scripts/test-network.sh
+
+release: iso testdisk
+	@scripts/mk-release.sh
 
 clean:
 	rm -rf $(BUILD_DIR)

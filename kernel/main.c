@@ -38,6 +38,7 @@
 #include <echos/heap.h>
 #include <echos/acpi.h>
 #include <echos/pci.h>
+#include <echos/user.h>
 #include <echos/ps2.h>
 #include <echos/block.h>
 #include <echos/thread.h>
@@ -1684,6 +1685,7 @@ void kmain(void) {
 
     acpi_init();
     pci_init();
+    user_init();
     ahci_init();
     storage_self_test();
 

@@ -82,6 +82,7 @@
 #define SYS_TCSETATTR   48 /* tcsetattr(fd, action, &termios) - 0 or -errno    */
 #define SYS_TCGETPGRP   49 /* tcgetpgrp(fd)           - foreground pgrp or -errno */
 #define SYS_TCSETPGRP   50 /* tcsetpgrp(fd, pgrp)     - 0 or -errno            */
-#define SYS_SYSCALL_COUNT 51
+#define SYS_PCILIST     51 /* pcilist()              - print PCI devices  */
+#define SYS_SYSCALL_COUNT 52
 
 #endif /* ECHOS_SYSCALL_NUMBERS_H */

@@ -62,6 +62,86 @@ void pci_config_write32(struct pci_address address, uint8_t offset, uint32_t val
     outl(PCI_CONFIG_DATA, value);
 }
 
+#define PCI_BAR_BASE 0x10
+#define PCI_INTERRUPT_LINE 0x3C
+#define PCI_INTERRUPT_PIN 0x3D
+
+void pci_read_bars(struct pci_address address, struct pci_device *device) {
+    uint8_t header_type = device->header_type & 0x7F;
+    uint8_t bar_count = 0;
+    if (header_type == 0) {
+        bar_count = 6;
+    } else if (header_type == 1) {
+        bar_count = 2;
+    }
+    device->bar_count = bar_count;
+
+    for (uint8_t i = 0; i < bar_count; i++) {
+        uint8_t offset = (uint8_t)(PCI_BAR_BASE + i * 4);
+        uint32_t bar = pci_config_read32(address, offset);
+
+        device->bars[i].base = 0;
+        device->bars[i].size = 0;
+        device->bars[i].is_io = false;
+        device->bars[i].is_64bit = false;
+        device->bars[i].prefetchable = false;
+
+        if (bar == 0) {
+            continue;
+        }
+
+        if (bar & 0x01) {
+            /* I/O space BAR */
+            device->bars[i].is_io = true;
+            device->bars[i].base = bar & 0xFFFFFFFC;
+            /* Size detection */
+            pci_config_write32(address, offset, 0xFFFFFFFF);
+            uint32_t size_mask = pci_config_read32(address, offset);
+            pci_config_write32(address, offset, bar);
+            if (size_mask != 0) {
+                size_mask &= 0xFFFFFFFC;
+                device->bars[i].size = (~size_mask) + 1;
+            }
+        } else {
+            /* Memory space BAR */
+            device->bars[i].prefetchable = (bar & 0x08) != 0;
+            uint8_t bar_type = (bar >> 1) & 0x03;
+            if (bar_type == 2) {
+                /* 64-bit BAR */
+                device->bars[i].is_64bit = true;
+                uint32_t bar_hi = pci_config_read32(address, (uint8_t)(offset + 4));
+                device->bars[i].base = ((uint64_t)bar_hi << 32) | (bar & 0xFFFFFFF0);
+                /* Size detection */
+                pci_config_write32(address, offset, 0xFFFFFFFF);
+                pci_config_write32(address, (uint8_t)(offset + 4), 0xFFFFFFFF);
+                uint32_t size_lo = pci_config_read32(address, offset);
+                uint32_t size_hi = pci_config_read32(address, (uint8_t)(offset + 4));
+                pci_config_write32(address, offset, bar);
+                pci_config_write32(address, (uint8_t)(offset + 4), bar_hi);
+                uint64_t size_mask = ((uint64_t)size_hi << 32) | (size_lo & 0xFFFFFFF0);
+                if (size_mask != 0) {
+                    device->bars[i].size = (~size_mask) + 1;
+                }
+                i++; /* skip next BAR (consumed by 64-bit) */
+            } else {
+                device->bars[i].base = bar & 0xFFFFFFF0;
+                /* Size detection */
+                pci_config_write32(address, offset, 0xFFFFFFFF);
+                uint32_t size_mask = pci_config_read32(address, offset);
+                pci_config_write32(address, offset, bar);
+                size_mask &= 0xFFFFFFF0;
+                if (size_mask != 0) {
+                    device->bars[i].size = (~size_mask) + 1;
+                }
+            }
+        }
+    }
+
+    /* Read interrupt info */
+    device->interrupt_line = pci_config_read8(address, PCI_INTERRUPT_LINE);
+    device->interrupt_pin = pci_config_read8(address, PCI_INTERRUPT_PIN);
+}
+
 static void record_device(struct pci_address address) {
     uint16_t vendor = (uint16_t)pci_config_read32(address, PCI_VENDOR_ID);
     if (vendor == PCI_NO_DEVICE) {
@@ -85,6 +165,12 @@ static void record_device(struct pci_address address) {
     device->subclass = pci_config_read8(address, PCI_SUBCLASS);
     device->class_code = pci_config_read8(address, PCI_CLASS);
     device->header_type = pci_config_read8(address, PCI_HEADER_TYPE);
+    device->bar_count = 0;
+    device->interrupt_line = 0;
+    device->interrupt_pin = 0;
+
+    /* Read BARs and interrupt info */
+    pci_read_bars(address, device);
 }
 
 bool pci_init(void) {
@@ -147,4 +233,28 @@ const struct pci_device *pci_find_class(uint8_t class_code, uint8_t subclass) {
         }
     }
     return NULL;
+}
+
+void pci_print_devices(void) {
+    kprintf("PCI devices: %llu total\n", device_count);
+    for (uint64_t i = 0; i < stored_count; i++) {
+        const struct pci_device *d = &devices[i];
+        kprintf("  %02x:%02x.%x %04x:%04x class %02x%02x progif %02x rev %02x\n",
+                d->bus, d->slot, d->function,
+                d->vendor_id, d->device_id,
+                d->class_code, d->subclass, d->prog_if, d->revision);
+        for (uint8_t b = 0; b < d->bar_count; b++) {
+            if (d->bars[b].base == 0 && d->bars[b].size == 0) {
+                continue;
+            }
+            kprintf("    BAR%d: %p size %llu %s%s%s\n",
+                    b, (void *)d->bars[b].base, d->bars[b].size,
+                    d->bars[b].is_io ? "IO" : "MEM",
+                    d->bars[b].is_64bit ? "64" : "",
+                    d->bars[b].prefetchable ? " prefetchable" : "");
+        }
+        if (d->interrupt_pin != 0) {
+            kprintf("    IRQ: pin %u line %u\n", d->interrupt_pin, d->interrupt_line);
+        }
+    }
 }
