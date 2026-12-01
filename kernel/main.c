@@ -1979,6 +1979,19 @@ void kmain(void) {
      */
     if (cmdline_contains("echos.shell=1")) {
         interactive_shell();
+
+        /*
+         * Input accounting for the session that just ended. A byte typed on the
+         * keyboard can only disappear in three places -- the PS/2 event queue,
+         * the raw keyboard ring that bridges IRQ1 to thread context, or the
+         * terminal's own queues -- and each of them counts what it discarded.
+         * Printing all of them turns "a character went missing" from a guess
+         * into a number the test log can be read against.
+         */
+        kprintf("Input stats : %llu bytes dropped by the terminal (%llu PS/2 "
+                "events dropped), %llu line(s) completed, %llu byte(s) pending\n",
+                console_input_dropped(), ps2_key_events_dropped(),
+                console_input_lines(), console_input_pending());
     }
 
     kprintf("Kernel idle: scheduler complete, timer running.\n");

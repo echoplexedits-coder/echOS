@@ -40,7 +40,16 @@ static void raw_push(char c) {
 }
 
 void console_input_key(char ascii) {
-    if (ascii >= 0x20 && ascii < 0x7F) {
+    /*
+     * Control codes are forwarded too (0x01-0x1F), because that is how ^C, ^Z,
+     * ^D and the other line-discipline characters reach tty_input(). Newline
+     * and backspace keep their dedicated entry points: they are line events and
+     * must never be inserted into the edit buffer as data.
+     */
+    if (ascii == '\n' || ascii == '\b') {
+        return;
+    }
+    if (ascii >= 0x01 && ascii < 0x7F) {
         raw_push(ascii);
     }
 }

@@ -93,11 +93,13 @@ run_phase() {
     ECHOS_ISO="$ISO" ECHOS_SERIAL="file:$LOG" ECHOS_DISPLAY=none \
         ECHOS_DISK="$DISK" \
         ECHOS_MONITOR="unix:$SOCKET,server,nowait" \
-        setsid timeout -k 2 300 scripts/run-qemu.sh bios >/dev/null 2>&1 &
+        setsid timeout -k 2 700 scripts/run-qemu.sh bios >/dev/null 2>&1 &
     qemu_pid=$!
 
     waited=0
-    while [ "$waited" -lt 180 ]; do
+    # The boot self-tests run before the shell entry and take well over 90 s of
+    # wall time under TCG, so this wait covers the whole run plus startup.
+    while [ "$waited" -lt 660 ]; do
         if [ -f "$LOG" ] && grep -q "echos:/> " "$LOG" 2>/dev/null; then
             break
         fi
@@ -193,22 +195,60 @@ PY
 }
 
 # ---- Phase 1: write, then a full power-off -------------------------------- #
+FRESH=$(sha256sum "$DISK" | cut -d' ' -f1)
+echo "freshly built disk image:        sha256 $FRESH"
 run_phase "/BIN/PERSIST.ELF write" "PERSIST: write phase complete" write
 
 BEFORE=$(sha256sum "$DISK" | cut -d' ' -f1)
 echo "disk image after write phase: sha256 $BEFORE"
+
+if [ "$FRESH" = "$BEFORE" ]; then
+    echo "FAIL: the write phase did not change the disk image at all" >&2
+    exit 1
+fi
+echo "ok    the write phase reached the medium ($FRESH -> $BEFORE)"
+
+# Host-side snapshot of what the write phase left on the image. Comparing the
+# image file byte-for-byte across the two phases is *not* a valid check: every
+# boot mounts the volume read-write and runs the kernel's storage self-tests,
+# which create and unlink a scratch file and update FSInfo, so image metadata
+# legitimately differs between two boots that changed no user data. What must
+# not differ is the data itself, which is what is compared below.
+export MTOOLS_SKIP_CHECK=1
+SNAP_BEFORE="build/persist-before"
+SNAP_AFTER="build/persist-after"
+rm -rf "$SNAP_BEFORE" "$SNAP_AFTER"
+mkdir -p "$SNAP_BEFORE" "$SNAP_AFTER"
+for file in PERSIST.TXT PERSIST.BIN; do
+    mcopy -i "$DISK" "::$file" "$SNAP_BEFORE/$file" ||
+        { echo "FAIL: host could not extract ::$file after the write phase" >&2; exit 1; }
+done
+mcopy -i "$DISK" "::PERSIST.DIR/NESTED.TXT" "$SNAP_BEFORE/NESTED.TXT" ||
+    { echo "FAIL: host could not extract the nested file after the write phase" >&2; exit 1; }
+echo "ok    host extracted the written files from the image"
 
 # ---- Phase 2: fresh process, same image, verify --------------------------- #
 run_phase "/BIN/PERSIST.ELF check" "PERSIST: check phase passed" check
 
 AFTER=$(sha256sum "$DISK" | cut -d' ' -f1)
 echo "disk image after check phase: sha256 $AFTER"
-
-if [ "$BEFORE" != "$AFTER" ]; then
-    echo "FAIL: the check phase modified the disk image ($BEFORE != $AFTER)" >&2
-    exit 1
-fi
 echo "ok    the same disk image was used across a full shutdown and reboot"
+
+for file in PERSIST.TXT PERSIST.BIN; do
+    mcopy -i "$DISK" "::$file" "$SNAP_AFTER/$file" ||
+        { echo "FAIL: ::$file is gone after the check phase" >&2; exit 1; }
+done
+mcopy -i "$DISK" "::PERSIST.DIR/NESTED.TXT" "$SNAP_AFTER/NESTED.TXT" ||
+    { echo "FAIL: the nested file is gone after the check phase" >&2; exit 1; }
+
+for file in PERSIST.TXT PERSIST.BIN NESTED.TXT; do
+    if cmp -s "$SNAP_BEFORE/$file" "$SNAP_AFTER/$file"; then
+        echo "ok    host byte comparison of $file is identical across the power cycle"
+    else
+        echo "FAIL: $file differs between the write and check phases" >&2
+        exit 1
+    fi
+done
 
 # Independent, host-side proof: read the files back with mtools, so a kernel
 # that only pretended to write cannot pass by agreeing with itself.

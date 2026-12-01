@@ -353,10 +353,31 @@ void ps2_keyboard_byte(uint8_t byte) {
     bool caps = (modifiers & PS2_MOD_CAPS_LOCK) != 0;
     bool num_lock = (modifiers & PS2_MOD_NUM_LOCK) != 0;
 
+    char ascii = keyboard_ascii(code, extended, shift, caps, num_lock);
+
+    /*
+     * Ctrl + a letter produces the matching control code, which is what makes
+     * ^C, ^Z, ^D, ^\\ and the rest typable at all: the line discipline only
+     * sees the byte, so without this translation the console received the
+     * letter itself ("ctrl-c" arrived as a literal 'c') and VINTR, VQUIT,
+     * VSUSP and VEOF could never fire.
+     *
+     * ascii_base is used rather than the shifted character, so Ctrl+Shift+C is
+     * the same interrupt as Ctrl+C. Ctrl+[ is ESC, as on a real terminal.
+     */
+    if ((modifiers & PS2_MOD_CTRL) != 0 && !extended) {
+        char base = ascii_base[code];
+        if (base >= 'a' && base <= 'z') {
+            ascii = (char)(base - 'a' + 1);
+        } else if (base == '[') {
+            ascii = 27;
+        }
+    }
+
     struct ps2_key_event event = {
         .scancode = code,
         .modifiers = modifiers,
-        .ascii = keyboard_ascii(code, extended, shift, caps, num_lock),
+        .ascii = ascii,
         .pressed = pressed,
         .extended = extended,
     };
@@ -368,12 +389,18 @@ void ps2_keyboard_byte(uint8_t byte) {
      * in console_input_poll() in thread context.
      */
     if (event.pressed && feed_console) {
-        if (event.ascii >= 0x20 && event.ascii < 0x7F) {
-            console_input_key(event.ascii);
-        } else if (!event.extended && event.scancode == 0x1C) {
+        /*
+         * Enter and backspace are identified by scancode, because their ASCII
+         * values ('\\n', 0x08) must not travel as ordinary characters: they
+         * are line events, not bytes in the edit buffer. Everything else is
+         * passed through, including control codes 0x01-0x1F.
+         */
+        if (!event.extended && event.scancode == 0x1C) {
             console_input_enter();
         } else if (!event.extended && event.scancode == 0x0E) {
             console_input_backspace();
+        } else if (event.ascii >= 0x01 && event.ascii < 0x7F) {
+            console_input_key(event.ascii);
         }
     }
 

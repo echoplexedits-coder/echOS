@@ -34,10 +34,15 @@ CREATED --start--> READY --scheduled--> RUNNING
 state number changed. `process_set_state()` panics on an illegal edge, and the
 new edges are exactly:
 
-* `RUNNING -> STOPPED` (the thread parks itself at a return-to-user boundary;
-  a process that was blocked is woken by signal generation first, returns
-  `-EINTR`, and stops from `RUNNING` at that boundary),* `STOPPED -> RUNNING` (`SIGCONT`), `STOPPED -> READY`,
+* `RUNNING -> STOPPED` — the thread parks itself at a return-to-user boundary.
+  A process that was blocked is woken by signal generation first, returns
+  `-EINTR`, and stops from `RUNNING` at that boundary.
+* `STOPPED -> RUNNING` (`SIGCONT`), `STOPPED -> READY`.
 * `STOPPED -> ZOMBIE` / `REAPED` (a stopped process can be killed).
+
+`BLOCKED -> STOPPED` is permitted by the table but is never taken: a blocked
+process is always interrupted first, so it stops from `RUNNING`. The edge is
+kept and documented as unused rather than claimed to be exercised.
 
 A stopped process keeps its pid, address space, descriptors and kernel stack; it
 costs no frames and loses no state. Its thread is parked on the slot's own
@@ -113,12 +118,26 @@ Permission model (there are no user ids yet, so this is a documented
 conservative policy): a process may signal
 
 * itself,
-* a direct child,
 * any process in its own session.
 
 `pid == 0` means the caller's group, `pid == -1` the caller's session, `pid < -1`
 the group `-pid`. Anything else is `-EPERM`. The kernel (`sender == NULL`) may
 signal anything, which is how terminal characters and resource enforcement work.
+
+Being the target's **parent is not sufficient**. An earlier revision allowed
+it, and the consequence was that a child which called `setsid()` -- and is
+therefore in a different session -- could still be signalled by the process
+that started it, which makes the session boundary meaningless. Since the system
+has no user ids, the same-session rule is the only isolation it has, so it is
+the only rule. A shell still controls its jobs because `fork` inherits the
+session and `setpgid` only changes the group.
+
+The state machine has exactly one guard (`transition_allowed()` in
+`kernel/proc/process.c`) and an illegal edge panics. `RUNNING -> STOPPED` is a
+legal edge and is the one actually taken, because a stop is applied by the
+stopping process's own thread at a return-to-user boundary. Leaving that edge
+out of the table is what turned the first `SIGTSTP` a ring 3 program received
+into a kernel panic during this milestone's live testing.
 
 ## 4. Handler ABI
 
@@ -193,6 +212,12 @@ at the boundary after that. A signal that the previous mask blocks therefore
 stays pending (it is not lost) and a handler only runs for a signal the restored
 mask leaves unblocked. The usual idiom -- `sigsuspend(&empty)` around a signal
 you normally block -- behaves exactly as expected.
+
+`sigprocmask` rejects a `how` outside {`ECHOS_SIG_BLOCK`, `ECHOS_SIG_UNBLOCK`,
+`ECHOS_SIG_SETMASK`} with `-EINVAL` even when `set` is NULL. POSIX allows a
+query to ignore `how`; validating it always is a deliberate, documented
+strictness, because a call carrying a nonsense operation is a caller bug and
+answering 0 hides it.
 
 ## 6. Process groups and sessions
 

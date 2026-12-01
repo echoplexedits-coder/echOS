@@ -1080,12 +1080,17 @@ static int64_t sys_sigprocmask(uint64_t space, struct process *process,
     if (old_ptr != 0 && !user_range(space, old_ptr, sizeof(uint64_t))) {
         return -ECHOS_EFAULT;
     }
+    /*
+     * `how` is validated even when `set` is NULL. POSIX lets a query ignore it,
+     * but a call carrying a nonsense operation is a caller bug, and silently
+     * answering 0 hides it: SIGMASKTEST's unknown-action case used to pass.
+     */
+    if (how > ECHOS_SIG_SETMASK) {
+        return -ECHOS_EINVAL;
+    }
     uint32_t previous = process_signal_blocked(process);
 
     if (set_ptr != 0) {
-        if (how > ECHOS_SIG_SETMASK) {
-            return -ECHOS_EINVAL;
-        }
         uint64_t raw = 0;
         if (!copy_from_user(space, set_ptr, &raw, sizeof(raw))) {
             return -ECHOS_EFAULT;

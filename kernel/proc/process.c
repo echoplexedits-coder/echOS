@@ -396,9 +396,24 @@ static bool transition_allowed(enum process_state from,
         case PROCESS_READY:
             return to == PROCESS_RUNNING || to == PROCESS_REAPED;
         case PROCESS_RUNNING:
-            return to == PROCESS_BLOCKED || to == PROCESS_ZOMBIE ||
-                   to == PROCESS_REAPED;
+            /*
+             * A stop is taken by the process's own thread at a return-to-user
+             * boundary, so the edge is RUNNING -> STOPPED: process_stop() is
+             * called from signal_deliver_pending(), which runs in the very
+             * thread that is about to park. Leaving this edge out made the
+             * first SIGTSTP delivered to a ring 3 program a kernel panic.
+             */
+            return to == PROCESS_BLOCKED || to == PROCESS_STOPPED ||
+                   to == PROCESS_ZOMBIE || to == PROCESS_REAPED;
         case PROCESS_BLOCKED:
+            /*
+             * BLOCKED -> STOPPED is legal but never taken today: a blocked
+             * process is interrupted first, so its own thread returns from the
+             * blocking call as RUNNING and stops from there. It is allowed so
+             * that a future wake-and-stop path does not have to change this
+             * table, and it is documented as unused rather than pretended to
+             * be exercised.
+             */
             return to == PROCESS_READY || to == PROCESS_RUNNING ||
                    to == PROCESS_STOPPED || to == PROCESS_REAPED;
         /*

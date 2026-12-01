@@ -15,15 +15,22 @@ MODE="${1:-bios}"
 ISO="build/echos.iso"
 EXPECTED="tests/expected/$MODE.txt"
 LOG="build/serial-$MODE.log"
-# The Milestone 9 lifecycle suite and the Milestone 14 shell edge cases keep
-# the guest busy for well over a minute of wall time under TCG, so the default
-# has to cover the whole run to idle.
-TIMEOUT="${ECHOS_BOOT_TIMEOUT:-180}"
-
 case "$MODE" in
-    bios|uefi) ;;
+    bios) DEFAULT_TIMEOUT=240 ;;
+    # OVMF spends far longer in firmware than SeaBIOS does before the kernel
+    # starts, and the whole run to idle measures roughly 430 s under TCG. A
+    # 180 s default silently truncated the log a whole milestone early, which
+    # looked like a missing subsystem rather than a slow boot -- so the UEFI
+    # budget is explicit and larger. Every assertion is identical for both
+    # firmware paths; only the wall-clock allowance differs.
+    uefi) DEFAULT_TIMEOUT=600 ;;
     *) echo "usage: $0 <bios|uefi>" >&2; exit 2 ;;
 esac
+
+# The Milestone 9 lifecycle suite, the Milestone 11 memory suite and the
+# Milestone 14 shell edge cases keep the guest busy for minutes of wall time
+# under TCG, so the default has to cover the whole run to idle.
+TIMEOUT="${ECHOS_BOOT_TIMEOUT:-$DEFAULT_TIMEOUT}"
 
 if [ ! -f "$ISO" ]; then
     echo "error: $ISO not found — run 'make iso' first" >&2

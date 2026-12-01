@@ -111,14 +111,33 @@ int main(int argc, char **argv, char **envp) {
     close(data[1]);
     close(start[0]);
 
-    /* Release both stages, then stop the group while it is mid-flight. */
+    /*
+     * Stop the group *before* releasing it. Both stages are blocked on the
+     * start pipe, so the stop is taken at an interruptible point and neither
+     * can finish first. The earlier order released the pipeline and then
+     * stopped it, which raced: the whole pipeline completed within a few ticks,
+     * the stop found no live member, and the following SIGCONT failed with
+     * ESRCH because the group no longer existed.
+     */
+    test_check(kill(-pgid, SIGSTOP) > 0, "stop the whole pipeline");
+
+    int stopped = 0;
+    for (int i = 0; i < 2; i++) {
+        uint64_t status = 0;
+        int collected = test_wait_group(pgid, ECHOS_WUNTRACED, &status, 100);
+        if (collected > 0 && wifstopped(status)) {
+            stopped++;
+        }
+    }
+    test_check(stopped >= 1, "at least one stage was stopped by SIGSTOP");
+    test_check(kill(-pgid, SIGCONT) > 0, "continue the pipeline");
+
+    /* Now release both stages and let them run to completion. */
     {
         char go[2] = {1, 1};
         test_int((int)write(start[1], go, 2), 2, "release both stages");
         close(start[1]);
     }
-    sleep_ticks(2);
-    test_check(kill(-pgid, SIGSTOP) > 0, "stop the whole pipeline");
 
     /*
      * One place counts what was collected, because a stage may finish before
@@ -126,7 +145,6 @@ int main(int argc, char **argv, char **envp) {
      * lost, which is exactly the bookkeeping the shell has to get right too.
      */
     int collected_count = 0;
-    int stopped = 0;
     int reader_status = -1;
     int writer_status = -1;
 
@@ -147,10 +165,6 @@ int main(int argc, char **argv, char **envp) {
             writer_status = wexited(status) ? wexitstatus(status) : -1;
         }
     }
-    test_check(stopped >= 1, "at least one stage was stopped by SIGSTOP");
-
-    test_check(kill(-pgid, SIGCONT) > 0, "continue the pipeline");
-
     /* Collect whatever is left: one exit code per stage. */
     for (;;) {
         uint64_t status = 0;

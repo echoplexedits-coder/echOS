@@ -61,11 +61,13 @@ trap cleanup EXIT INT TERM
 echo "booting entry 5 (interactive shell) in QEMU (BIOS)"
 ECHOS_ISO="$ISO" ECHOS_SERIAL="file:$LOG" ECHOS_DISPLAY=none \
     ECHOS_MONITOR="unix:$SOCKET,server,nowait" \
-    setsid timeout -k 2 420 scripts/run-qemu.sh bios >/dev/null 2>&1 &
+    setsid timeout -k 2 700 scripts/run-qemu.sh bios >/dev/null 2>&1 &
 qemu_pid=$!
 
 waited=0
-while [ "$waited" -lt 180 ]; do
+# The boot self-tests run before the shell entry and take well over 90 s of
+# wall time under TCG, so this wait covers the whole self-test run and startup.
+while [ "$waited" -lt 660 ]; do
     if [ -f "$LOG" ] && grep -q "echos:/> " "$LOG" 2>/dev/null; then
         break
     fi

@@ -41,13 +41,20 @@ int main(int argc, char **argv, char **envp) {
     {
         int pid = fork();
         if (pid == 0) {
+            /*
+             * Clear the counter first. The parent sends SIGUSR1 as soon as fork
+             * returns, so the signal can be delivered at the boundary of any
+             * later syscall -- including getsid() or signal() below. Resetting
+             * after them discarded the delivery that had already happened and
+             * made this check fail with a real kernel that was behaving.
+             */
+            hits = 0;
             if (getsid(0) != sid) {
                 return 21;
             }
             if (signal(SIGUSR1, handler) == SIG_ERR) {
                 return 22;
             }
-            hits = 0;
             for (int i = 0; i < 60; i++) {
                 sleep_ticks(1);
                 if (hits != 0) {

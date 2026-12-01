@@ -94,8 +94,6 @@ bool signal_default_stops(int signum) {
  * job-control design needs and nothing more:
  *
  *   - a process may always signal itself;
- *   - a parent may signal its own child (that is what a shell does to its
- *     jobs);
  *   - any two processes in the same session may signal each other, because a
  *     session is the unit a terminal and its jobs share;
  *   - the kernel (sender == NULL) may signal anything: terminal characters and
@@ -103,6 +101,14 @@ bool signal_default_stops(int signum) {
  *
  * Everything else is -EPERM. A process therefore cannot reach into another
  * session, which is what stops one terminal's shell from disturbing another's.
+ *
+ * Being the target's parent is deliberately *not* enough on its own. An earlier
+ * version allowed it, so a child that called setsid() could still be signalled
+ * by the parent that started it -- which defeats the point of the session
+ * boundary entirely, and made SIGTEST's cross-session case fail. A shell still
+ * reaches its jobs because they are in the shell's session, not because they
+ * are its children; this file has no user IDs, so a same-session check is the
+ * only isolation the system actually has.
  */
 static bool may_signal(const struct process *sender,
                        const struct process *target) {
@@ -110,10 +116,6 @@ static bool may_signal(const struct process *sender,
         return true;
     }
     if (sender == target) {
-        return true;
-    }
-    if (target->parent != PROCESS_NO_PARENT &&
-        &processes[target->parent] == sender) {
         return true;
     }
     if (sender->sid != 0 && sender->sid == target->sid) {

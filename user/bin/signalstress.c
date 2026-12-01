@@ -18,9 +18,23 @@
 
 static volatile int hits;
 
+/*
+ * Every handler run writes one byte to this pipe, so the parent can send the
+ * next signal only after the previous one has actually been delivered. Without
+ * the acknowledgement the parent's fifty kill() calls collapse into a single
+ * pending bit -- which is correct POSIX behaviour for a non-realtime signal,
+ * and is asserted a few lines below -- so "fifty signals" could never mean
+ * fifty deliveries.
+ */
+static int ack_fd = -1;
+
 static void handler(int signum) {
     (void)signum;
     hits++;
+    if (ack_fd >= 0) {
+        char byte = 'x';
+        (void)write(ack_fd, &byte, 1);
+    }
 }
 
 int main(int argc, char **argv, char **envp) {
@@ -62,8 +76,12 @@ int main(int argc, char **argv, char **envp) {
         test_int(sigprocmask(ECHOS_SIG_SETMASK, &old, NULL), 0, "restore mask");
     }
 
-    /* 3. Many children, each signalled repeatedly. */
+    /* 3. Many children, each signalled fifty times with an acknowledgement. */
     {
+        int ack[2];
+        test_int(pipe(ack), 0, "create the acknowledgement pipe");
+        ack_fd = ack[1];
+
         int pids[12];
         int forked = 0;
         for (int i = 0; i < 12; i++) {
@@ -90,11 +108,29 @@ int main(int argc, char **argv, char **envp) {
         }
         test_int(forked, 12, "twelve children forked");
 
+        /* The parent has no handler of its own to acknowledge through. */
+        ack_fd = -1;
+        close(ack[1]);
+
+        int delivered = 0;
         for (int i = 0; i < forked; i++) {
             for (int k = 0; k < 50; k++) {
-                kill(pids[i], SIGUSR1);
+                if (kill(pids[i], SIGUSR1) != 0) {
+                    break;
+                }
+                char byte = 0;
+                ssize_t got;
+                do {
+                    got = read(ack[0], &byte, 1);
+                } while (got < 0 && errno == ECHOS_EINTR);
+                if (got == 1) {
+                    delivered++;
+                }
             }
         }
+        close(ack[0]);
+        test_int(delivered, forked * 50,
+                 "all 600 signals were delivered and acknowledged");
 
         int correct = 0;
         for (int i = 0; i < forked; i++) {
