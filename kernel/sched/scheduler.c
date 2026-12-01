@@ -661,6 +661,54 @@ uint64_t scheduler_wake_one(uint64_t channel) {
     return woken;
 }
 
+/*
+ * Wake a thread that is blocked on purpose, as if its wait had ended. Used by
+ * signal generation: a process parked in read()/wait()/sleep() has to return
+ * to a boundary before it can take a signal, and only waking it gets it there.
+ *
+ * A thread that is not blocked is left alone -- a running or ready thread will
+ * reach a boundary by itself, and touching it here would corrupt the queue.
+ */
+bool scheduler_interrupt_thread(struct thread *thread) {
+    if (thread == NULL) {
+        return false;
+    }
+
+    uint64_t flags = irq_save_disable();
+    bool woken = false;
+
+    if (thread->state == THREAD_BLOCKED) {
+        struct thread **link = &wait_list;
+        while (*link != NULL) {
+            if (*link == thread) {
+                *link = thread->wait_next;
+                thread->wait_next = NULL;
+                thread->wait_channel = 0;
+                if (wait_count != 0) {
+                    wait_count--;
+                }
+                break;
+            }
+            link = &(*link)->wait_next;
+        }
+        struct thread **sleeper = &sleep_list;
+        while (*sleeper != NULL) {
+            if (*sleeper == thread) {
+                *sleeper = thread->sleep_next;
+                thread->sleep_next = NULL;
+                break;
+            }
+            sleeper = &(*sleeper)->sleep_next;
+        }
+        ready_append(thread);
+        resched_pending = true;
+        woken = true;
+    }
+
+    irq_restore(flags);
+    return woken;
+}
+
 uint64_t scheduler_blocked_count(void) {
     uint64_t flags = irq_save_disable();
     uint64_t count = wait_count;

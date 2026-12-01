@@ -22,6 +22,7 @@
 #include <echos/syscall.h>
 #include <echos/thread.h>
 #include <echos/process.h>
+#include <echos/signal.h>
 
 #define IDT_PRESENT         0x80
 #define IDT_GATE_INTERRUPT  0x0E
@@ -173,6 +174,9 @@ static void handle_exception(struct interrupt_frame *frame) {
         struct thread *faulting = thread_current();
         if (faulting != NULL && faulting->owner != NULL &&
             process_handle_fault(faulting->owner, frame->error, cr2)) {
+            /* The interrupted instruction is retried; a signal recorded in the
+             * meantime is taken before it resumes ring 3. */
+            signal_deliver_pending(frame);
             return;
         }
     }
@@ -260,6 +264,16 @@ void interrupt_dispatch(struct interrupt_frame *frame) {
          */
         if (irq == 0) {
             scheduler_preempt();
+            /*
+             * A timer tick is the only interrupt a busy ring-3 thread takes, so
+             * this is where a signal sent to it is finally delivered. If the
+             * switch above moved the CPU to another thread and back again, this
+             * frame is still the interrupted context of the thread that is now
+             * running, which is exactly what delivery needs.
+             */
+            if ((frame->cs & 3) != 0) {
+                signal_deliver_pending(frame);
+            }
         }
         return;
     }

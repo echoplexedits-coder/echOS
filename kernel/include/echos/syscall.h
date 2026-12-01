@@ -32,6 +32,29 @@ void syscall_init(void);
 /* Called by the interrupt dispatcher for vector 0x80. */
 void syscall_dispatch(struct interrupt_frame *frame);
 
+struct process;
+
+/*
+ * Validated copies into and out of a user address space. Both resolve a
+ * copy-on-write or lazy page on the calling process's behalf first (the way a
+ * user-mode store would), then copy through whatever CR3 holds. A short or
+ * unmapped range is refused, never partly written by the kernel's choice.
+ *
+ * They are public because signal delivery builds its frame with them: the
+ * handler stack is ordinary user memory and must obey the same rules as any
+ * other kernel write into a process.
+ */
+bool echos_copy_to_user(uint64_t space, uint64_t address, const void *data,
+                        uint64_t length);
+bool echos_copy_from_user(uint64_t space, uint64_t address, void *data,
+                          uint64_t length);
+
+/*
+ * SYS_SIGRETURN: restore the user context in `frame` from the signal frame at
+ * frame->rdi. Defined in kernel/proc/signal.c.
+ */
+int64_t signal_return(struct process *process, struct interrupt_frame *frame);
+
 /* Counters reported by the boot test. */
 uint64_t syscall_count(void);
 uint64_t syscall_write_count(void);

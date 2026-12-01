@@ -23,14 +23,19 @@
  * Life cycle (see process_set_state() for the exact legal edges):
  *
  *   CREATED --start--> READY --scheduled--> RUNNING
- *                                        |  ^
- *                         block (wait,  |  | wake
- *                         sleep, pipe,  v  |
- *                         console)    BLOCKED
- *                                        |
+ *                                        |  ^    |
+ *                         block (wait,  |  |    | stop (SIGSTOP/SIGTSTP/
+ *                         sleep, pipe,  v  |    | SIGTTIN/SIGTTOU)
+ *                         console)    BLOCKED  v
+ *                                        |   STOPPED --SIGCONT--> RUNNING
  *                         exit or fault  |
- *                                        v
+ *                         or a fatal     |
+ *                         signal         v
  *                                     ZOMBIE --collected--> REAPED
+ *
+ * A stopped process is not finished: it keeps its pid, space, descriptors and
+ * kernel stack, and its thread is parked on the slot's own signal channel until
+ * SIGCONT (or a fatal signal, which lets it die from that boundary).
  *
  * Kernel-created processes (the boot demos) have no parent: their ZOMBIE step
  * is skipped and reaping releases the slot immediately, exactly as in
@@ -65,9 +70,18 @@ enum process_state {
     PROCESS_BLOCKED,     /* waiting for a child, a pipe or console input   */
     PROCESS_ZOMBIE,      /* exited, resources freed, status not collected  */
     PROCESS_REAPED,      /* slot free (only state used by a free slot)     */
+    /*
+     * Milestone 18: stopped by a job-control signal (SIGSTOP, SIGTSTP,
+     * SIGTTIN, SIGTTOU). The thread is parked on the slot's signal channel,
+     * keeps its address space and descriptors, and resumes as RUNNING when
+     * SIGCONT arrives. A stopped process is *not* finished and has no exit
+     * status yet.
+     */
+    PROCESS_STOPPED = 6,
 };
 
 struct process;
+struct thread;
 
 /* Everything a fork needs from the caller's interrupt frame. */
 struct user_regs {
@@ -149,13 +163,19 @@ bool process_exec(struct process *process, const char *path,
                   enum process_error *error, enum elf_status *elf);
 
 /*
- * Wait for one of `parent`'s children to become a zombie. `want_pid` < 0 waits
- * for any child. Blocks on the scheduler's wait list; never busy-waits.
- * Returns the collected child's pid with its status in `*status`, or a
- * negative -errno (-ECHILD when there is no such child).
+ * Wait for one of `parent`'s children to change state. `want_pid` > 0 names a
+ * child; `want_pid` == -1 any child; `want_pid` < -1 any child in process
+ * group -want_pid. Blocks on the scheduler's wait list; never busy-waits.
+ *
+ * `options` is ECHOS_WNOHANG (return 0 instead of blocking when nothing has
+ * changed), ECHOS_WUNTRACED (also report a child that stopped) and
+ * ECHOS_WCONTINUED (also report one that continued). Returns the child's pid
+ * with the status encoding from <echos/abi.h> in `*status`, or a negative
+ * -errno (-ECHILD when there is no such child, -EINTR when a deliverable
+ * signal interrupted the wait).
  */
 int64_t process_wait(struct process *parent, int64_t want_pid,
-                     uint64_t *status);
+                     uint32_t options, uint64_t *status);
 
 /* Exit-status helpers for the shell's "status 0x..." line. */
 const char *process_state_name(enum process_state state);
@@ -279,11 +299,76 @@ uint32_t process_pgid(const struct process *process);
 /*
  * setpgid(pid, pgid): move `pid` (0 meaning the caller, which may also name a
  * direct child) into group `pgid` (0 meaning the target's own pid). The target
- * group must already exist: a group is the set of live processes carrying that
- * id, so creating one out of thin air would create a group nobody can signal.
+ * group must already exist in the target's own session: a group is the set of
+ * live processes carrying that id, so creating one out of thin air would
+ * create a group nobody can signal and nobody can own.
  * Returns 0 or a negative -errno (ESRCH, EPERM, EINVAL).
  */
 int64_t process_setpgid(struct process *caller, int64_t pid, int64_t pgid);
+
+/* The process's session id (also its pid until it calls setsid()). */
+uint32_t process_sid(const struct process *process);
+
+/*
+ * setsid(): make the caller a session leader with no controlling terminal.
+ * Its group becomes its own pid. Refused with -EPERM when the caller already
+ * leads a process group *and* is not already alone in it; that is the POSIX
+ * rule that stops a process from silently detaching a live group. Returns the
+ * new session id or -errno.
+ */
+int64_t process_setsid(struct process *process);
+
+/* getsid(pid): the session of `pid` (0 means the caller), or -errno. */
+int64_t process_getsid(struct process *caller, int64_t pid);
+
+/*
+ * Live process with this pid, or NULL. Never returns a reaped slot; a zombie
+ * is still returned because it still exists as a status to be collected.
+ */
+struct process *process_find(uint32_t pid);
+
+/* The next live process after index `from` (0 to start), for group scans. */
+struct process *process_next_live(uint32_t from, uint32_t *next_index);
+
+/* The kernel thread executing for `process`, or NULL when it has none. */
+struct thread *process_thread(const struct process *process);
+
+/*
+ * The signal-facing transitions, called only from kernel/proc/signal.c at a
+ * return-to-user boundary.
+ *
+ * process_stop() parks the calling thread (it must be the process's own
+ * thread), records the stopping signal and tells the parent. It returns when
+ * SIGCONT resumes the process. process_continue() is the other side and is
+ * safe to call from any context: it is what SIGCONT's default action does, and
+ * what an orphaned stopped child gets when its parent goes away.
+ */
+void process_stop(struct process *process, int signum);
+void process_continue(struct process *process);
+
+/* Record that `process` was terminated by `signum` (exit status + counters). */
+void process_note_signal(struct process *process, int signum);
+
+/* Has the process a stop it has not yet reported to its parent? */
+bool process_stop_unreported(const struct process *process);
+bool process_continue_unreported(const struct process *process);
+
+/* Signal state accessors used by the delivery path and the syscall layer. */
+uint32_t process_pending(const struct process *process);
+void process_set_pending(struct process *process, uint32_t set);
+void process_add_pending(struct process *process, int signum);
+uint32_t process_signal_blocked(const struct process *process);
+void process_set_signal_blocked(struct process *process, uint32_t set);
+uint64_t process_signal_handler(const struct process *process, int signum);
+bool process_signal_handler_set(struct process *process, int signum,
+                                uint64_t handler, uint64_t mask);
+uint64_t process_signal_handler_mask(const struct process *process,
+                                    int signum);
+uint64_t process_signal_restorer(const struct process *process);
+void process_set_signal_restorer(struct process *process, uint64_t restorer);
+
+/* Signals delivered to a live process since boot (diagnostics). */
+uint64_t process_signals_delivered(void);
 
 /* Scheduling priority of the process's thread (THREAD_PRIORITY_DEFAULT
  * before it starts). */

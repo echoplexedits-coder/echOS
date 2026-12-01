@@ -12,6 +12,7 @@
 
 #include <echos/pipe.h>
 #include <echos/process.h>
+#include <echos/signal.h>
 #include <echos/scheduler.h>
 #include <echos/irq.h>
 #include <echos/abi.h>
@@ -167,6 +168,15 @@ int64_t pipe_read(struct pipe *pipe, void *buffer, uint64_t length) {
             irq_restore(flags);
             return -ECHOS_EAGAIN;
         }
+        /*
+         * A deliverable signal ends the wait before any byte was read, so the
+         * caller can return -EINTR to a boundary where the signal is taken.
+         * Nothing has been consumed, so repeating the read is safe.
+         */
+        if (signal_interrupts_syscall(process)) {
+            irq_restore(flags);
+            return -ECHOS_EINTR;
+        }
 
         pipe_wait(pipe, process);
         irq_restore(flags);
@@ -211,6 +221,10 @@ int64_t pipe_write(struct pipe *pipe, const void *buffer, uint64_t length) {
         if (process == NULL) {
             irq_restore(flags);
             return -ECHOS_EAGAIN;
+        }
+        if (signal_interrupts_syscall(process)) {
+            irq_restore(flags);
+            return -ECHOS_EINTR;
         }
 
         pipe_wait(pipe, process);

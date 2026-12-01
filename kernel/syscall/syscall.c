@@ -32,6 +32,9 @@
 #include <echos/clock.h>
 #include <echos/console.h>
 #include <echos/pipe.h>
+#include <echos/signal.h>
+#include <echos/tty.h>
+#include <echos/irq.h>
 #include <echos/kprintf.h>
 #include <echos/panic.h>
 #include <echos/abi.h>
@@ -72,6 +75,10 @@ static bool user_prepare_write(uint64_t space, uint64_t address,
                                uint64_t length);
 static bool user_prepare_read(uint64_t space, uint64_t address,
                               uint64_t length);
+static bool copy_to_user(uint64_t space, uint64_t address, const void *data,
+                         uint64_t length);
+static bool copy_from_user(uint64_t space, uint64_t address, void *data,
+                           uint64_t length);
 
 static bool user_range(uint64_t space, uint64_t address, uint64_t length) {
     if (address == 0 || length == 0) {
@@ -400,6 +407,16 @@ static bool user_prepare_read(uint64_t space, uint64_t address,
     return true;
 }
 
+bool echos_copy_to_user(uint64_t space, uint64_t address, const void *data,
+                        uint64_t length) {
+    return copy_to_user(space, address, data, length);
+}
+
+bool echos_copy_from_user(uint64_t space, uint64_t address, void *data,
+                          uint64_t length) {
+    return copy_from_user(space, address, data, length);
+}
+
 static bool copy_to_user(uint64_t space, uint64_t address, const void *data,
                          uint64_t length) {
     if (!user_prepare_write(space, address, length)) {
@@ -540,13 +557,16 @@ static int64_t sys_exec(uint64_t space, struct process *process, uint64_t path,
 }
 
 static int64_t sys_wait(uint64_t space, struct process *process, int64_t pid,
-                        uint64_t status_ptr) {
+                        uint64_t status_ptr, uint64_t options) {
     if (status_ptr != 0 && !user_range(space, status_ptr, sizeof(uint64_t))) {
         return -ECHOS_EFAULT;
     }
+    if (options > UINT32_MAX) {
+        return -ECHOS_EINVAL;
+    }
 
     uint64_t status = 0;
-    int64_t collected = process_wait(process, pid, &status);
+    int64_t collected = process_wait(process, pid, (uint32_t)options, &status);
     if (collected < 0) {
         return collected;
     }
@@ -857,6 +877,14 @@ static int64_t sys_nanosleep(uint64_t space, struct process *process,
         process_mark_blocked(process);
         thread_sleep_ticks(ticks);
         process_mark_running(process);
+        /*
+         * A signal wakes the sleeper early, so the sleep is only complete when
+         * nothing deliverable arrived. Reporting -EINTR is honest: the caller
+         * did not get the interval it asked for, and nothing else was lost.
+         */
+        if (signal_interrupts_syscall(process)) {
+            return -ECHOS_EINTR;
+        }
     }
     return 0;
 }
@@ -966,6 +994,226 @@ static int64_t sys_stat(uint64_t space, uint64_t path_ptr,
         return -ECHOS_EFAULT;
     }
     return 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Milestone 18: signals, sessions and the terminal                          */
+/* ------------------------------------------------------------------------- */
+
+static int64_t sys_kill(struct process *process, uint64_t pid,
+                        uint64_t signum) {
+    return signal_send(process, (int64_t)pid, (int64_t)signum);
+}
+
+/*
+ * sigaction(). Only the dispositions this kernel has are accepted, and a real
+ * handler must come with a restorer that is mapped in the caller's own
+ * program window: a handler the kernel could enter but never leave is refused
+ * here rather than discovered at delivery time.
+ */
+static int64_t sys_sigaction(uint64_t space, struct process *process,
+                             uint64_t signum, uint64_t act_ptr,
+                             uint64_t old_ptr) {
+    if (!signal_valid((int64_t)signum)) {
+        return -ECHOS_EINVAL;
+    }
+    if ((ECHOS_SIG_UNTRAPPABLE & (1u << ((uint32_t)signum - 1))) != 0) {
+        return -ECHOS_EINVAL; /* SIGKILL and SIGSTOP have no settable action */
+    }
+    if (old_ptr != 0 &&
+        !user_range(space, old_ptr, sizeof(struct echos_sigaction))) {
+        return -ECHOS_EFAULT;
+    }
+
+    if (act_ptr != 0) {
+        struct echos_sigaction act;
+        if (!copy_from_user(space, act_ptr, &act, sizeof(act))) {
+            return -ECHOS_EFAULT;
+        }
+        if (act.flags != 0) {
+            return -ECHOS_EINVAL;
+        }
+        if (act.mask > UINT32_MAX) {
+            return -ECHOS_EINVAL;
+        }
+        if (act.handler > ECHOS_SIG_IGN) {
+            if (!signal_handler_address_ok(process, act.handler)) {
+                return -ECHOS_EFAULT;
+            }
+            if (act.restorer == 0 ||
+                !signal_handler_address_ok(process, act.restorer)) {
+                return -ECHOS_EFAULT;
+            }
+            process_set_signal_restorer(process, act.restorer);
+        }
+        if (!process_signal_handler_set(process, (int)signum, act.handler,
+                                        act.mask)) {
+            return -ECHOS_EINVAL;
+        }
+    }
+
+    if (old_ptr != 0) {
+        struct echos_sigaction old;
+        old.handler = process_signal_handler(process, (int)signum);
+        old.restorer = process_signal_restorer(process);
+        old.mask = process_signal_handler_mask(process, (int)signum);
+        old.flags = 0;
+        if (!copy_to_user(space, old_ptr, &old, sizeof(old))) {
+            return -ECHOS_EFAULT;
+        }
+    }
+    return 0;
+}
+
+static int64_t sys_sigprocmask(uint64_t space, struct process *process,
+                               uint64_t how, uint64_t set_ptr,
+                               uint64_t old_ptr) {
+    if (old_ptr != 0 && !user_range(space, old_ptr, sizeof(uint64_t))) {
+        return -ECHOS_EFAULT;
+    }
+    uint32_t previous = process_signal_blocked(process);
+
+    if (set_ptr != 0) {
+        if (how > ECHOS_SIG_SETMASK) {
+            return -ECHOS_EINVAL;
+        }
+        uint64_t raw = 0;
+        if (!copy_from_user(space, set_ptr, &raw, sizeof(raw))) {
+            return -ECHOS_EFAULT;
+        }
+        if ((raw & ~(uint64_t)ECHOS_SIG_FULL_MASK) != 0) {
+            return -ECHOS_EINVAL;
+        }
+        uint32_t set = (uint32_t)raw;
+        uint32_t result = previous;
+        if (how == ECHOS_SIG_BLOCK) {
+            result = previous | set;
+        } else if (how == ECHOS_SIG_UNBLOCK) {
+            result = previous & ~set;
+        } else {
+            result = set;
+        }
+        /* SIGKILL/SIGSTOP are stripped by the setter, never by the caller. */
+        process_set_signal_blocked(process, result);
+    }
+
+    if (old_ptr != 0) {
+        uint64_t out = (uint64_t)previous;
+        if (!copy_to_user(space, old_ptr, &out, sizeof(out))) {
+            return -ECHOS_EFAULT;
+        }
+    }
+    return 0;
+}
+
+static int64_t sys_sigpending(uint64_t space, struct process *process,
+                              uint64_t out_ptr) {
+    if (!user_range(space, out_ptr, sizeof(uint64_t))) {
+        return -ECHOS_EFAULT;
+    }
+    uint64_t pending = (uint64_t)process_pending(process);
+    if (!copy_to_user(space, out_ptr, &pending, sizeof(pending))) {
+        return -ECHOS_EFAULT;
+    }
+    return 0;
+}
+
+/*
+ * sigsuspend(): install `mask`, wait for a signal that would do something, and
+ * restore the previous mask. It always reports -EINTR: the contract is that a
+ * signal handler ran (or the process stopped), not that a value was produced.
+ */
+static int64_t sys_sigsuspend(uint64_t space, struct process *process,
+                              uint64_t mask_ptr) {
+    if (!user_range(space, mask_ptr, sizeof(uint64_t))) {
+        return -ECHOS_EFAULT;
+    }
+    uint64_t raw = 0;
+    if (!copy_from_user(space, mask_ptr, &raw, sizeof(raw))) {
+        return -ECHOS_EFAULT;
+    }
+    if ((raw & ~(uint64_t)ECHOS_SIG_FULL_MASK) != 0) {
+        return -ECHOS_EINVAL;
+    }
+
+    uint32_t saved = process_signal_blocked(process);
+    process_set_signal_blocked(process, (uint32_t)raw);
+
+    /*
+     * The syscall gate runs with interrupts disabled, so the check-and-block
+     * below cannot miss a generation: a signal that arrives while this thread
+     * idles inside scheduler_block() wakes it through the channel. Nothing is
+     * ever waited on that could not arrive, because only a signal, a kill or a
+     * stop can end this wait.
+     */
+    uint64_t flags = irq_save_disable();
+    while (!signal_interrupts_syscall(process)) {
+        if (process_space(process) == 0) {
+            break; /* the process is being torn down underneath us */
+        }
+        process_mark_blocked(process);
+        scheduler_block((uint64_t)(uintptr_t)process);
+        process_mark_running(process);
+    }
+    irq_restore(flags);
+
+    process_set_signal_blocked(process, saved);
+    return -ECHOS_EINTR;
+}
+
+static int64_t sys_tcgetattr(uint64_t space, uint64_t fd, uint64_t out_ptr) {
+    if (fd != ECHOS_FD_STDIN && fd != ECHOS_FD_STDOUT &&
+        fd != ECHOS_FD_STDERR) {
+        return -ECHOS_ENOTTY;
+    }
+    if (!user_range(space, out_ptr, sizeof(struct echos_termios))) {
+        return -ECHOS_EFAULT;
+    }
+    struct echos_termios settings;
+    tty_get_termios(tty_console(), &settings);
+    if (!copy_to_user(space, out_ptr, &settings, sizeof(settings))) {
+        return -ECHOS_EFAULT;
+    }
+    return 0;
+}
+
+static int64_t sys_tcsetattr(uint64_t space, uint64_t fd, uint64_t action,
+                             uint64_t settings_ptr) {
+    if (fd != ECHOS_FD_STDIN && fd != ECHOS_FD_STDOUT &&
+        fd != ECHOS_FD_STDERR) {
+        return -ECHOS_ENOTTY;
+    }
+    if (!user_range(space, settings_ptr, sizeof(struct echos_termios))) {
+        return -ECHOS_EFAULT;
+    }
+    struct echos_termios settings;
+    if (!copy_from_user(space, settings_ptr, &settings, sizeof(settings))) {
+        return -ECHOS_EFAULT;
+    }
+    if (action > UINT32_MAX) {
+        return -ECHOS_EINVAL;
+    }
+    return tty_set_termios(tty_console(), (uint32_t)action, &settings);
+}
+
+static int64_t sys_tcgetpgrp(uint64_t fd) {
+    if (fd != ECHOS_FD_STDIN && fd != ECHOS_FD_STDOUT &&
+        fd != ECHOS_FD_STDERR) {
+        return -ECHOS_ENOTTY;
+    }
+    return (int64_t)tty_foreground_pgrp(tty_console());
+}
+
+static int64_t sys_tcsetpgrp(struct process *process, uint64_t fd,
+                             uint64_t pgid) {
+    if (fd != ECHOS_FD_STDIN && fd != ECHOS_FD_STDOUT &&
+        fd != ECHOS_FD_STDERR) {
+        return -ECHOS_ENOTTY;
+    }
+    if (pgid == 0 || pgid > UINT32_MAX) {
+        return -ECHOS_EINVAL;
+    }
+    return tty_set_foreground(tty_console(), process, (uint32_t)pgid);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1115,7 +1363,8 @@ void syscall_dispatch(struct interrupt_frame *frame) {
             break;
 
         case SYS_WAIT:
-            result = sys_wait(space, process, (int64_t)frame->rdi, frame->rsi);
+            result = sys_wait(space, process, (int64_t)frame->rdi, frame->rsi,
+                              frame->rdx);
             if (result < 0) {
                 syscall_rejects++;
             }
@@ -1129,12 +1378,15 @@ void syscall_dispatch(struct interrupt_frame *frame) {
                 break;
             }
             syscall_sleeps++;
+            result = 0;
             if (ticks != 0) {
                 process_mark_blocked(process);
                 thread_sleep_ticks(ticks);
                 process_mark_running(process);
+                if (signal_interrupts_syscall(process)) {
+                    result = -ECHOS_EINTR;
+                }
             }
-            result = 0;
             break;
         }
 
@@ -1284,6 +1536,97 @@ void syscall_dispatch(struct interrupt_frame *frame) {
             result = vfs_sync_all();
             break;
 
+        /* ---- Milestone 18: signals, sessions and the terminal ---------- */
+
+        case SYS_KILL:
+            result = sys_kill(process, frame->rdi, frame->rsi);
+            if (result < 0) {
+                syscall_rejects++;
+            }
+            break;
+
+        case SYS_SIGACTION:
+            result = sys_sigaction(space, process, frame->rdi, frame->rsi,
+                                   frame->rdx);
+            if (result < 0) {
+                syscall_rejects++;
+            }
+            break;
+
+        case SYS_SIGPROCMASK:
+            result = sys_sigprocmask(space, process, frame->rdi, frame->rsi,
+                                     frame->rdx);
+            if (result < 0) {
+                syscall_rejects++;
+            }
+            break;
+
+        case SYS_SIGPENDING:
+            result = sys_sigpending(space, process, frame->rdi);
+            if (result < 0) {
+                syscall_rejects++;
+            }
+            break;
+
+        case SYS_SIGSUSPEND:
+            result = sys_sigsuspend(space, process, frame->rdi);
+            break;
+
+        case SYS_SIGRETURN:
+            /*
+             * On success the frame has been rewritten to the restored user
+             * context, including rax; writing `result` into rax afterwards
+             * would destroy it, which is why this case returns directly.
+             */
+            result = signal_return(process, frame);
+            if (result == 0) {
+                return;
+            }
+            syscall_rejects++;
+            break;
+
+        case SYS_SETSID:
+            result = process_setsid(process);
+            if (result < 0) {
+                syscall_rejects++;
+            }
+            break;
+
+        case SYS_GETSID:
+            result = process_getsid(process, (int64_t)frame->rdi);
+            if (result < 0) {
+                syscall_rejects++;
+            }
+            break;
+
+        case SYS_TCGETATTR:
+            result = sys_tcgetattr(space, frame->rdi, frame->rsi);
+            if (result < 0) {
+                syscall_rejects++;
+            }
+            break;
+
+        case SYS_TCSETATTR:
+            result = sys_tcsetattr(space, frame->rdi, frame->rsi, frame->rdx);
+            if (result < 0) {
+                syscall_rejects++;
+            }
+            break;
+
+        case SYS_TCGETPGRP:
+            result = sys_tcgetpgrp(frame->rdi);
+            if (result < 0) {
+                syscall_rejects++;
+            }
+            break;
+
+        case SYS_TCSETPGRP:
+            result = sys_tcsetpgrp(process, frame->rdi, frame->rsi);
+            if (result < 0) {
+                syscall_rejects++;
+            }
+            break;
+
         default:
             syscall_rejects++;
             kprintf("Syscall     : thread \"%s\" called unknown syscall %llu\n",
@@ -1293,6 +1636,15 @@ void syscall_dispatch(struct interrupt_frame *frame) {
     }
 
     frame->rax = (uint64_t)result;
+
+    /*
+     * The syscall boundary is where a pending signal is taken. It happens after
+     * rax is written because the saved context must contain the result the
+     * interrupted call produced; a handler that returns finds it there.
+     * signal_deliver_pending() may stop this process (it returns when
+     * continued) or kill it (it never returns).
+     */
+    signal_deliver_pending(frame);
 }
 
 /* ------------------------------------------------------------------------- */

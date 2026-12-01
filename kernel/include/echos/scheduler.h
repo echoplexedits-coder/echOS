@@ -89,6 +89,14 @@ uint64_t scheduler_wake_one(uint64_t channel);
 /* Threads blocked on a wait channel right now. */
 uint64_t scheduler_blocked_count(void);
 
+/*
+ * Move a blocked thread back onto the ready queue without satisfying the
+ * condition it was waiting for. Signal generation uses it so a process blocked
+ * in read()/wait()/sleep() reaches the syscall boundary the signal is taken at.
+ * Returns true when the thread was blocked and is now ready.
+ */
+bool scheduler_interrupt_thread(struct thread *thread);
+
 /* Free the stacks of finished threads. Returns the total reaped so far. */
 uint64_t scheduler_reap_all(void);
 

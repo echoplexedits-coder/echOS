@@ -50,6 +50,8 @@
 #include <echos/types.h>
 #include <echos/panic.h>
 #include <echos/kprintf.h>
+#include <echos/signal.h>
+#include "process_internal.h"
 
 #define PAGE VMM_PAGE_SIZE
 
@@ -74,48 +76,8 @@ static const char *const default_environment[] = {
 #define DEFAULT_ENVIRONMENT_COUNT \
     ((uint32_t)(sizeof(default_environment) / sizeof(default_environment[0])))
 
-struct process {
-    uint32_t pid;        /* 0 means the slot has never been used       */
-    uint32_t parent;     /* slot index, or PROCESS_NO_PARENT           */
-    uint32_t children;   /* bitmask over slot indices                  */
-    enum process_state state;
-    bool started;
-    char name[PROCESS_NAME_MAX];
-    uint64_t space;
-    uint64_t entry;       /* ELF entry point, verified mapped at creation */
-    uint64_t initial_rsp; /* user stack pointer, verified mapped          */
-    uint64_t start_tick;
-    uint64_t exit_status;
-    uint64_t fault_vector;
-    uint32_t pgid;   /* process group: its pid until it is moved  */
-    uint32_t sid;    /* session id: also its pid at creation      */
-    int priority;    /* scheduling class handed to its thread     */
-    struct thread *thread;
-    struct fd_table fds;
-    /*
-     * Set for a fork() child: its thread resumes the parent's user state
-     * instead of starting at `entry`. `fork_regs.rax` is 0 there.
-     */
-    bool forked;
-    struct user_regs fork_regs;
-    /*
-     * Anonymous mappings and the address the next mmap looks at first. The
-     * area list is metadata the page tables cannot provide: it distinguishes a
-     * lazy page that has not been touched yet from an address that was never
-     * valid, which is the difference between resolving a fault and killing the
-     * process.
-     */
-    struct vma_space vmas;
-    uint64_t mmap_hint;
-    /*
-     * Bounce buffer for SYS_READ/SYS_WRITE. Per process, not global: a pipe or
-     * console read may block, and while it is blocked another process must not
-     * be able to overwrite the bytes on their way to a user buffer.
-     */
-    uint8_t io_buffer[SYS_IO_MAX];
-};
-
-static struct process processes[PROCESS_MAX];
+/* The slot layout lives in process_internal.h, shared with signal.c. */
+struct process processes[PROCESS_MAX];
 static uint32_t next_pid = 1;
 static uint64_t process_created;
 static uint64_t process_killed;
@@ -438,7 +400,17 @@ static bool transition_allowed(enum process_state from,
                    to == PROCESS_REAPED;
         case PROCESS_BLOCKED:
             return to == PROCESS_READY || to == PROCESS_RUNNING ||
-                   to == PROCESS_REAPED;
+                   to == PROCESS_STOPPED || to == PROCESS_REAPED;
+        /*
+         * Milestone 18. A process stops from RUNNING (its own thread parks
+         * itself at a return-to-user boundary) or from BLOCKED (it was woken
+         * to take the stop), and it resumes as RUNNING because the parked
+         * thread picks up exactly where it stopped. A stopped process may be
+         * killed, so ZOMBIE/REAPED are legal too.
+         */
+        case PROCESS_STOPPED:
+            return to == PROCESS_RUNNING || to == PROCESS_READY ||
+                   to == PROCESS_ZOMBIE || to == PROCESS_REAPED;
         case PROCESS_ZOMBIE:
             return to == PROCESS_REAPED;
         case PROCESS_REAPED:
@@ -605,6 +577,23 @@ struct process *process_create(const struct process_spec *spec,
     process->pgid = process->pid;
     process->sid = process->pid;
     process->priority = THREAD_PRIORITY_DEFAULT;
+    /*
+     * A fresh program starts with the default dispositions, an empty mask and
+     * nothing pending. It inherits none of that from the kernel -- only fork()
+     * and exec() have an ancestor to inherit from.
+     */
+    process->sig_pending = 0;
+    process->sig_blocked = 0;
+    process->sig_restorer = 0;
+    process->stop_signal = 0;
+    process->stop_pending = false;
+    process->continue_pending = false;
+    process->sig_channel = (uint64_t)(uintptr_t)&process->sig_channel;
+    process->signals_delivered = 0;
+    for (uint32_t i = 0; i < ECHOS_NSIG; i++) {
+        process->sig_handler[i] = ECHOS_SIG_DFL;
+        process->sig_handler_mask[i] = 0;
+    }
     copy_string(process->name, spec->name, PROCESS_NAME_MAX);
     fd_table_init(&process->fds);
     process_created++;
@@ -650,6 +639,21 @@ static void release_slot(struct process *process) {
     process->started = false;
     process->forked = false;
     process->thread = NULL;
+    /*
+     * Signal state must not leak into the next user of this slot: a handler
+     * address from the dead image would be a wild jump in the new one.
+     */
+    process->sig_pending = 0;
+    process->sig_blocked = 0;
+    process->sig_restorer = 0;
+    process->stop_signal = 0;
+    process->stop_pending = false;
+    process->continue_pending = false;
+    process->signals_delivered = 0;
+    for (uint32_t i = 0; i < ECHOS_NSIG; i++) {
+        process->sig_handler[i] = ECHOS_SIG_DFL;
+        process->sig_handler_mask[i] = 0;
+    }
 }
 
 /*
@@ -669,6 +673,13 @@ static void reparent_children(struct process *process) {
         child->parent = PROCESS_NO_PARENT;
         if (child->state == PROCESS_ZOMBIE) {
             release_slot(child);
+        } else if (child->state == PROCESS_STOPPED) {
+            /*
+             * Nobody is left to send SIGCONT, so an orphaned stopped child
+             * would be stuck forever. Continuing it lets it run to completion
+             * and be released on exit (the documented orphan policy).
+             */
+            process_continue(child);
         }
     }
 }
@@ -843,6 +854,25 @@ int64_t process_fork(struct process *parent, const struct user_regs *regs) {
     child->priority = parent->priority;
 
     /*
+     * Signal inheritance, as POSIX specifies: dispositions survive fork (the
+     * handler address is valid in the copy of the image), the mask survives,
+     * and the pending set does not -- a signal generated for the parent is not
+     * a signal generated for the child.
+     */
+    child->sig_pending = 0;
+    child->sig_blocked = parent->sig_blocked;
+    child->sig_restorer = parent->sig_restorer;
+    child->stop_signal = 0;
+    child->stop_pending = false;
+    child->continue_pending = false;
+    child->sig_channel = (uint64_t)(uintptr_t)&child->sig_channel;
+    child->signals_delivered = 0;
+    for (uint32_t i = 0; i < ECHOS_NSIG; i++) {
+        child->sig_handler[i] = parent->sig_handler[i];
+        child->sig_handler_mask[i] = parent->sig_handler_mask[i];
+    }
+
+    /*
      * Descriptor inheritance: the child gets its own table, one independent
      * offset per file, and its own reference to each pipe end. Nothing is
      * shared that one side closing could break for the other.
@@ -929,54 +959,118 @@ fail:
     return false;
 }
 
+/*
+ * The wait options this kernel understands. Anything else is refused rather
+ * than ignored: a caller asking for an option that is not implemented would
+ * otherwise wait in a way it did not ask for.
+ */
+#define WAIT_OPTIONS_SUPPORTED \
+    ((uint32_t)(ECHOS_WNOHANG | ECHOS_WUNTRACED | ECHOS_WCONTINUED))
+
+/* Does `child` match the pid/pgid selector of this wait? */
+static bool wait_matches(const struct process *parent, uint32_t slot,
+                         const struct process *child, int64_t want_pid,
+                         uint32_t group) {
+    if ((parent->children & (1u << slot)) == 0) {
+        return false;
+    }
+    if (want_pid > 0) {
+        return child->pid == (uint32_t)want_pid;
+    }
+    if (group != 0) {
+        return child->pgid == group;
+    }
+    return true; /* want_pid == -1: any child */
+}
+
 int64_t process_wait(struct process *parent, int64_t want_pid,
-                     uint64_t *status) {
+                     uint32_t options, uint64_t *status) {
     if (parent == NULL || parent->pid == 0) {
         return -ECHOS_ECHILD;
     }
-    uint32_t index = slot_index(parent);
+    if ((options & ~WAIT_OPTIONS_SUPPORTED) != 0) {
+        return -ECHOS_EINVAL;
+    }
+    if (want_pid == 0) {
+        return -ECHOS_EINVAL; /* "my group" is not a waitpid selector here */
+    }
+    uint32_t group = (want_pid < -1) ? (uint32_t)(-want_pid) : 0;
 
     for (;;) {
         uint64_t flags = irq_save_disable();
+        bool matched = false;
 
         for (uint32_t i = 0; i < PROCESS_MAX; i++) {
-            if ((parent->children & (1u << i)) == 0) {
-                continue;
-            }
             struct process *child = &processes[i];
-            if (child->state != PROCESS_ZOMBIE) {
+            if (!wait_matches(parent, i, child, want_pid, group)) {
                 continue;
             }
-            if (want_pid >= 0 && child->pid != (uint32_t)want_pid) {
-                continue;
+            matched = true;
+
+            if (child->state == PROCESS_ZOMBIE) {
+                uint32_t pid = child->pid;
+                if (status != NULL) {
+                    *status = child->exit_status;
+                }
+                parent->children &= ~(1u << i);
+                release_slot(child);
+                irq_restore(flags);
+                return (int64_t)pid;
             }
-            uint32_t pid = child->pid;
-            if (status != NULL) {
-                *status = child->exit_status;
+
+            /*
+             * A stop or a continue is a state change, not an end: the child
+             * keeps its slot, its address space and its status, and the same
+             * transition is reported exactly once (the pending flag is cleared
+             * under the same lock that reports it).
+             */
+            if ((options & ECHOS_WUNTRACED) != 0 &&
+                child->state == PROCESS_STOPPED && child->stop_pending) {
+                uint32_t pid = child->pid;
+                child->stop_pending = false;
+                if (status != NULL) {
+                    *status = ECHOS_WSTATUS_STOPPED |
+                              (uint64_t)(child->stop_signal & 0xFF);
+                }
+                irq_restore(flags);
+                return (int64_t)pid;
             }
-            parent->children &= ~(1u << i);
-            release_slot(child);
-            irq_restore(flags);
-            return (int64_t)pid;
+            if ((options & ECHOS_WCONTINUED) != 0 && child->continue_pending) {
+                uint32_t pid = child->pid;
+                child->continue_pending = false;
+                if (status != NULL) {
+                    *status = ECHOS_WSTATUS_CONTINUED | (uint64_t)SIGCONT;
+                }
+                irq_restore(flags);
+                return (int64_t)pid;
+            }
         }
 
         /*
-         * Nothing collectable. Before blocking, prove the request can ever be
-         * satisfied: a pid that is not our child, or (for "any child") a
-         * process with no children at all, is a caller error, not a wait.
+         * Nothing to report. Before blocking, prove the request can ever be
+         * satisfied: a pid that is not our child, or a selector that matches
+         * no child at all, is a caller error, not a wait.
          */
-        if (want_pid >= 0) {
-            struct process *target = process_by_pid((uint32_t)want_pid);
-            if (target == NULL || target->parent != index) {
-                irq_restore(flags);
-                return -ECHOS_ECHILD;
-            }
-        } else if (parent->children == 0) {
+        if (!matched) {
             irq_restore(flags);
             return -ECHOS_ECHILD;
         }
+        if ((options & ECHOS_WNOHANG) != 0) {
+            irq_restore(flags);
+            return 0;
+        }
+        /*
+         * A delivered signal interrupts the wait. The signal itself is taken
+         * at the syscall boundary; returning -EINTR here is what makes that
+         * boundary reachable. Nothing was consumed, so the caller may simply
+         * wait again.
+         */
+        if (signal_interrupts_syscall(parent)) {
+            irq_restore(flags);
+            return -ECHOS_EINTR;
+        }
 
-        process_set_state(parent, PROCESS_BLOCKED);
+        process_mark_blocked(parent);
         /* The exit path wakes this exact address; interrupts are off, so no
          * wakeup can be lost between the check above and the block. */
         scheduler_block((uint64_t)(uintptr_t)parent);
@@ -1017,6 +1111,11 @@ void process_exit(struct process *process, uint64_t status) {
         return;
     }
     process->exit_status = status;
+    /* A process that exits is not stopped any more, and a stale stop report
+     * must not be handed to the parent alongside the exit status. */
+    process->stop_signal = 0;
+    process->stop_pending = false;
+    process->sig_pending = 0;
     /*
      * Children are adopted now, not at reap time: between the exit and the
      * reap the slot still exists, but its children must never wait for a
@@ -1031,6 +1130,9 @@ void process_note_fault(struct process *process, uint64_t vector) {
     }
     process->exit_status = PROCESS_STATUS_FAULTED;
     process->fault_vector = vector;
+    process->stop_signal = 0;
+    process->stop_pending = false;
+    process->sig_pending = 0;
     process_killed++;
     reparent_children(process);
 }
@@ -1061,6 +1163,7 @@ const char *process_state_name(enum process_state state) {
         case PROCESS_BLOCKED: return "blocked";
         case PROCESS_ZOMBIE: return "zombie";
         case PROCESS_REAPED: return "reaped";
+        case PROCESS_STOPPED: return "stopped";
     }
     return "?";
 }
@@ -1345,6 +1448,235 @@ uint32_t process_pgid(const struct process *process) {
     return (process != NULL) ? process->pgid : 0;
 }
 
+uint32_t process_sid(const struct process *process) {
+    return (process != NULL) ? process->sid : 0;
+}
+
+struct process *process_find(uint32_t pid) {
+    return process_by_pid(pid);
+}
+
+struct process *process_next_live(uint32_t from, uint32_t *next_index) {
+    for (uint32_t i = from; i < PROCESS_MAX; i++) {
+        if (processes[i].pid != 0 && processes[i].state != PROCESS_REAPED) {
+            if (next_index != NULL) {
+                *next_index = i + 1;
+            }
+            return &processes[i];
+        }
+    }
+    if (next_index != NULL) {
+        *next_index = PROCESS_MAX;
+    }
+    return NULL;
+}
+
+struct thread *process_thread(const struct process *process) {
+    return (process != NULL) ? process->thread : NULL;
+}
+
+/*
+ * setsid(). The rule is the POSIX one, stated in terms of what this kernel
+ * can actually check: a process that already leads a group (its pid equals its
+ * pgid) may only start a new session if it is alone in that group, because
+ * otherwise it would leave its members in a group whose leader is in another
+ * session -- a state every group scan here would then have to special-case.
+ */
+int64_t process_setsid(struct process *process) {
+    if (process == NULL || process->pid == 0) {
+        return -ECHOS_EINVAL;
+    }
+    if (process->pgid == process->pid) {
+        for (uint32_t i = 0; i < PROCESS_MAX; i++) {
+            if (i == slot_index(process)) {
+                continue;
+            }
+            struct process *other = &processes[i];
+            if (other->pid != 0 && other->state != PROCESS_REAPED &&
+                other->pgid == process->pgid) {
+                return -ECHOS_EPERM;
+            }
+        }
+    }
+    process->sid = process->pid;
+    process->pgid = process->pid;
+    return (int64_t)process->sid;
+}
+
+int64_t process_getsid(struct process *caller, int64_t pid) {
+    if (caller == NULL) {
+        return -ECHOS_EINVAL;
+    }
+    struct process *target = caller;
+    if (pid > 0 && (uint32_t)pid != caller->pid) {
+        target = process_by_pid((uint32_t)pid);
+        if (target == NULL) {
+            return -ECHOS_ESRCH;
+        }
+        /* The same session rule signal sending uses; see signal.c. */
+        if (target->sid != caller->sid) {
+            return -ECHOS_EPERM;
+        }
+    } else if (pid < 0) {
+        return -ECHOS_EINVAL;
+    }
+    return (int64_t)target->sid;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Signal-facing state (Milestone 18)                                       */
+/* ------------------------------------------------------------------------- */
+
+uint32_t process_pending(const struct process *process) {
+    return (process != NULL) ? process->sig_pending : 0;
+}
+
+void process_set_pending(struct process *process, uint32_t set) {
+    if (process != NULL) {
+        process->sig_pending = set;
+    }
+}
+
+void process_add_pending(struct process *process, int signum) {
+    if (process == NULL || signum <= 0 || signum >= ECHOS_NSIG) {
+        return;
+    }
+    process->sig_pending |= 1u << (signum - 1);
+}
+
+uint32_t process_signal_blocked(const struct process *process) {
+    return (process != NULL) ? process->sig_blocked : 0;
+}
+
+void process_set_signal_blocked(struct process *process, uint32_t set) {
+    if (process == NULL) {
+        return;
+    }
+    /* SIGKILL and SIGSTOP can never be blocked, whatever a caller asks. */
+    process->sig_blocked = set & ~(uint32_t)ECHOS_SIG_UNTRAPPABLE;
+}
+
+uint64_t process_signal_handler(const struct process *process, int signum) {
+    if (process == NULL || signum <= 0 || signum >= ECHOS_NSIG) {
+        return ECHOS_SIG_DFL;
+    }
+    return process->sig_handler[signum];
+}
+
+bool process_signal_handler_set(struct process *process, int signum,
+                                uint64_t handler, uint64_t mask) {
+    if (process == NULL || signum <= 0 || signum >= ECHOS_NSIG) {
+        return false;
+    }
+    if ((ECHOS_SIG_UNTRAPPABLE & (1u << (signum - 1))) != 0) {
+        return false; /* SIGKILL and SIGSTOP cannot be caught or ignored */
+    }
+    process->sig_handler[signum] = handler;
+    process->sig_handler_mask[signum] = mask & ~(uint32_t)ECHOS_SIG_UNTRAPPABLE;
+    return true;
+}
+
+uint64_t process_signal_handler_mask(const struct process *process,
+                                     int signum) {
+    if (process == NULL || signum <= 0 || signum >= ECHOS_NSIG) {
+        return 0;
+    }
+    return process->sig_handler_mask[signum];
+}
+
+uint64_t process_signal_restorer(const struct process *process) {
+    return (process != NULL) ? process->sig_restorer : 0;
+}
+
+void process_set_signal_restorer(struct process *process, uint64_t restorer) {
+    if (process != NULL) {
+        process->sig_restorer = restorer;
+    }
+}
+
+bool process_stop_unreported(const struct process *process) {
+    return process != NULL && process->stop_pending;
+}
+
+bool process_continue_unreported(const struct process *process) {
+    return process != NULL && process->continue_pending;
+}
+
+uint64_t process_signals_delivered(void) {
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < PROCESS_MAX; i++) {
+        total += processes[i].signals_delivered;
+    }
+    return total;
+}
+
+/*
+ * Park a stopped process's own thread. Runs at a return-to-user boundary, so
+ * the user context is already saved in the interrupt frame on this stack: the
+ * thread simply never returns to it until SIGCONT wakes it, which is why a
+ * stopped process costs no frames and loses no state.
+ *
+ * The state change happens *before* the thread blocks, so a parent that looks
+ * at the process while it is being stopped sees STOPPED (and the report flag)
+ * rather than a process that is blocked for no visible reason.
+ */
+void process_stop(struct process *process, int signum) {
+    if (process == NULL || process->pid == 0) {
+        return;
+    }
+    if (process->state == PROCESS_STOPPED) {
+        return;
+    }
+    process->stop_signal = (uint32_t)signum;
+    process->stop_pending = true;
+    if (process->state == PROCESS_RUNNING) {
+        process_set_state(process, PROCESS_STOPPED);
+    }
+    process_wake_parent(process);
+
+    /*
+     * Block on this slot's own channel. Nothing else ever waits on it, so a
+     * stray SIGCONT for a process that is not stopped cannot wake the wrong
+     * thread. Interrupts are off for the check-and-block: a SIGCONT that
+     * arrives between the state change above and the block below still wins,
+     * because process_continue() marks the state RUNNING and the loop in
+     * scheduler_block() sees it before sleeping.
+     */
+    uint64_t flags = irq_save_disable();
+    if (process->state == PROCESS_STOPPED) {
+        scheduler_block(process->sig_channel);
+        process_mark_running(process);
+    }
+    irq_restore(flags);
+}
+
+void process_continue(struct process *process) {
+    if (process == NULL || process->pid == 0) {
+        return;
+    }
+    if (process->state != PROCESS_STOPPED) {
+        return;
+    }
+    process->stop_signal = 0;
+    process->stop_pending = false;
+    process->continue_pending = true;
+    process->sig_pending &= ~(1u << (SIGSTOP - 1));
+    process_set_state(process, PROCESS_RUNNING);
+    scheduler_wake_all(process->sig_channel);
+    process_wake_parent(process);
+}
+
+void process_note_signal(struct process *process, int signum) {
+    if (process == NULL) {
+        return;
+    }
+    process->exit_status = ECHOS_WSTATUS_SIGNALLED |
+                           (uint64_t)((uint32_t)signum & 0xFF);
+    process->stop_signal = 0;
+    process_killed++;
+    reparent_children(process);
+}
+
 static struct process *find_by_pid(uint32_t pid) {
     if (pid == 0) {
         return NULL;
@@ -1384,13 +1716,15 @@ int64_t process_setpgid(struct process *caller, int64_t pid, int64_t pgid) {
     }
     uint32_t group = (pgid == 0) ? target->pid : (uint32_t)pgid;
 
-    /* The group must already exist: a live process carrying it, or the target
-     * itself as a one-member group (which is what pgid 0 selects). */
+    /* The group must already exist in the target's own session: a live
+     * process carrying it, or the target itself as a one-member group (which
+     * is what pgid 0 selects). A group from another session would make a
+     * process signalable by a session it does not belong to. */
     bool exists = (group == target->pid);
     for (uint32_t i = 0; i < PROCESS_MAX && !exists; i++) {
         if (processes[i].pid != 0 &&
             processes[i].state != PROCESS_REAPED &&
-            processes[i].pgid == group) {
+            processes[i].pgid == group && processes[i].sid == target->sid) {
             exists = true;
         }
     }

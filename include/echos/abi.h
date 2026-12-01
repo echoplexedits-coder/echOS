@@ -28,58 +28,7 @@
  * The kernel writes the result back into the saved frame and iretq returns it
  * to ring 3. A result >= 0 is success; a result in [-1, -4095] is -errno.
  */
-#define SYS_EXIT     0 /* exit(code)              - never returns            */
-#define SYS_WRITE    1 /* write(fd, buffer, len)  - bytes written or -errno */
-#define SYS_GETTICKS 2 /* getticks()              - timer ticks since boot  */
-#define SYS_GETPID   3 /* getpid()                - the calling process's id*/
-#define SYS_OPEN     4 /* open(path, flags)       - fd or -errno            */
-#define SYS_READ     5 /* read(fd, buffer, len)   - bytes read or -errno    */
-#define SYS_CLOSE    6 /* close(fd)               - 0 or -errno             */
-#define SYS_FORK     7 /* fork()                  - child pid in parent, 0 in child */
-#define SYS_EXEC     8 /* exec(path, argv)        - never returns on success */
-#define SYS_WAIT     9 /* wait(pid, &status)      - child pid or -errno     */
-#define SYS_SLEEP   10 /* sleep(ticks)            - 0 after at least ticks  */
-#define SYS_YIELD   11 /* yield()                 - 0                      */
-#define SYS_PIPE    12 /* pipe(int fds[2])        - 0 or -errno             */
-#define SYS_GETINFO 13 /* getinfo(index, &info)   - 1, 0 at end, or -errno   */
-#define SYS_GETPPID 14 /* getppid()               - parent pid, 0 for none   */
-#define SYS_OPENDIR 15 /* opendir(path)           - directory fd or -errno   */
-#define SYS_READDIR 16 /* readdir(fd, &entry)     - 1, 0 at end, or -errno   */
-#define SYS_MEMINFO 17 /* meminfo(&meminfo)       - 0 or -errno             */
-#define SYS_CLEAR   18 /* clear()                 - 0 (clears the console)  */
-
-/*
- * Milestone 11. Same convention, with the fourth argument in r10 (the x86_64
- * syscall register, kept even though this kernel enters through int 0x80 so
- * the ABI stays portable to a SYSCALL gate later).
- */
-#define SYS_MMAP       19 /* mmap(addr, len, prot, flags) - base or -errno  */
-#define SYS_MUNMAP     20 /* munmap(addr, len)       - 0 or -errno            */
-#define SYS_MPROTECT   21 /* mprotect(addr, len, prot) - 0 or -errno         */
-#define SYS_MEMSTATS   22 /* memstats(&stats)        - 0 or -errno            */
-#define SYS_UNAME      23 /* uname(&uts)             - 0 or -errno            */
-#define SYS_CLOCKGETTIME 24 /* clock_gettime(id, &ts) - 0 or -errno          */
-#define SYS_NANOSLEEP  25 /* nanosleep(&ts)          - 0 or -errno            */
-#define SYS_GETPGRP    26 /* getpgrp()               - process group id       */
-#define SYS_SETPGID    27 /* setpgid(pid, pgid)      - 0 or -errno            */
-#define SYS_GETPRIO    28 /* getprio()               - scheduling priority    */
-#define SYS_SETPRIO    29 /* setprio(prio)           - 0 or -errno            */
-#define SYS_SCHEDSTAT  30 /* schedstat(&stats)       - 0 or -errno            */
-#define SYS_FSTAT      31 /* fstat(fd, &stat)        - 0 or -errno            */
-#define SYS_STAT       32 /* stat(path, &stat)       - 0 or -errno            */
-#define SYS_DUP2       33 /* dup2(oldfd, newfd)      - newfd or -errno         */
-
-/*
- * Milestone 15: filesystem mutation. The existing calls gained flags (open)
- * and file support (write, read, fstat); these four are genuinely new
- * operations. Same convention as everything else.
- */
-#define SYS_MKDIR      34 /* mkdir(path)             - 0 or -errno            */
-#define SYS_UNLINK     35 /* unlink(path)            - 0 or -errno            */
-#define SYS_RMDIR      36 /* rmdir(path)             - 0 or -errno            */
-#define SYS_RENAME     37 /* rename(from, to)        - 0 or -errno            */
-#define SYS_SYNC       38 /* sync()                  - 0 or -errno            */
-#define SYS_SYSCALL_COUNT 39
+#include <echos/syscall_numbers.h>
 
 /* `int 0x80` is the only gate with DPL 3. */
 #define SYS_VECTOR 0x80
@@ -192,7 +141,10 @@
 #define ECHOS_ENOSPC  28 /* no space left on the device                  */
 #define ECHOS_ERANGE  34 /* result or argument out of range              */
 #define ECHOS_ESRCH   3  /* no such process                              */
+#define ECHOS_EINTR   4  /* a blocking operation was interrupted         */
 #define ECHOS_ENODEV  19 /* no such device                               */
+#define ECHOS_ENOTTY  25 /* descriptor is not a terminal                 */
+#define ECHOS_ERESTART 85 /* internal: no call is auto-restarted         */
 
 /* ------------------------------------------------------------------------- */
 /* File descriptors                                                          */
@@ -245,9 +197,176 @@
  */
 #define USER_STACK_HEADROOM 0x0000000000003000ULL /* 12 KiB of the 16 KiB */
 
+
 /* ------------------------------------------------------------------------- */
 /* Structures shared with user space                                        */
 /* ------------------------------------------------------------------------- */
+
+/* ------------------------------------------------------------------------- */
+/* Signals (Milestone 18)                                                    */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * Signals are 1-based; 0 means "no signal" and is only valid to kill() as an
+ * existence check. NSIG is the size of the signal set, so the highest valid
+ * signal is NSIG-1 and every set fits in a 32-bit word.
+ *
+ * Supported: SIGHUP, SIGINT, SIGQUIT, SIGILL, SIGTRAP, SIGABRT, SIGBUS,
+ * SIGFPE, SIGKILL, SIGUSR1, SIGSEGV, SIGUSR2, SIGPIPE, SIGALRM, SIGTERM,
+ * SIGCHLD, SIGCONT, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, SIGWINCH.
+ * Not implemented (and never generated): SIGURG, SIGXCPU, SIGXFSZ, SIGVTALRM,
+ * SIGPROF, SIGSYS and the realtime range.
+ */
+#define ECHOS_NSIG 32
+
+#define SIGHUP   1  /* controlling terminal hung up        - terminate  */
+#define SIGINT   2  /* interrupt (^C)                     - terminate  */
+#define SIGQUIT  3  /* quit (^\\)                         - terminate  */
+#define SIGILL   4  /* illegal instruction                 - terminate  */
+#define SIGTRAP  5  /* trace/breakpoint trap               - terminate  */
+#define SIGABRT  6  /* abort()                             - terminate  */
+#define SIGBUS   7  /* bus error                           - terminate  */
+#define SIGFPE   8  /* arithmetic exception                - terminate  */
+#define SIGKILL  9  /* kill: uncatchable, unblockable      - terminate  */
+#define SIGUSR1  10 /* application-defined 1               - terminate  */
+#define SIGSEGV  11 /* invalid memory reference            - terminate  */
+#define SIGUSR2  12 /* application-defined 2               - terminate  */
+#define SIGPIPE  13 /* write to a pipe with no reader      - terminate  */
+#define SIGALRM  14 /* alarm clock                         - terminate  */
+#define SIGTERM  15 /* software termination request        - terminate  */
+#define SIGCHLD  17 /* child stopped or exited             - ignore     */
+#define SIGCONT  18 /* continue a stopped process          - continue   */
+#define SIGSTOP  19 /* stop: uncatchable, unblockable      - stop       */
+#define SIGTSTP  20 /* terminal stop (^Z)                  - stop       */
+#define SIGTTIN  21 /* background read from terminal       - stop       */
+#define SIGTTOU  22 /* background write to terminal        - stop       */
+#define SIGWINCH 28 /* terminal window size change         - ignore     */
+
+/* Signal dispositions: a handler address, or one of these two sentinels. */
+#define ECHOS_SIG_DFL ((uint64_t)0) /* default action for the signal   */
+#define ECHOS_SIG_IGN ((uint64_t)1) /* ignore the signal entirely      */
+
+/* sigprocmask() operations. */
+#define ECHOS_SIG_BLOCK   0
+#define ECHOS_SIG_UNBLOCK 1
+#define ECHOS_SIG_SETMASK 2
+
+/* Signals that cannot be caught, ignored or blocked. */
+#define ECHOS_SIG_UNTRAPPABLE ((1u << (SIGKILL - 1)) | (1u << (SIGSTOP - 1)))
+
+/* Every signal bit that exists. */
+#define ECHOS_SIG_FULL_MASK 0xFFFFFFFFu
+
+/*
+ * SYS_SIGACTION argument. `handler` is ECHOS_SIG_DFL, ECHOS_SIG_IGN or the
+ * address of a void(int) function in the program window. `restorer` is the
+ * address the kernel returns to when the handler returns; it must point at a
+ * function that issues SYS_SIGRETURN with rsp as its argument (the EchOS
+ * runtime provides one), and it is required whenever a real handler is
+ * installed. `mask` is blocked for the duration of the handler and restored
+ * afterwards. `flags` is reserved and must be 0.
+ */
+struct echos_sigaction {
+    uint64_t handler;
+    uint64_t restorer;
+    uint64_t mask;
+    uint64_t flags;
+};
+
+/*
+ * The frame the kernel builds on the user stack before entering a handler.
+ * Its address is what the handler's return address points past, so the
+ * restorer receives &context in rsp.
+ *
+ * The layout is part of the ABI: userland never writes it, it only hands the
+ * pointer back through SYS_SIGRETURN, and the kernel validates `magic`, the
+ * saved instruction pointer and the saved stack pointer before restoring
+ * anything. `blocked` is the mask that applied while the handler ran;
+ * `saved_mask` is what sigreturn restores.
+ */
+#define ECHOS_SIGFRAME_MAGIC 0x4543484F53494746ULL /* "ECHOSIGF" */
+
+struct echos_sigcontext {
+    uint64_t r15, r14, r13, r12, r11, r10, r9, r8;
+    uint64_t rbp, rdi, rsi, rdx, rcx, rbx, rax;
+    uint64_t rip, rsp, rflags;
+    uint64_t signum;
+    uint64_t blocked;
+    uint64_t saved_mask;
+    uint64_t magic;
+};
+
+/*
+ * Bytes the kernel writes below the interrupted rsp to deliver a signal:
+ *
+ *   frame +  0   8 bytes of padding, so that frame + 8 is the handler's rsp
+ *                and is 8 mod 16, the alignment a function entry expects
+ *   frame +  8   the address of the runtime's restorer
+ *   frame + 16   struct echos_sigcontext
+ *
+ * The handler is entered with rsp = frame + 8, so its `ret` pops the restorer
+ * address from frame + 8 and leaves rsp at frame + 16 -- the address of the
+ * context, which is what the restorer passes to SYS_SIGRETURN.
+ */
+#define ECHOS_SIGFRAME_BYTES \
+    (16ULL + (uint64_t)sizeof(struct echos_sigcontext))
+#define ECHOS_SIGFRAME_CONTEXT_OFFSET 16ULL
+
+/*
+ * SYS_SIGRETURN does not return to its caller in the usual sense: on success
+ * the kernel rebuilds the saved user context and iretq's straight into it, so
+ * the restorer's `ret` appears to have returned to the interrupted instruction.
+ * A refused frame (bad magic, unmapped rip, rsp outside the stack) restores
+ * nothing and returns -EINVAL to the restorer, which the runtime treats as
+ * fatal: there is no safe state to continue a corrupted frame from.
+ */
+
+/* ------------------------------------------------------------------------- */
+/* Terminal (Milestone 18)                                                   */
+/* ------------------------------------------------------------------------- */
+
+/* termios c_lflag bits. */
+#define ECHOS_ICANON 0x00000002u /* canonical (line buffered) input        */
+#define ECHOS_ECHO   0x00000008u /* echo typed characters                  */
+#define ECHOS_ISIG   0x00000001u /* enable INTR/QUIT/SUSP characters       */
+#define ECHOS_IEXTEN 0x00008000u /* enable the EOF character               */
+
+/* termios c_iflag bits that are meaningful here. */
+#define ECHOS_ICRNL  0x00000100u /* map CR to NL on input                  */
+
+/* termios c_oflag bits. */
+#define ECHOS_OPOST  0x00000001u /* implementation-defined output processing */
+
+/* termios c_cc indexes. */
+#define ECHOS_VINTR   0
+#define ECHOS_VQUIT   1
+#define ECHOS_VERASE  2
+#define ECHOS_VKILL   3
+#define ECHOS_VEOF    4
+#define ECHOS_VSUSP   5
+#define ECHOS_VSTART  6
+#define ECHOS_VSTOP   7
+#define ECHOS_NCCS    8
+
+/* tcsetattr() actions. This implementation applies changes immediately and
+ * drains nothing, so all three behave the same; they exist so a program can
+ * say what it means. */
+#define ECHOS_TCSANOW   0
+#define ECHOS_TCSADRAIN 1
+#define ECHOS_TCSAFLUSH 2
+
+/*
+ * The terminal settings structure. Fixed-size and versioned by its own size:
+ * a caller passes this exact struct, never a longer or shorter one.
+ */
+struct echos_termios {
+    uint32_t iflag;
+    uint32_t oflag;
+    uint32_t cflag;  /* unused: there is no baud rate or character size */
+    uint32_t lflag;
+    uint8_t cc[ECHOS_NCCS];
+    uint8_t pad[4];
+};
 
 /* SYS_GETINFO: one process, as the shell's ps command sees it. */
 struct echos_procinfo {
@@ -267,7 +386,54 @@ enum echos_process_state {
     ECHOS_PROC_BLOCKED,
     ECHOS_PROC_ZOMBIE,
     ECHOS_PROC_REAPED,
+    ECHOS_PROC_STOPPED = 6, /* appended by Milestone 18; earlier values fixed */
 };
+
+/* ------------------------------------------------------------------------- */
+/* Wait status (Milestone 18)                                                */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * EchOS keeps its Milestone 9 contract -- the wait status of a normally
+ * exiting process *is* the exit code it passed to exit(), not the traditional
+ * (code << 8) -- and encodes the other outcomes in a reserved high range so a
+ * normal status can never be confused with them.
+ *
+ *   0x0000000000000000 .. 0x00FFFFFFFFFFFFFF  normal exit: the exit code
+ *   0xFF00000000000000 | signal               killed by that signal
+ *   0xFF00000000010000 | signal               stopped by that signal
+ *   0xFF00000000020000 | signal               continued (the SIGCONT)
+ *   0xFFFFFFFFFFFFFFFF                        killed by a CPU exception
+ *
+ * The tag occupies bits 56-63, which no real exit code reaches: SYS_EXIT takes
+ * a uint64 and the shell, the tests and every runtime in the tree pass small
+ * values. The helpers below are the only supported way to decode it.
+ */
+#define ECHOS_WSTATUS_TAG         0xFF00000000000000ULL
+#define ECHOS_WSTATUS_SIGNALLED   0xFF00000000000000ULL
+#define ECHOS_WSTATUS_STOPPED     0xFF00000000010000ULL
+#define ECHOS_WSTATUS_CONTINUED   0xFF00000000020000ULL
+#define ECHOS_WSTATUS_SIG_MASK    0x00000000000000FFULL
+
+#define ECHOS_WEXITED(status) \
+    (((status) & ECHOS_WSTATUS_TAG) == 0 && (status) != ~0ULL)
+#define ECHOS_WEXITSTATUS(status) ((int)((status) & 0x000000000000FFFFULL))
+#define ECHOS_WIFSIGNALED(status) \
+    (((status) & ~ECHOS_WSTATUS_SIG_MASK) == ECHOS_WSTATUS_SIGNALLED)
+#define ECHOS_WTERMSIG(status) ((int)((status) & ECHOS_WSTATUS_SIG_MASK))
+#define ECHOS_WIFSTOPPED(status) \
+    (((status) & ~ECHOS_WSTATUS_SIG_MASK) == ECHOS_WSTATUS_STOPPED)
+#define ECHOS_WSTOPSIG(status) ((int)((status) & ECHOS_WSTATUS_SIG_MASK))
+#define ECHOS_WIFCONTINUED(status) \
+    (((status) & ~ECHOS_WSTATUS_SIG_MASK) == ECHOS_WSTATUS_CONTINUED)
+
+/* waitpid()/SYS_WAIT option bits. */
+#define ECHOS_WNOHANG    1 /* return 0 at once when nothing changed      */
+#define ECHOS_WUNTRACED  2 /* also report stopped children               */
+#define ECHOS_WCONTINUED 4 /* also report continued children             */
+
+/* Maximum pending-signal depth per process is one bit per signal: a second
+ * delivery of an already-pending signal is merged, exactly as POSIX allows. */
 
 /* SYS_READDIR: one directory entry. */
 #define ECHOS_DIRENT_NAME_MAX 64

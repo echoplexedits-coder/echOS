@@ -48,6 +48,7 @@
 #include <echos/fat32.h>
 #include <echos/vfs.h>
 #include <echos/console_input.h>
+#include <echos/tty.h>
 #include <echos/pipe.h>
 #include <echos/fpu.h>
 #include <echos/clock.h>
@@ -1697,6 +1698,13 @@ void kmain(void) {
     kprintf("PIT         : channel 0, %u Hz (divisor %u, mode 3)\n",
             timer_frequency(),
             PIT_BASE_FREQUENCY / (timer_frequency() ? timer_frequency() : 1));
+
+    /*
+     * The terminal is set up before the keyboard can deliver anything: IRQ1
+     * only queues a byte, and console_input_poll() needs a terminal whose line
+     * discipline already has its default settings.
+     */
+    tty_init();
 
     ps2_init();
     if (!ps2_self_test()) {
