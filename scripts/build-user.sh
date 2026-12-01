@@ -69,6 +69,16 @@ sources="user/bin/hello.c \
          user/bin/storagetest.c \
          user/bin/persist.c \
          user/bin/appendtest.c \
+         user/bin/sigtest.c \
+         user/bin/sigmasktest.c \
+         user/bin/sigchildtest.c \
+         user/bin/pgrouptest.c \
+         user/bin/sessiontest.c \
+         user/bin/ttytest.c \
+         user/bin/jobtest.c \
+         user/bin/pipejobtest.c \
+         user/bin/signalstress.c \
+         user/bin/looper.c \
          user/bin/touch.c \
          user/bin/mkdir.c \
          user/bin/rm.c \

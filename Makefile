@@ -62,7 +62,7 @@ LDFLAGS := -nostdlib -no-pie \
 export PATH := $(ECHOS_TOOLS)/usr/bin:$(ECHOS_TOOLS)/bin:$(PATH)
 export LD_LIBRARY_PATH := $(ECHOS_TOOLS)/usr/lib/x86_64-linux-gnu:$(ECHOS_TOOLS)/lib/x86_64-linux-gnu:$(LD_LIBRARY_PATH)
 
-.PHONY: all kernel user iso iso-bios iso-uefi run run-bios run-uefi test test-exceptions test-input test-shell testdisk test-storage test-persist tools toolchain clean help
+.PHONY: all kernel user iso iso-bios iso-uefi run run-bios run-uefi test test-exceptions test-input test-shell testdisk test-storage test-persist test-signals test-jobs test-process-control tools toolchain clean help
 
 all: iso
 
@@ -83,6 +83,9 @@ help:
 	@echo "  make testdisk    build the 64 MiB FAT32 disk image used by the tests"
 	@echo "  make test-storage  run STORAGETEST and APPENDTEST in a live shell"
 	@echo "  make test-persist  write, power off QEMU, reboot the same disk, verify"
+	@echo "  make test-signals  signals, process groups, sessions and the terminal"
+	@echo "  make test-jobs     shell job control: & jobs fg bg ^Z ^C, pipelines"
+	@echo "  make test-process-control  both of the above"
 	@echo "  make clean       remove build output"
 
 toolchain:
@@ -142,6 +145,8 @@ test: iso testdisk
 	@scripts/test-exceptions.sh
 	@scripts/test-input.sh
 	@scripts/test-shell.sh
+	@scripts/test-signals.sh
+	@scripts/test-jobs.sh
 
 test-exceptions: iso
 	@scripts/test-exceptions.sh
@@ -159,6 +164,15 @@ test-storage: iso testdisk
 # Full QEMU power-cycle: write, quit, boot the same image again, verify.
 test-persist: iso testdisk
 	@scripts/test-persist.sh
+
+# Milestone 18: the process-control subsystem, driven through a live shell.
+test-signals: iso testdisk
+	@scripts/test-signals.sh
+
+test-jobs: iso testdisk
+	@scripts/test-jobs.sh
+
+test-process-control: test-signals test-jobs
 
 clean:
 	rm -rf $(BUILD_DIR)
