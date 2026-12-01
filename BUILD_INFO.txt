@@ -1,0 +1,39 @@
+EchOS Build Information
+=======================
+
+Version: 0.3 (Milestone 18)
+Build Date: 2026-12-01
+
+Toolchain:
+  Compiler: GCC 13.3.0 (host gcc, freestanding mode)
+  Assembler: GNU as (via gcc -x assembler-with-cpp)
+  Linker: GNU ld (via gcc -nostdlib)
+  ISO tool: xorriso 1.5.6
+  Bootloader: Limine 12.11.2 (pinned, SHA-256 verified)
+
+Target:
+  Architecture: x86_64
+  Boot modes: Legacy BIOS + UEFI (same image)
+  Filesystem: FAT32 (read/write)
+  Kernel model: freestanding, no libc
+
+Build targets:
+  make kernel     - compile and link build/echos.elf
+  make user       - build 37 native user programs
+  make iso        - build hybrid BIOS/UEFI ISO
+  make testdisk   - build 64 MiB FAT32 test disk
+  make test       - full automated test suite
+
+Source statistics:
+  Kernel C files: 40+
+  Kernel assembly files: 6
+  User programs: 37
+  System calls: 51 (0-50)
+  Signals: 22 (1-22 usable, 32 total)
+  Process slots: 32
+  Descriptor slots per process: 16
+
+Git:
+  Branch: freebuff/dffd06c3af4d943b3878429a
+  HEAD: 109fbf3
+  Commits: 17+

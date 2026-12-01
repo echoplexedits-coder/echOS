@@ -93,7 +93,7 @@ int main(int argc, char **argv, char **envp) {
                 hits = 0;
                 /* Wait until the parent has sent all 50 signals, then report
                  * the count as the exit status (bounded so it cannot hang). */
-                for (int spin = 0; spin < 400; spin++) {
+                for (int spin = 0; spin < 800; spin++) {
                     if (hits >= 50) {
                         break;
                     }

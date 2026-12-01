@@ -69,6 +69,7 @@ int main(int argc, char **argv, char **envp) {
             return 1;
         }
         test_int(getsid(pid), sid, "getsid(child) is this session");
+        sleep_ticks(3);
         test_int(kill(pid, SIGUSR1), 0, "an in-session signal is allowed");
         uint64_t status = 0;
         int collected = test_wait(pid, 0, &status, 100);

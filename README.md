@@ -577,6 +577,33 @@ kernel is not yet loadable on real machines with Secure Boot enabled.
 
 ---
 
+## Developer assistant
+
+`scripts/ai-assist.py` is a host-side helper for working on the tree. It is not
+part of the kernel and is not built into the ISO: it asks an OpenAI-compatible
+model about the sources through the
+[RouterPlus](https://app.routerplus.com/docs/agent-integration) gateway, and it
+reads the key from the environment, never from the repository.
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt     # the openai SDK, pinned
+export ROUTERPLUS_API_KEY=...                           # see .env.example
+.venv/bin/python scripts/ai-assist.py -f documentation/ARCHITECTURE.md \
+    "how does a copy-on-write fault prove the frame refcount?"
+```
+
+Base URLs and model ids live in one table in the script. The default provider is
+`routerplus`; `--provider openai` (or `ECHOS_AI_PROVIDER=openai`) sends the same
+request to the endpoint used before, so switching back is one flag. `-f` appends
+source or documentation files as context, `--model` / `ECHOS_AI_MODEL` override
+the model id, and `--max-tokens` is checked against the model's output ceiling.
+Every request sends `max_tokens`; the gateway route, `usage.cost` and
+`x-request-id` go to stderr, and a failure switches on the gateway's `error_type`
+and stops instead of stacking retries on top of the SDK's own.
+
+---
+
 ## Repository layout
 
 ```text
@@ -607,7 +634,8 @@ user/                 the native user-space tree, built by scripts/build-user.sh
                       SLEEPTEST, PROCESSTEST, DIRTEST, ORPHANTEST, HELLO,
                       FILETEST, ARGVTEST, FAULTTEST, PROCESS, SPINNER
 linker/               kernel x86_64 linker script
-scripts/              toolchain bootstrap, Limine fetch, ISO build, QEMU, tests
+scripts/              toolchain bootstrap, Limine fetch, ISO build, QEMU, tests,
+                      the host-side LLM assistant
 tests/expected/       required boot output per firmware path
 documentation/        architecture, status dashboard, development log
 

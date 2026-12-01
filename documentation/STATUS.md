@@ -1,7 +1,7 @@
 # EchOS — development dashboard
 
 Last updated: 2026-12-01
-Version: 0.3 (Milestone 18)
+Version: 0.3 (Milestone 18 + Distribution Release)
 Current milestone: **18 — signals, TTY, process groups, job control and Unix
 process semantics** (implemented: pending signals, masks, validated handler
 frames and `SIGRETURN`, default actions, `EINTR` policy, sessions, a terminal

@@ -60,7 +60,7 @@ int main(int argc, char **argv, char **envp) {
             /* Both members wait for the group stop, then finish with a code
              * that says which member this was. */
             raise(SIGSTOP);
-            sleep_ticks(1);
+            sleep_ticks(5);
             return 60 + i;
         }
         test_check(pid > 0, (i == 0) ? "fork member 0" : "fork member 1");

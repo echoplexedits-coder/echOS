@@ -12,3 +12,8 @@ boot/limine/*.EFI
 
 # Local toolchain prefix (if installed inside the tree)
 .echos-tools/
+
+# Developer-tool virtualenv and local environment
+.venv/
+.env.local
+__pycache__/
