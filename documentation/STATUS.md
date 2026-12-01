@@ -1,15 +1,19 @@
 # EchOS — development dashboard
 
-Last updated: 2026-11-30
-Version: 0.2 (Milestone 16)
-Current milestone: **16 — filesystem integrity, storage reliability and
-kernel hardening** (complete: atomic `O_APPEND` across descriptors, failure-safe
-FAT32 truncation ordering, hardened volume-geometry and root-cluster
-validation, bounded cluster-chain traversal, LBA28/LBA48 selection in the AHCI
-driver, and a writable-storage regression suite wired into the build. Every
-earlier milestone remains in place. QEMU is not installed in the current
-development environment, so the live-storage and reboot-persistence suites are
-compiled and scripted but **UNVERIFIED** here.)
+Last updated: 2026-12-01
+Version: 0.3 (Milestone 18)
+Current milestone: **18 — signals, TTY, process groups, job control and Unix
+process semantics** (implemented: pending signals, masks, validated handler
+frames and `SIGRETURN`, default actions, `EINTR` policy, sessions, a terminal
+with a line discipline and foreground process group, shell jobs with `&`
+`jobs` `fg` `bg` `wait`, and nine new ring-3 test programs. The kernel and all
+36 user programs compile and link; the new suites are **UNVERIFIED** because
+this environment has no `qemu-system-x86_64`, `xorriso` or `mtools`.)
+
+Milestone 16 (filesystem integrity, storage reliability and kernel hardening)
+remains complete: atomic `O_APPEND`, failure-safe FAT32 truncation ordering,
+hardened volume geometry, LBA28/LBA48 selection in AHCI, and the storage
+regression scripts. Its live suites are likewise unverified here.
 
 Status vocabulary: `NOT STARTED`, `IN DEVELOPMENT`, `IMPLEMENTED`,
 `TESTED` (covered by an automated or scripted test), `VERIFIED ON HARDWARE`.
@@ -367,6 +371,14 @@ are listed as blockers rather than claimed.
 | Malformed-user-program containment | TESTED | `BADCALL`: 25 malformed calls (null/wild pointers, wrapped lengths, bad descriptors, misaligned mappings) are refused with their documented errno; the process continues, maps and unmaps a page, and exits 0 |
 | Shell grammar: quotes, `$NAME`, history, pipelines, `<` redirect | TESTED | interactive QEMU session: quoted arguments, `$ECHOS` expansion, `cat < /HELLO.TXT`, `echo "one two" | cat`, `history`, plus the existing built-ins and external exec |
 | `dup2` and descriptor plumbing | TESTED | pipelines run through real pipes and `dup2`; the boot suite still reports zero leaked descriptors and pipes after every process |
+| Signal generation, pending set, masks, `sigpending`, `sigsuspend` | IMPLEMENTED, UNVERIFIED | `kernel/proc/signal.c`; `SIGTEST`/`SIGMASKTEST`/`SIGNALSTRESS` written but not run (no QEMU) |
+| Validated handler frames and `SIGRETURN` | IMPLEMENTED, UNVERIFIED | frame layout and `rip`/`rsp`/`rflags` validation in `documentation/PROCESS_CONTROL.md`; `SIGTEST` checks register and local survival |
+| Default actions: terminate, stop, continue, ignore | IMPLEMENTED, UNVERIFIED | `signal_deliver_pending`; `SIGCHILDTEST`/`JOBTEST` exercise stop, continue and kill statuses |
+| Interrupted system calls (`EINTR`, no auto-restart) | IMPLEMENTED, UNVERIFIED | tty, pipe, `wait` and `sleep` paths; `PIPEJOBTEST` stops a pipeline mid-read and requires a byte-exact count |
+| Process groups and sessions (`getpgrp`, `setpgid`, `setsid`, `getsid`) | IMPLEMENTED, UNVERIFIED | `PGROUPTEST`/`SESSIONTEST`, including the cross-session `EPERM` rule |
+| Terminal line discipline, termios, foreground group | IMPLEMENTED, UNVERIFIED | `kernel/drivers/tty.c`, `TTYTEST`; canonical editing, `^C`/`^Z`/`^D`, `SIGTTIN` for background readers |
+| Shell job control (`&`, `jobs`, `fg`, `bg`, `wait`, one group per pipeline) | IMPLEMENTED, UNVERIFIED | `user/bin/shell.c`; `scripts/test-jobs.sh` drives a real session through the monitor |
+| Wait options and status encoding | IMPLEMENTED, UNVERIFIED | `ECHOS_WNOHANG`/`WUNTRACED`/`WCONTINUED`; `SIGCHILDTEST` requires one report per transition |
 
 Limitations introduced or still present:
 
@@ -385,6 +397,11 @@ Limitations introduced or still present:
   be the next step.
 - There is still one CPU: priorities are a linear scan of the ready queue with
   round-robin among equals, and no affinity or per-CPU structures exist.
+- Signals are a documented subset, not POSIX: no `SA_*` flags, no `siginfo_t`,
+  no queued or realtime signals, no core dumps. `SIGPIPE` is not generated on
+  `EPIPE`. XMM/x87 state is not preserved across a handler. `TOSTOP` and
+  terminal window sizes are not implemented. See
+  `documentation/PROCESS_CONTROL.md` §12.
 - Networking, sockets, writable FAT32, USB, NVMe and ACPI power management are
   **not implemented**. There is no NIC driver, so no socket API was invented;
   `CLOCK_REALTIME` is refused because no wall clock exists.

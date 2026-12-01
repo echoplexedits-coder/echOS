@@ -5,6 +5,84 @@ actually run; output is quoted, not paraphrased.
 
 ---
 
+## 2026-12-01 — Milestone 18: signals, TTY, process groups and job control
+
+A process-control subsystem built on the existing process table, scheduler and
+console rather than beside them.
+
+### What was found
+
+The process model already had pids, parents/children, zombies, reparenting to
+the kernel, process groups and a `sid` field, but nothing acted on signals: the
+`sid` was set and never changed, there was no `setsid()`, groups could not be
+signalled, and the console was a single line assembler with no notion of who
+owned the input. `process_wait` blocked without being interruptible, so a
+process could not be reached once it was waiting.
+
+### What was added
+
+- **Signal state** in the process slot: `sig_pending`, `sig_blocked`,
+  `sig_handler[]`, `sig_handler_mask[]`, `sig_restorer`, plus stop/continue
+  reporting flags. All fixed-size; generation cannot fail halfway.
+- **Generation and delivery split.** `signal_send()` records a bit, interrupts a
+  blocked thread (`scheduler_interrupt_thread()`), and returns.
+  `signal_deliver_pending()` runs at two boundaries only: the end of
+  `syscall_dispatch()` and the return from an interrupt that interrupted ring 3.
+  No handler logic runs in an interrupt context.
+- **Handler frames and `SIGRETURN`.** The kernel writes the restorer address and
+  a `struct echos_sigcontext` below the interrupted `rsp`; the restorer traps
+  back with `SYS_SIGRETURN`, which re-validates magic, `rip`, `rsp` and rebuilds
+  `rflags` from an allow-list (no IOPL/NT/VM), so a forged frame cannot climb to
+  ring 0. A refused frame restores nothing.
+- **Default actions** including stop and continue, with `PROCESS_STOPPED`
+  appended to the state enum and a parked thread on a per-slot channel. A
+  stopped process keeps its address space, descriptors and stack.
+- **`EINTR` policy**: tty, pipe, `wait` and `sleep` return `-EINTR` with nothing
+  consumed; nothing is auto-restarted.
+- **Sessions**: `setsid()`/`getsid()`, the POSIX group-leader rule, and a
+  cross-session `EPERM` for both signalling and `getsid`.
+- **A terminal** (`kernel/drivers/tty.c`): canonical line discipline with
+  configurable `VERASE`/`VKILL`/`VEOF`/`INTR`/`QUIT`/`SUSP`, echo control,
+  bounded queues, termios, foreground process group, and `SIGTTIN` for a
+  background reader. The keyboard interrupt still only queues a byte.
+- **Wait options and status encoding** (`WNOHANG`, `WUNTRACED`, `WCONTINUED`,
+  `WIFEXITED`-style decoders) keeping the existing "status is the exit code"
+  contract for normal exits.
+- **Shell job control**: a job table, one process group per command line (both
+  sides call `setpgid`, closing the fork/exec race), terminal hand-over,
+  `jobs`/`fg`/`bg`/`wait`, `&` with correct quoting, `WNOHANG` notification
+  before each prompt, and a stopped pipeline that can be resumed.
+- **Nine ring-3 tests** and two harnesses: `sigtest`, `sigmasktest`,
+  `sigchildtest`, `pgrouptest`, `sessiontest`, `ttytest`, `jobtest`,
+  `pipejobtest`, `signalstress`, plus `scripts/test-signals.sh`,
+  `scripts/test-jobs.sh`, `scripts/shell_drive.py` and the
+  `make test-signals` / `make test-jobs` targets.
+
+### Builds actually run
+
+```
+$ make kernel
+gcc -std=c17 ... -c kernel/drivers/tty.c -o build/obj/kernel/drivers/tty.o
+gcc -std=c17 ... -c kernel/proc/signal.c -o build/obj/kernel/proc/signal.o
+linked build/echos.elf
+
+$ scripts/build-user.sh
+built build/user/bin/SHELL.ELF (102920 bytes)
+built 36 user programs in build/user/bin
+```
+
+No warnings from either. `sh -n` passes on both new scripts and the monitor
+driver parses as Python.
+
+### Not verified
+
+`qemu-system-x86_64`, `xorriso`, `mformat` and `mcopy` are all missing in this
+environment, so **no boot, no injected keystroke and no test program was run**.
+Every Milestone 18 behavioural claim in this entry is a code-level claim;
+the status dashboard marks each row IMPLEMENTED, UNVERIFIED.
+
+---
+
 ## 2026-11-30 — Milestone 16: filesystem integrity and storage reliability
 
 A focused pass over the writable-storage path, fixing the defects that can lose

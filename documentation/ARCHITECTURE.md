@@ -1046,11 +1046,43 @@ values are `-errno`; user pointers are validated page by page; `CLOCK_REALTIME`
 is refused because there is no wall clock, and the monotonic clock is the
 calibrated TSC when available with PIT ticks as the fallback.
 
+### Signals, terminal and job control (Milestone 18)
+
+Signals are kernel-managed events with three pieces of per-process state, all
+fixed-size and allocation-free: a 32-bit pending set, a 32-bit mask, and a
+disposition per signal (default, ignore, or a validated ring-3 address).
+Generation and delivery are deliberately separate: `kill()`, a terminal
+character or a stop/continue records the bit and returns, and
+`signal_deliver_pending()` runs only at a return-to-user boundary -- the end of
+`syscall_dispatch()` or the return from an interrupt that interrupted ring 3.
+Nothing is delivered from inside an interrupt handler, and no signal can move
+the scheduler's queues.
+
+A user handler is entered through a frame the kernel builds below the
+interrupted `rsp` (restorer address, then a `struct echos_sigcontext`), and it
+returns through `SYS_SIGRETURN`, which re-validates the magic, the instruction
+pointer, the stack pointer and the flags before restoring anything. A frame can
+never return to ring 0. The full ABI and its limits are in
+`documentation/PROCESS_CONTROL.md`.
+
+The console became a terminal: `kernel/drivers/tty.c` owns the line discipline
+(canonical editing, `^C`/`^Z`/`^D`, configurable characters), the termios and
+the foreground process group. IRQ1 still only queues a byte; the discipline runs
+in thread context. A read from a process group that is not in the foreground
+generates `SIGTTIN` and returns `-EINTR` instead of consuming input.
+
+The process table gained `PROCESS_STOPPED` (appended, so no earlier state number
+changed), a stopped thread parked on the slot's own signal channel, wait options
+(`WNOHANG`, `WUNTRACED`, `WCONTINUED`) and a status encoding that keeps the
+Milestone 9 contract that a normal wait status *is* the exit code. The shell
+runs every non-builtin command line as a job with its own process group, so a
+pipeline is stopped and continued as a unit by `^Z`, `fg` and `bg`.
+
 ## Planned subsystems
 
 Still ahead: writable FAT32 and partition tables, a buffered C library and
-development tools, signals and job control, a network device driver and socket
-layer, USB/NVMe, and full ACPI power management. Multiprocessor scheduling is
+development tools, a network device driver and socket layer, USB/NVMe, and full
+ACPI power management. Multiprocessor scheduling is
 designed for but not implemented: the scheduler has no per-CPU state. The ring 3
 memory interface, copy-on-write, demand paging, sync primitives, FPU isolation,
 heap diagnostics and the user-space shell exist and are tested on every boot.
