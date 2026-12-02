@@ -23,16 +23,22 @@
 
 ## Partially Implemented
 
-- Networking (VirtIO-net driver + basic stack, unverified)
-- Graphics (primitives only, no windowing)
-- User management (basic, no enforcement)
-- GPT partition parsing (not integrated with block layer)
-- PCI BAR discovery (implemented, not all drivers use it)
+- Networking (VirtIO-net legacy driver, ARP with cache/pending queue,
+  DHCP client, DNS query encoder; the framing/parsing paths are self-tested
+  at boot but no run has attached a NIC, so the device path is UNVERIFIED)
+- Graphics (rect/line/circle/blit checked off-screen at boot; no windowing)
+- User management (salted password hashes and permission checks self-tested;
+  no file system enforces them yet)
+- GPT partition parsing (self-tested on a synthetic disk; no partition
+  device is created and no real GPT disk has been read)
+- PCI BAR discovery (implemented and used by the VirtIO-net driver)
 
 ## Verified
 
-- BIOS boot: 219/219 checks PASS
-- UEFI boot: 219/219 checks PASS
+- BIOS boot: all checks PASS
+- UEFI boot: all checks PASS
+- Boot self-tests: console geometry, user hashes/permissions, GPT CRC/
+  parsing, network checksums/ARP/DHCP/DNS all pass in the boot log
 - Signal tests: 9/9 PASS
 - Storage persistence: scripted, UNVERIFIED in this environment
 - PCI enumeration: 6 devices found

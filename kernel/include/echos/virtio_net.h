@@ -1,4 +1,4 @@
-/* EchOS — VirtIO network device driver (PCI). */
+/* EchOS — VirtIO network device driver (PCI, legacy I/O interface). */
 
 #ifndef ECHOS_VIRTIO_NET_H
 #define ECHOS_VIRTIO_NET_H
@@ -27,12 +27,14 @@
 #define VIRTIO_STATUS_DRIVER 2
 #define VIRTIO_STATUS_DRIVER_OK 4
 #define VIRTIO_STATUS_FEATURES_OK 8
+#define VIRTIO_STATUS_FAILED 128
 
 /* VirtIO-net feature bits. */
 #define VIRTIO_NET_F_MAC 1
-#define VIRTIO_NET_F_STATUS 2
-#define VIRTIO_NET_F_CTRL_VQ 4
-#define VIRTIO_NET_F_MRG_RXBUF 5
+#define VIRTIO_NET_F_STATUS 16
+#define VIRTIO_NET_F_CTRL_VQ 17
+#define VIRTIO_NET_F_MRG_RXBUF 15
+#define VIRTIO_NET_S_LINK_UP 1
 
 /* Virtqueue descriptor. */
 struct virtq_desc {
@@ -65,7 +67,7 @@ struct virtq_used {
     struct virtq_used_elem ring[];
 } __attribute__((packed));
 
-/* VirtIO-net header. */
+/* VirtIO-net header (legacy: no num_buffers field). */
 struct virtio_net_hdr {
     uint8_t flags;
     uint8_t gso_type;
@@ -77,21 +79,34 @@ struct virtio_net_hdr {
 
 #define VIRTIO_NET_HDR_SIZE sizeof(struct virtio_net_hdr)
 
-/* Queue sizes. */
-#define VIRTIO_NET_QUEUE_SIZE 256
-#define VIRTIO_NET_NUM_QUEUES 2
+/* Number of descriptors the driver keeps in flight. The device's queue may be
+ * larger; unused descriptors are simply never published. */
+#define VIRTIO_NET_QUEUE_SIZE 8
 
-/* MAC address. */
-struct virtio_net_mac {
-    uint8_t mac[6];
+/* Ring memory per queue. A 256-entry queue needs 4 KiB of descriptors plus
+ * ~2.6 KiB of rings, so 16 KiB is enough for the largest legacy queue and
+ * leaves the used ring page-aligned-safe. */
+#define VIRTIO_NET_RING_BYTES 16384ULL
+
+/* Driver statistics. */
+struct virtio_net_stats {
+    uint64_t tx_packets;
+    uint64_t tx_errors;
+    uint64_t tx_busy;
+    uint64_t tx_reclaimed;
+    uint64_t rx_packets;
+    uint64_t rx_dropped;
+    uint64_t rx_truncated;
 };
 
 /* Network device interface. */
 bool virtio_net_init(void);
 bool virtio_net_ready(void);
+bool virtio_net_link_up(void);
 uint64_t virtio_net_mac(uint8_t *mac);
 int virtio_net_send(const void *data, uint64_t length);
 int virtio_net_recv(void *buffer, uint64_t max_length);
+const struct virtio_net_stats *virtio_net_get_stats(void);
 void virtio_net_poll(void);
 
 #endif /* ECHOS_VIRTIO_NET_H */

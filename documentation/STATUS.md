@@ -402,6 +402,15 @@ Limitations introduced or still present:
   `EPIPE`. XMM/x87 state is not preserved across a handler. `TOSTOP` and
   terminal window sizes are not implemented. See
   `documentation/PROCESS_CONTROL.md` §12.
-- Networking, sockets, writable FAT32, USB, NVMe and ACPI power management are
-  **not implemented**. There is no NIC driver, so no socket API was invented;
+- USB, NVMe, SMP and ACPI power management are **not implemented**, and there
+  is no socket API, so no application can open a connection yet;
   `CLOCK_REALTIME` is refused because no wall clock exists.
+- Networking is **partial and untested on the wire**: the VirtIO-net legacy
+  driver and the Ethernet/ARP/IPv4/ICMP/UDP/TCP framing code exist, and the
+  checksum, address, ARP cache, DHCP option and DNS message parsers are
+  covered by a boot self-test. No QEMU run has ever attached a virtio-net
+  device, so "a packet reached the device" is unverified.
+- Writable FAT32, GPT parsing, user accounts and the graphics primitives are
+  implemented; storage persistence is covered by `scripts/test-persist.sh`.
+  GPT parsing has a synthetic self-test, and the graphics primitives are
+  checked against an off-screen buffer at boot.

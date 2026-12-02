@@ -200,3 +200,9 @@ shell: empty command in the pipeline
 shell: at most 4 pipeline stages are supported
 Shell edge  : 11 commands, 4-stage pipelines and refusals verified, 0 leaked descriptors or pipes
 
+
+SELFTEST    : console rect/line/circle ok
+SELFTEST    : user hash/auth/permissions ok
+SELFTEST    : gpt crc/header/entries/name ok
+SELFTEST    : net checksum/address/arp/dhcp/dns ok
+User        : 2 accounts

@@ -39,6 +39,8 @@
 #include <echos/acpi.h>
 #include <echos/pci.h>
 #include <echos/user.h>
+#include <echos/gpt.h>
+#include <echos/net.h>
 #include <echos/ps2.h>
 #include <echos/block.h>
 #include <echos/thread.h>
@@ -1686,8 +1688,33 @@ void kmain(void) {
     acpi_init();
     pci_init();
     user_init();
+
+    /*
+     * Logic that does not need a device is verified before any hardware is
+     * touched, so a regression names the broken component instead of hiding
+     * behind a later failure. Each test prints its own SELFTEST line, which
+     * the boot test requires verbatim.
+     */
+    if (!console_self_test()) panic("console drawing self-test failed");
+    if (!user_self_test()) panic("user management self-test failed");
+    if (!gpt_self_test()) panic("GPT parser self-test failed");
+    if (!net_self_test()) panic("network stack self-test failed");
+
     ahci_init();
     storage_self_test();
+
+    /*
+     * Partition table probe. The shipped test volume is a bare FAT32
+     * superfloppy, so "no GPT" is the expected result there; a real GPT disk
+     * is listed instead.
+     */
+    struct block_device *boot_disk = block_at(0);
+    if (boot_disk != NULL && gpt_parse(boot_disk)) {
+        gpt_print_partitions();
+    } else {
+        kprintf("GPT         : no partition table on %s\n",
+                boot_disk != NULL ? boot_disk->name : "(no disk)");
+    }
 
     if (apic_init()) {
         kprintf("APIC        : enabled (xAPIC id %u, LINT0 ExtINT)\n",
@@ -1737,6 +1764,23 @@ void kmain(void) {
     kprintf("Spurious IRQ: %llu\n", spurious_interrupt_count());
     kprintf("Input IRQs  : keyboard %llu, mouse %llu\n",
             ps2_keyboard_irqs(), ps2_mouse_irqs());
+
+    /*
+     * Networking comes up here, after interrupts, because the DHCP client
+     * waits for a lease by polling the device on the timer. With no NIC the
+     * stack reports that and stays idle; nothing else in the boot depends on
+     * it.
+     */
+    if (net_init() && net_link_up()) {
+        net_dhcp_start();
+        uint64_t dhcp_deadline = timer_ticks() + 100; /* ~1 s at 100 Hz */
+        while (!net_dhcp_bound() && timer_ticks() < dhcp_deadline) {
+            net_poll();
+        }
+        if (!net_dhcp_bound()) {
+            kprintf("DHCP        : no lease before the timeout\n");
+        }
+    }
 
     /*
      * Order matters: the FPU must be enabled before any user thread can run an
@@ -1794,8 +1838,10 @@ void kmain(void) {
     while (thread_live_count() > 1) {
         /* Sleep until the next interrupt, then hand the CPU straight back:
          * an idle thread has no work to justify a full time slice. Console
-         * input is assembled here, in thread context, never in IRQ1. */
+         * input is assembled here, in thread context, never in IRQ1, and the
+         * network device is polled from the same place. */
         console_input_poll();
+        net_poll();
         __asm__ volatile("hlt");
         thread_yield();
     }

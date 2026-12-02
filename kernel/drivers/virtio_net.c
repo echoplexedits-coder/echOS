@@ -1,261 +1,339 @@
-/* EchOS — VirtIO network device driver (legacy I/O mode). */
+/*
+ * EchOS — VirtIO network driver, legacy PCI I/O interface.
+ *
+ * The legacy interface is used because it needs no PCI capability parsing:
+ * BAR0 is an I/O window, the queue is handed to the device as a page frame
+ * number, and the device computes the ring layout itself. That layout is
+ * fixed by the legacy specification:
+ *
+ *   descriptor table   num * 16 bytes
+ *   available ring     4 + 2 * num bytes, immediately after the descriptors
+ *   padding            up to the next 4096-byte boundary
+ *   used ring          4 + 8 * num bytes
+ *
+ * Two things matter for correctness and were wrong in the first draft:
+ *
+ *   - the ring memory must be *physically* contiguous, because the device
+ *     receives a physical page frame number. Kernel .bss is part of the
+ *     contiguous kernel image, so static ring buffers are used and translated
+ *     with vmm_virt_to_phys(). Heap memory would not do: the heap maps
+ *     arbitrary frames behind one virtual range.
+ *   - buffers handed to the device must also be physical addresses, so the
+ *     packet buffers are static as well.
+ *
+ * The driver keeps at most VIRTIO_NET_QUEUE_SIZE descriptors in flight and
+ * refuses a transmit while all of them are still owned by the device, instead
+ * of overwriting a buffer the device may still be reading.
+ */
 
 #include <echos/virtio_net.h>
+#include <echos/net.h>
 #include <echos/pci.h>
 #include <echos/io.h>
 #include <echos/types.h>
 #include <echos/kprintf.h>
-#include <echos/heap.h>
-#include <echos/pmm.h>
 #include <echos/vmm.h>
 
-/* I/O port base from BAR0. */
-static uint16_t io_base = 0;
-static bool ready = false;
-static uint8_t mac_address[6];
-
-/* Virtqueues. */
-static struct virtq_desc *rx_desc;
-static struct virtq_avail *rx_avail;
-static struct virtq_used *rx_used;
-static struct virtq_desc *tx_desc;
-static struct virtq_avail *tx_avail;
-static struct virtq_used *tx_used;
-
-static uint16_t tx_free_head = 0;
-static uint16_t rx_last_used = 0;
-
-/* Packet buffers. */
 #define RX_BUF_SIZE 2048
 #define TX_BUF_SIZE 2048
-static uint8_t *rx_buffers[VIRTIO_NET_QUEUE_SIZE];
-static uint8_t *tx_buffers[VIRTIO_NET_QUEUE_SIZE];
+#define ACTIVE_DESCRIPTORS VIRTIO_NET_QUEUE_SIZE
 
-static void virtio_outb(uint16_t offset, uint8_t value) {
-    outb(io_base + offset, value);
+struct vring {
+    uint8_t *memory;          /* ring memory (physical==virt_to_phys) */
+    uint64_t memory_bytes;
+    struct virtq_desc *desc;
+    struct virtq_avail *avail;
+    struct virtq_used *used;
+    uint16_t num;             /* queue size reported by the device */
+    uint16_t last_used;       /* used-ring index already consumed */
+    uint16_t next_avail;      /* avail-ring index to write next */
+};
+
+static uint16_t io_base;
+static bool ready;
+static bool link_feature;
+static uint8_t mac_address[ETH_ADDR_LEN];
+static struct virtio_net_stats stats;
+
+/* Physically contiguous, page-aligned ring memory (kernel image is too). */
+static uint8_t rx_ring_memory[VIRTIO_NET_RING_BYTES] __attribute__((aligned(4096)));
+static uint8_t tx_ring_memory[VIRTIO_NET_RING_BYTES] __attribute__((aligned(4096)));
+
+/* Packet buffers, also physical: they are DMA targets. */
+static uint8_t rx_buffers[ACTIVE_DESCRIPTORS][RX_BUF_SIZE] __attribute__((aligned(64)));
+static uint8_t tx_buffers[ACTIVE_DESCRIPTORS][TX_BUF_SIZE] __attribute__((aligned(64)));
+
+static struct vring rx_vq;
+static struct vring tx_vq;
+
+static uint16_t tx_submitted;
+static uint16_t tx_completed;
+static uint16_t rx_published;
+
+/* ---- port I/O --------------------------------------------------------- */
+
+static void vio_outb(uint16_t offset, uint8_t value) { outb((uint16_t)(io_base + offset), value); }
+static void vio_outw(uint16_t offset, uint16_t value) { outw((uint16_t)(io_base + offset), value); }
+static void vio_outl(uint16_t offset, uint32_t value) { outl((uint16_t)(io_base + offset), value); }
+static uint8_t vio_inb(uint16_t offset) { return inb((uint16_t)(io_base + offset)); }
+static uint16_t vio_inw(uint16_t offset) { return inw((uint16_t)(io_base + offset)); }
+static uint32_t vio_inl(uint16_t offset) { return inl((uint16_t)(io_base + offset)); }
+
+static uint64_t align_up(uint64_t value, uint64_t alignment) {
+    return (value + alignment - 1) & ~(alignment - 1);
 }
 
-static void virtio_outw(uint16_t offset, uint16_t value) {
-    outw(io_base + offset, value);
-}
+/* Build the legacy ring layout inside `memory`. */
+static bool ring_init(struct vring *vq, uint8_t *memory, uint16_t num) {
+    uint64_t desc_bytes = (uint64_t)num * sizeof(struct virtq_desc);
+    uint64_t avail_bytes = 4 + 2ull * num;
+    uint64_t used_offset = align_up(desc_bytes + avail_bytes, 4096);
+    uint64_t used_bytes = 4 + 8ull * num;
+    uint64_t total = align_up(used_offset + used_bytes, 4096);
 
-static void virtio_outl(uint16_t offset, uint32_t value) {
-    outl(io_base + offset, value);
-}
-
-static uint8_t virtio_inb(uint16_t offset) {
-    return inb(io_base + offset);
-}
-
-static uint16_t virtio_inw(uint16_t offset) {
-    return inw(io_base + offset);
-}
-
-static uint32_t virtio_inl(uint16_t offset) {
-    return inl(io_base + offset);
-}
-
-/* Allocate a contiguous page-aligned buffer for a virtqueue. */
-static void *alloc_vq(uint64_t size) {
-    uint64_t frames = (size + VMM_PAGE_SIZE - 1) / VMM_PAGE_SIZE;
-    uint64_t base = 0;
-    /* Simple: allocate frames and map them. For now, use heap. */
-    void *ptr = kmalloc(size);
-    if (ptr == NULL) return NULL;
-    /* Zero the memory. */
-    uint8_t *p = ptr;
-    for (uint64_t i = 0; i < size; i++) p[i] = 0;
-    return ptr;
-}
-
-static bool setup_virtqueue(uint16_t queue_idx, struct virtq_desc **desc,
-                            struct virtq_avail **avail, struct virtq_used **used) {
-    /* Select queue. */
-    virtio_outw(VIRTIO_PCI_QUEUE_SEL, queue_idx);
-    
-    /* Check queue size. */
-    uint16_t num = virtio_inw(VIRTIO_PCI_QUEUE_NUM);
-    if (num == 0) {
-        kprintf("VirtIO-net: queue %u not available\n", queue_idx);
+    if (total > VIRTIO_NET_RING_BYTES) {
         return false;
     }
-    if (num > VIRTIO_NET_QUEUE_SIZE) num = VIRTIO_NET_QUEUE_SIZE;
-    
-    /* Calculate sizes. */
-    uint64_t desc_size = num * sizeof(struct virtq_desc);
-    uint64_t avail_size = sizeof(struct virtq_avail) + num * sizeof(uint16_t) + 2; /* +2 for used_event */
-    uint64_t used_size = sizeof(struct virtq_used) + num * sizeof(struct virtq_used_elem) + 2; /* +2 for avail_event */
-    
-    /* Align to page. */
-    uint64_t total = desc_size + avail_size + used_size;
-    total = (total + VMM_PAGE_SIZE - 1) & ~(VMM_PAGE_SIZE - 1);
-    
-    void *mem = alloc_vq(total);
-    if (mem == NULL) return false;
-    
-    *desc = mem;
-    *avail = (struct virtq_avail *)((uint8_t *)mem + desc_size);
-    /* Align avail to 2 bytes (already). */
-    *used = (struct virtq_used *)((uint8_t *)mem + 
-        ((desc_size + avail_size + VMM_PAGE_SIZE - 1) & ~(VMM_PAGE_SIZE - 1)));
-    
-    /* Set queue PFN. */
-    uint64_t pfn = (uint64_t)mem / VMM_PAGE_SIZE;
-    virtio_outl(VIRTIO_PCI_QUEUE_PFN, (uint32_t)pfn);
-    
+
+    for (uint64_t i = 0; i < total; i++) {
+        memory[i] = 0;
+    }
+
+    vq->memory = memory;
+    vq->memory_bytes = total;
+    vq->desc = (struct virtq_desc *)memory;
+    vq->avail = (struct virtq_avail *)(memory + desc_bytes);
+    vq->used = (struct virtq_used *)(memory + used_offset);
+    vq->num = num;
+    vq->last_used = 0;
+    vq->next_avail = 0;
     return true;
 }
 
+static bool setup_queue(uint16_t queue_index, struct vring *vq, uint8_t *memory) {
+    vio_outw(VIRTIO_PCI_QUEUE_SEL, queue_index);
+
+    uint16_t num = vio_inw(VIRTIO_PCI_QUEUE_NUM);
+    if (num == 0) {
+        kprintf("VirtIO-net: queue %u not offered by the device\n",
+                (unsigned)queue_index);
+        return false;
+    }
+    if (num > 256) {
+        /* The legacy queue size field is a u16 but the toolchain rings are
+         * sized for at most 256; refuse rather than overflow the ring area. */
+        num = 256;
+    }
+
+    if (!ring_init(vq, memory, num)) {
+        kprintf("VirtIO-net: queue %u needs more ring memory than reserved\n",
+                (unsigned)queue_index);
+        return false;
+    }
+
+    uint64_t physical = vmm_virt_to_phys((uint64_t)memory);
+    if (physical == 0 || (physical & 0xFFF) != 0) {
+        kprintf("VirtIO-net: queue %u memory is not page aligned\n",
+                (unsigned)queue_index);
+        return false;
+    }
+
+    vio_outl(VIRTIO_PCI_QUEUE_PFN, (uint32_t)(physical / 4096));
+    return true;
+}
+
+/* ---- transmit completion --------------------------------------------- */
+
+static void reclaim_tx(void) {
+    while (tx_completed != tx_vq.used->idx) {
+        tx_completed++;
+        stats.tx_reclaimed++;
+    }
+}
+
+static void publish_rx(uint16_t descriptor) {
+    rx_vq.desc[descriptor].addr =
+        vmm_virt_to_phys((uint64_t)rx_buffers[descriptor]);
+    rx_vq.desc[descriptor].len = RX_BUF_SIZE;
+    rx_vq.desc[descriptor].flags = VIRTQ_DESC_F_WRITE;
+    rx_vq.desc[descriptor].next = 0;
+
+    rx_vq.avail->ring[rx_vq.next_avail % rx_vq.num] = descriptor;
+    __sync_synchronize();
+    rx_vq.next_avail++;
+    rx_vq.avail->idx = rx_vq.next_avail;
+    __sync_synchronize();
+    rx_published++;
+}
+
+/* ---- public interface ------------------------------------------------- */
+
 bool virtio_net_init(void) {
-    /* Find VirtIO-net PCI device. */
+    ready = false;
+    link_feature = false;
+
+    /* Only the legacy device is supported: the modern (0x1041) device exposes
+     * its registers through PCI capabilities, not BAR0 I/O offsets. */
     const struct pci_device *dev = NULL;
+    bool saw_modern = false;
     for (uint64_t i = 0; i < pci_device_count(); i++) {
         const struct pci_device *d = pci_device_at(i);
-        if (d != NULL && d->vendor_id == VIRTIO_VENDOR_ID &&
-            (d->device_id == VIRTIO_NET_DEVICE_ID_LEGACY ||
-             d->device_id == VIRTIO_NET_DEVICE_ID_MODERN)) {
+        if (d == NULL || d->vendor_id != VIRTIO_VENDOR_ID) continue;
+        if (d->device_id == VIRTIO_NET_DEVICE_ID_LEGACY) {
             dev = d;
             break;
         }
+        if (d->device_id == VIRTIO_NET_DEVICE_ID_MODERN) {
+            saw_modern = true;
+        }
     }
-    
+
     if (dev == NULL) {
-        kprintf("VirtIO-net: no device found\n");
+        if (saw_modern) {
+            kprintf("VirtIO-net: only a modern (0x1041) device is present; "
+                    "this driver implements the legacy interface\n");
+        }
         return false;
     }
-    
-    /* Get I/O base from BAR0. */
-    if (dev->bars[0].base == 0 || !dev->bars[0].is_io) {
-        kprintf("VirtIO-net: BAR0 is not I/O\n");
+
+    if (dev->bar_count == 0 || dev->bars[0].base == 0 || !dev->bars[0].is_io ||
+        dev->bars[0].size < 0x14) {
+        kprintf("VirtIO-net: BAR0 is not a usable I/O window\n");
         return false;
     }
     io_base = (uint16_t)dev->bars[0].base;
-    
-    /* Reset device. */
-    virtio_outb(VIRTIO_PCI_STATUS, 0);
-    
-    /* Acknowledge. */
-    virtio_outb(VIRTIO_PCI_STATUS, VIRTIO_STATUS_ACKNOWLEDGE);
-    
-    /* Driver. */
-    virtio_outb(VIRTIO_PCI_STATUS, VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER);
-    
-    /* Read features. */
-    uint32_t features = virtio_inl(VIRTIO_PCI_HOST_FEATURES);
-    
-    /* Accept MAC feature. */
+
+    /* Reset, then bring the device up through the required status ladder. */
+    vio_outb(VIRTIO_PCI_STATUS, 0);
+    vio_outb(VIRTIO_PCI_STATUS, VIRTIO_STATUS_ACKNOWLEDGE);
+    vio_outb(VIRTIO_PCI_STATUS,
+             VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER);
+
+    uint32_t features = vio_inl(VIRTIO_PCI_HOST_FEATURES);
     uint32_t guest_features = 0;
-    if (features & (1 << VIRTIO_NET_F_MAC)) {
-        guest_features |= (1 << VIRTIO_NET_F_MAC);
+    if (features & (1u << VIRTIO_NET_F_MAC)) {
+        guest_features |= (1u << VIRTIO_NET_F_MAC);
     }
-    virtio_outl(VIRTIO_PCI_GUEST_FEATURES, guest_features);
-    
-    /* Features OK. */
-    virtio_outb(VIRTIO_PCI_STATUS, VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK);
-    
-    /* Read MAC address from config space. */
-    if (features & (1 << VIRTIO_NET_F_MAC)) {
-        for (int i = 0; i < 6; i++) {
-            mac_address[i] = virtio_inb(VIRTIO_PCI_CONFIG + i);
-        }
+    if (features & (1u << VIRTIO_NET_F_STATUS)) {
+        guest_features |= (1u << VIRTIO_NET_F_STATUS);
+        link_feature = true;
     }
-    
-    /* Setup queues. */
-    if (!setup_virtqueue(0, &rx_desc, &rx_avail, &rx_used)) {
-        kprintf("VirtIO-net: RX queue setup failed\n");
+    /* Never negotiate MRG_RXBUF: this driver hands out one buffer per packet
+     * and does not understand the multi-buffer format. */
+
+    vio_outl(VIRTIO_PCI_GUEST_FEATURES, guest_features);
+    vio_outb(VIRTIO_PCI_STATUS, VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER |
+                                    VIRTIO_STATUS_FEATURES_OK);
+
+    uint8_t status = vio_inb(VIRTIO_PCI_STATUS);
+    if ((status & VIRTIO_STATUS_FEATURES_OK) == 0) {
+        kprintf("VirtIO-net: device rejected the negotiated features (status 0x%02x)\n",
+                (unsigned)status);
+        vio_outb(VIRTIO_PCI_STATUS, VIRTIO_STATUS_FAILED);
         return false;
     }
-    if (!setup_virtqueue(1, &tx_desc, &tx_avail, &tx_used)) {
-        kprintf("VirtIO-net: TX queue setup failed\n");
-        return false;
-    }
-    
-    /* Allocate RX buffers. */
-    for (int i = 0; i < VIRTIO_NET_QUEUE_SIZE; i++) {
-        rx_buffers[i] = kmalloc(RX_BUF_SIZE);
-        if (rx_buffers[i] == NULL) {
-            kprintf("VirtIO-net: out of memory for RX buffers\n");
-            return false;
+
+    if (guest_features & (1u << VIRTIO_NET_F_MAC)) {
+        for (int i = 0; i < ETH_ADDR_LEN; i++) {
+            mac_address[i] = vio_inb((uint16_t)(VIRTIO_PCI_CONFIG + i));
         }
+    } else {
+        uint8_t fallback[ETH_ADDR_LEN] = {0x02, 0x45, 0x43, 0x48, 0x4F, 0x53};
+        for (int i = 0; i < ETH_ADDR_LEN; i++) mac_address[i] = fallback[i];
     }
-    
-    /* Allocate TX buffers. */
-    for (int i = 0; i < VIRTIO_NET_QUEUE_SIZE; i++) {
-        tx_buffers[i] = kmalloc(TX_BUF_SIZE);
-        if (tx_buffers[i] == NULL) {
-            kprintf("VirtIO-net: out of memory for TX buffers\n");
-            return false;
-        }
+
+    if (!setup_queue(0, &rx_vq, rx_ring_memory)) return false;
+    if (!setup_queue(1, &tx_vq, tx_ring_memory)) return false;
+
+    /* Offer receive buffers. */
+    rx_published = 0;
+    for (uint16_t i = 0; i < ACTIVE_DESCRIPTORS; i++) {
+        publish_rx(i);
     }
-    
-    /* Populate RX queue. */
-    for (int i = 0; i < VIRTIO_NET_QUEUE_SIZE; i++) {
-        rx_desc[i].addr = (uint64_t)rx_buffers[i];
-        rx_desc[i].len = RX_BUF_SIZE;
-        rx_desc[i].flags = VIRTQ_DESC_F_WRITE;
-        rx_desc[i].next = 0;
-        rx_avail->ring[i] = i;
-    }
-    rx_avail->idx = VIRTIO_NET_QUEUE_SIZE;
-    
-    /* Driver OK. */
-    virtio_outb(VIRTIO_PCI_STATUS, VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER |
-                VIRTIO_STATUS_FEATURES_OK | VIRTIO_STATUS_DRIVER_OK);
-    
+
+    tx_submitted = 0;
+    tx_completed = 0;
+
+    vio_outb(VIRTIO_PCI_STATUS, VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER |
+                                    VIRTIO_STATUS_FEATURES_OK |
+                                    VIRTIO_STATUS_DRIVER_OK);
+
+    /* Acknowledge anything the device raised while we configured it. */
+    (void)vio_inb(VIRTIO_PCI_ISR);
+
     ready = true;
-    kprintf("VirtIO-net: initialized, MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
-            mac_address[0], mac_address[1], mac_address[2],
-            mac_address[3], mac_address[4], mac_address[5]);
+    kprintf("VirtIO-net: legacy device at I/O 0x%04x, queues %u/%u, "
+            "%u descriptors resident, MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
+            (unsigned)io_base, (unsigned)rx_vq.num, (unsigned)tx_vq.num,
+            (unsigned)ACTIVE_DESCRIPTORS, mac_address[0], mac_address[1],
+            mac_address[2], mac_address[3], mac_address[4], mac_address[5]);
     return true;
 }
 
-bool virtio_net_ready(void) {
-    return ready;
+bool virtio_net_ready(void) { return ready; }
+
+bool virtio_net_link_up(void) {
+    if (!ready) return false;
+    if (!link_feature) return true; /* no status word: assume up */
+    return (vio_inw((uint16_t)(VIRTIO_PCI_CONFIG + 6)) & VIRTIO_NET_S_LINK_UP) != 0;
 }
 
 uint64_t virtio_net_mac(uint8_t *mac) {
     if (!ready || mac == NULL) return 0;
-    for (int i = 0; i < 6; i++) mac[i] = mac_address[i];
-    return 6;
+    for (int i = 0; i < ETH_ADDR_LEN; i++) mac[i] = mac_address[i];
+    return ETH_ADDR_LEN;
 }
 
 int virtio_net_send(const void *data, uint64_t length) {
-    if (!ready || data == NULL || length == 0 || length > TX_BUF_SIZE - VIRTIO_NET_HDR_SIZE) {
+    if (!ready || data == NULL || length == 0 ||
+        length > TX_BUF_SIZE - VIRTIO_NET_HDR_SIZE) {
         return -1;
     }
-    
-    /* Find free descriptor. */
-    uint16_t idx = tx_free_head;
-    tx_free_head = (tx_free_head + 1) % VIRTIO_NET_QUEUE_SIZE;
-    
-    /* Setup descriptor. */
-    struct virtio_net_hdr *hdr = (struct virtio_net_hdr *)tx_buffers[idx];
+
+    reclaim_tx();
+
+    if ((uint16_t)(tx_submitted - tx_completed) >= ACTIVE_DESCRIPTORS) {
+        stats.tx_busy++;
+        return -1; /* every descriptor is still owned by the device */
+    }
+
+    uint16_t slot = (uint16_t)(tx_submitted % ACTIVE_DESCRIPTORS);
+    uint8_t *buffer = tx_buffers[slot];
+
+    struct virtio_net_hdr *hdr = (struct virtio_net_hdr *)buffer;
     hdr->flags = 0;
     hdr->gso_type = 0;
     hdr->hdr_len = 0;
     hdr->gso_size = 0;
     hdr->csum_start = 0;
     hdr->csum_offset = 0;
-    
-    /* Copy data after header. */
-    uint8_t *buf = tx_buffers[idx] + VIRTIO_NET_HDR_SIZE;
-    const uint8_t *src = data;
-    for (uint64_t i = 0; i < length; i++) buf[i] = src[i];
-    
-    tx_desc[idx].addr = (uint64_t)tx_buffers[idx];
-    tx_desc[idx].len = VIRTIO_NET_HDR_SIZE + (uint32_t)length;
-    tx_desc[idx].flags = 0;
-    tx_desc[idx].next = 0;
-    
-    /* Add to available ring. */
-    tx_avail->ring[tx_avail->idx % VIRTIO_NET_QUEUE_SIZE] = idx;
+
+    const uint8_t *source = data;
+    for (uint64_t i = 0; i < length; i++) {
+        buffer[VIRTIO_NET_HDR_SIZE + i] = source[i];
+    }
+
+    uint64_t physical = vmm_virt_to_phys((uint64_t)buffer);
+    if (physical == 0) {
+        stats.tx_errors++;
+        return -1;
+    }
+
+    tx_vq.desc[slot].addr = physical;
+    tx_vq.desc[slot].len = (uint32_t)(VIRTIO_NET_HDR_SIZE + length);
+    tx_vq.desc[slot].flags = 0;
+    tx_vq.desc[slot].next = 0;
+
+    tx_vq.avail->ring[tx_vq.next_avail % tx_vq.num] = slot;
     __sync_synchronize();
-    tx_avail->idx++;
+    tx_vq.next_avail++;
+    tx_vq.avail->idx = tx_vq.next_avail;
     __sync_synchronize();
-    
-    /* Notify. */
-    virtio_outw(VIRTIO_PCI_QUEUE_NOTIFY, 1);
-    
+
+    vio_outw(VIRTIO_PCI_QUEUE_NOTIFY, 1);
+
+    tx_submitted++;
+    stats.tx_packets++;
     return (int)length;
 }
 
@@ -263,41 +341,51 @@ int virtio_net_recv(void *buffer, uint64_t max_length) {
     if (!ready || buffer == NULL || max_length == 0) {
         return -1;
     }
-    
-    /* Check if any packets received. */
-    if (rx_used->idx == rx_last_used) {
-        return 0; /* No new packets. */
+
+    if (rx_vq.last_used == rx_vq.used->idx) {
+        return 0;
     }
-    
-    uint16_t desc_idx = rx_used->ring[rx_last_used % VIRTIO_NET_QUEUE_SIZE].id;
-    uint32_t len = rx_used->ring[rx_last_used % VIRTIO_NET_QUEUE_SIZE].len;
-    rx_last_used++;
-    
-    /* Skip VirtIO header. */
-    uint64_t data_len = len - VIRTIO_NET_HDR_SIZE;
-    if (data_len > max_length) data_len = max_length;
-    
-    uint8_t *src = rx_buffers[desc_idx] + VIRTIO_NET_HDR_SIZE;
-    uint8_t *dst = buffer;
-    for (uint64_t i = 0; i < data_len; i++) dst[i] = src[i];
-    
-    /* Return buffer to RX queue. */
-    rx_desc[desc_idx].addr = (uint64_t)rx_buffers[desc_idx];
-    rx_desc[desc_idx].len = RX_BUF_SIZE;
-    rx_desc[desc_idx].flags = VIRTQ_DESC_F_WRITE;
-    rx_avail->ring[rx_avail->idx % VIRTIO_NET_QUEUE_SIZE] = desc_idx;
-    __sync_synchronize();
-    rx_avail->idx++;
-    __sync_synchronize();
-    
-    return (int)data_len;
+
+    const struct virtq_used_elem *element =
+        &rx_vq.used->ring[rx_vq.last_used % rx_vq.num];
+    uint16_t descriptor = (uint16_t)element->id;
+    uint32_t written = element->len;
+    rx_vq.last_used++;
+
+    if (descriptor >= ACTIVE_DESCRIPTORS) {
+        stats.rx_dropped++;
+        return -1;
+    }
+    uint64_t available = written;
+    if (available > RX_BUF_SIZE) available = RX_BUF_SIZE;
+    if (available < VIRTIO_NET_HDR_SIZE) {
+        stats.rx_dropped++;
+        publish_rx(descriptor); /* hand the buffer back regardless */
+        return -1;
+    }
+
+    uint64_t data_length = available - VIRTIO_NET_HDR_SIZE;
+    if (data_length > max_length) {
+        stats.rx_truncated++;
+        data_length = max_length;
+    }
+
+    const uint8_t *source = rx_buffers[descriptor] + VIRTIO_NET_HDR_SIZE;
+    uint8_t *destination = buffer;
+    for (uint64_t i = 0; i < data_length; i++) {
+        destination[i] = source[i];
+    }
+
+    publish_rx(descriptor);
+    stats.rx_packets++;
+    return (int)data_length;
 }
+
+const struct virtio_net_stats *virtio_net_get_stats(void) { return &stats; }
 
 void virtio_net_poll(void) {
     if (!ready) return;
-    /* Process used ring updates. */
-    while (rx_used->idx != rx_last_used) {
-        /* Packets available; user should call recv. */
-        break;
-    }
+    /* Reading the ISR acknowledges the interrupt the device raised. */
+    (void)vio_inb(VIRTIO_PCI_ISR);
+    reclaim_tx();
 }

@@ -39,4 +39,7 @@ void console_hide_cursor(void);
 void console_swap_buffers(void);
 bool console_double_buffered(void);
 
+/* Draws into an off-screen surface and checks the geometry; no display needed. */
+bool console_self_test(void);
+
 #endif /* ECHOS_CONSOLE_H */

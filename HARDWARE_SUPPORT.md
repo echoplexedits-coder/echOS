@@ -25,6 +25,7 @@
 - AHCI SATA controllers
 - ATA/IDE (via AHCI emulation)
 - FAT32 filesystem (read/write)
+- GPT partition tables (read only; no partition device is created yet)
 
 ### Input
 - PS/2 keyboard (scancode set 1, US layout)
@@ -33,7 +34,18 @@
 ### Display
 - Linear framebuffer (32-bit RGB, via Limine)
 - 8x8 bitmap font at 2x scale (16x16 cells)
+- Drawing primitives (rect, line, circle, blit) checked against an
+  off-screen buffer at boot
+- Software cursor with save-under (moves without leaving a trail)
 - Serial console (COM1, 16550 UART)
+
+### Networking
+- VirtIO-net PCI devices, legacy I/O interface (0x1000) only
+- Ethernet, ARP (cache and pending queue), IPv4, ICMP echo, UDP
+- DHCP client and DNS query encoder (no live lease or lookup has been
+  verified: no QEMU run has attached a NIC yet)
+- The checksum, address, ARP, DHCP and DNS code is exercised by a boot
+  self-test; the device path itself is UNVERIFIED
 
 ### Timers
 - PIT (Programmable Interval Timer) at 100 Hz
@@ -52,7 +64,9 @@
 
 - USB (xHCI, USB keyboard/mouse) — NOT IMPLEMENTED
 - NVMe — NOT IMPLEMENTED
-- Networking (Ethernet, WiFi) — NOT IMPLEMENTED
+- Modern VirtIO-net (0x1041, PCI capabilities) — NOT IMPLEMENTED
+- WiFi, physical Ethernet MAC drivers — NOT IMPLEMENTED
+- TCP connection management, HTTP and sockets — NOT IMPLEMENTED
 - Audio — NOT IMPLEMENTED
 - SMP (multi-core) — NOT IMPLEMENTED
 - 5-level paging — NOT IMPLEMENTED
