@@ -160,6 +160,30 @@ int printf(const char *format, ...) {
             case 'u':
                 total += print_uint((uint64_t)va_arg(arguments, unsigned));
                 break;
+            case 'l':
+                /* Length modifier: `%llu` and friends read a 64-bit value. */
+                at++;
+                if (*at == 'l') at++;
+                switch (*at) {
+                    case 'u':
+                        total += print_uint(
+                            (uint64_t)va_arg(arguments, unsigned long long));
+                        break;
+                    case 'd':
+                    case 'i':
+                        total += print_int((int64_t)va_arg(arguments, long long));
+                        break;
+                    case 'x':
+                        total += print_hex(
+                            (uint64_t)va_arg(arguments, unsigned long long));
+                        break;
+                    default: {
+                        char pair[4] = {'%', 'l', *at, '\0'};
+                        total += print(pair);
+                        break;
+                    }
+                }
+                break;
             case 'x':
                 total += print_hex((uint64_t)va_arg(arguments, unsigned));
                 break;

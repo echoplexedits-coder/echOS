@@ -13,6 +13,9 @@
 #                  (used by scripts/test-input.sh to inject input)
 #   ECHOS_DISK     SATA disk image to attach (default: build/testdisk.img
 #                  when it exists; set to "none" to boot without a disk)
+#   ECHOS_NET      when non-empty, attach a VirtIO-net NIC on QEMU user-mode
+#                  networking (the guest sees 10.0.2.15/24 with gateway 10.0.2.2)
+#   ECHOS_NET_CAPTURE  with ECHOS_NET, also dump the NIC's traffic to this file
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -39,6 +42,17 @@ if [ "$DISK" != "none" ] && [ -f "$DISK" ]; then
     set -- "$@" \
         -drive "file=$DISK,format=raw,if=none,id=echosdisk" \
         -device "ide-hd,drive=echosdisk"
+fi
+
+# Optional emulated NIC. The network tests set ECHOS_NET=1 so the kernel
+# really sees a device; a plain boot has none and must stay unaffected.
+if [ -n "${ECHOS_NET:-}" ]; then
+    set -- "$@" -netdev "user,id=echosnet" \
+        -device "virtio-net-pci,netdev=echosnet"
+    if [ -n "${ECHOS_NET_CAPTURE:-}" ]; then
+        set -- "$@" -object \
+            "filter-dump,id=echosnet-dump,netdev=echosnet,file=$ECHOS_NET_CAPTURE"
+    fi
 fi
 
 if [ -n "${ECHOS_MONITOR:-}" ]; then

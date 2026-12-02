@@ -86,7 +86,12 @@ sources="user/bin/hello.c \
          user/bin/mv.c \
          user/bin/shell.c \
          user/bin/lspci.c \
-         user/bin/echopkg.c"
+         user/bin/echopkg.c \
+         user/bin/ip.c \
+         user/bin/netstat.c \
+         user/bin/ping.c \
+         user/bin/nslookup.c \
+         user/bin/udptest.c"
 
 runtime="user/runtime/crt0.S \
          user/runtime/syscall.S \

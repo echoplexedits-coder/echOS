@@ -83,6 +83,10 @@
 #define SYS_TCGETPGRP   49 /* tcgetpgrp(fd)           - foreground pgrp or -errno */
 #define SYS_TCSETPGRP   50 /* tcsetpgrp(fd, pgrp)     - 0 or -errno            */
 #define SYS_PCILIST     51 /* pcilist()              - print PCI devices  */
-#define SYS_SYSCALL_COUNT 52
+#define SYS_NETINFO     52 /* netinfo(&info, len)    - 0 or -errno        */
+#define SYS_NETPING     53 /* netping(ip, count, &r) - replies or -errno  */
+#define SYS_NETDNS      54 /* netdns(name, &ip)      - 0 or -errno        */
+#define SYS_NETUDP      55 /* netudp(port, buf, len) - reply length or -errno */
+#define SYS_SYSCALL_COUNT 56
 
 #endif /* ECHOS_SYSCALL_NUMBERS_H */

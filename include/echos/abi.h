@@ -526,4 +526,48 @@ struct echos_meminfo {
     uint64_t threads;      /* threads created since boot                 */
 };
 
+/* SYS_NETINFO: the live configuration and the stack's own counters.
+ * Addresses are the numeric values the kernel uses (10.0.2.15 is 0x0A00020F),
+ * not wire order: user programs format them, they never put them on a wire. */
+#define ECHOS_NET_MAC_LEN 6
+
+struct echos_netinfo {
+    uint32_t ip;
+    uint32_t netmask;
+    uint32_t gateway;
+    uint32_t dns;
+    uint8_t mac[ECHOS_NET_MAC_LEN];
+    uint8_t configured; /* a lease has been accepted          */
+    uint8_t link_up;    /* the device reports carrier         */
+    uint8_t device_up;  /* a VirtIO-net device was initialised */
+    uint8_t padding;
+    uint64_t rx_packets;
+    uint64_t tx_packets;
+    uint64_t tx_dropped;
+    uint64_t arp_requests;
+    uint64_t arp_cache_hits;
+    uint64_t icmp_replies_received;
+    uint64_t udp_received;
+    uint64_t tcp_segments;
+    uint64_t checksum_errors;
+    uint64_t dhcp_offers;
+    uint64_t dhcp_acks;
+    uint64_t dns_answers;
+};
+
+/* SYS_NETPING: round-trip times are milliseconds, rounded down. */
+struct echos_netping {
+    uint32_t sent;
+    uint32_t replies;
+    uint32_t min_ms;
+    uint32_t max_ms;
+    uint32_t avg_ms;
+    uint32_t padding;
+};
+
+/* Longest hostname SYS_NETDNS accepts, including the terminating NUL. */
+#define ECHOS_NETDNS_NAME_MAX 254
+/* Largest payload SYS_NETUDP exchanges, including the echoed reply. */
+#define ECHOS_NETUDP_MAX 512
+
 #endif /* ECHOS_ABI_H */

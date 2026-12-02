@@ -287,4 +287,16 @@ bool net_self_test(void);
  * NETTEST line per stage with PASS, FAIL, BLOCKED or SKIP. */
 void net_runtime_test(void);
 
+/*
+ * The blocking helpers below poll the receive path while they wait. When they
+ * are called from a system call the CPU holds the interrupt flag clear for the
+ * duration of the gate, so the timer would never advance and every deadline
+ * would be unreachable. A caller in that situation installs a hook here; the
+ * wait loops invoke it on every iteration, which gives the caller a place to
+ * re-enable interrupts for a moment. Outside a syscall the hook is NULL and the
+ * loops just spin.
+ */
+typedef void (*net_wait_hook)(void);
+void net_set_wait_hook(net_wait_hook hook);
+
 #endif /* ECHOS_NET_H */

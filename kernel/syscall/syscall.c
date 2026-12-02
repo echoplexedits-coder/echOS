@@ -32,10 +32,14 @@
 #include <echos/clock.h>
 #include <echos/console.h>
 #include <echos/pci.h>
+#include <echos/net.h>
+#include <echos/virtio_net.h>
 #include <echos/pipe.h>
 #include <echos/signal.h>
 #include <echos/tty.h>
 #include <echos/irq.h>
+#include <echos/idt.h>
+#include <echos/io.h>
 #include <echos/kprintf.h>
 #include <echos/panic.h>
 #include <echos/abi.h>
@@ -1252,6 +1256,21 @@ void syscall_init(void) {
     syscall_sleeps = 0;
 }
 
+/*
+ * Called from the network wait loops while a system call is blocked in them.
+ * The `int 0x80` gate runs with interrupts masked, so without this the PIT could
+ * not advance and no network deadline would ever expire. Interrupts are enabled
+ * only for the duration of one poll iteration and the original state is
+ * restored immediately.
+ */
+static void net_syscall_relax(void) {
+    uint64_t flags;
+    __asm__ volatile("pushfq; popq %0" : "=r"(flags));
+    interrupts_enable();
+    __asm__ volatile("pause");
+    if ((flags & 0x200) == 0) interrupts_disable();
+}
+
 void syscall_dispatch(struct interrupt_frame *frame) {
     /*
      * Vector 0x80 is ring 3's only door into the kernel. A frame claiming CPL 0
@@ -1641,6 +1660,171 @@ void syscall_dispatch(struct interrupt_frame *frame) {
                 syscall_rejects++;
             }
             break;
+
+        case SYS_NETINFO: {
+            if (!user_range(space, frame->rdi, sizeof(struct echos_netinfo))) {
+                result = -ECHOS_EFAULT;
+                break;
+            }
+            struct echos_netinfo info;
+            for (uint64_t i = 0; i < sizeof(info); i++) {
+                ((uint8_t *)&info)[i] = 0;
+            }
+            const struct net_config *cfg = net_get_config();
+            const struct net_stats *st = net_get_stats();
+            info.ip = cfg->ip;
+            info.netmask = cfg->netmask;
+            info.gateway = cfg->gateway;
+            info.dns = cfg->dns;
+            for (int i = 0; i < ECHOS_NET_MAC_LEN; i++) info.mac[i] = cfg->mac[i];
+            info.configured = cfg->configured ? 1 : 0;
+            info.link_up = net_link_up() ? 1 : 0;
+            info.device_up = virtio_net_ready() ? 1 : 0;
+            info.rx_packets = st->rx_packets;
+            info.tx_packets = st->tx_packets;
+            info.tx_dropped = st->tx_dropped;
+            info.arp_requests = st->arp_requests_sent;
+            info.arp_cache_hits = st->arp_cache_hits;
+            info.icmp_replies_received = st->icmp_echo_received;
+            info.udp_received = st->udp_received;
+            info.tcp_segments = st->tcp_segments;
+            info.checksum_errors = st->checksum_errors;
+            info.dhcp_offers = st->dhcp_offers;
+            info.dhcp_acks = st->dhcp_acks;
+            info.dns_answers = st->dns_answers;
+            result = copy_to_user(space, frame->rdi, &info, sizeof(info))
+                         ? 0
+                         : -ECHOS_EFAULT;
+            break;
+        }
+
+        case SYS_NETPING: {
+            uint32_t target = (uint32_t)frame->rdi;
+            uint64_t count = frame->rsi;
+            if (count == 0 || count > 10) {
+                result = -ECHOS_EINVAL;
+                break;
+            }
+            if (!user_range(space, frame->rdx, sizeof(struct echos_netping))) {
+                result = -ECHOS_EFAULT;
+                break;
+            }
+            if (!net_ready()) {
+                result = -ECHOS_ENODEV;
+                break;
+            }
+
+            struct net_ping_result outcome;
+            net_set_wait_hook(net_syscall_relax);
+            (void)net_ping(target, (uint16_t)count, 50, &outcome);
+            net_set_wait_hook(NULL);
+
+            uint32_t hz = timer_frequency() ? timer_frequency() : 100;
+            struct echos_netping report;
+            report.sent = outcome.sent;
+            report.replies = outcome.replies;
+            report.min_ms = (outcome.min_ticks * 1000u) / hz;
+            report.max_ms = (outcome.max_ticks * 1000u) / hz;
+            report.avg_ms = outcome.replies
+                                ? (outcome.total_ticks * 1000u) / (outcome.replies * hz)
+                                : 0;
+            report.padding = 0;
+            result = copy_to_user(space, frame->rdx, &report, sizeof(report))
+                         ? (int64_t)report.replies
+                         : -ECHOS_EFAULT;
+            break;
+        }
+
+        case SYS_NETDNS: {
+            if (!user_range(space, frame->rsi, sizeof(uint32_t))) {
+                result = -ECHOS_EFAULT;
+                break;
+            }
+            char name[ECHOS_NETDNS_NAME_MAX];
+            uint64_t length = 0;
+            bool terminated = false;
+            while (length < sizeof(name)) {
+                char c;
+                if (!copy_from_user(space, frame->rdi + length, &c, 1)) {
+                    result = -ECHOS_EFAULT;
+                    break;
+                }
+                name[length++] = c;
+                if (c == '\0') {
+                    terminated = true;
+                    break;
+                }
+            }
+            if (!terminated || length < 2) {
+                result = -ECHOS_ENAMETOOLONG;
+                break;
+            }
+            if (!net_ready() || net_get_config()->dns == 0) {
+                result = -ECHOS_ENODEV;
+                break;
+            }
+
+            uint32_t resolved = 0;
+            net_set_wait_hook(net_syscall_relax);
+            bool found = net_dns_lookup(name, &resolved, 100);
+            net_set_wait_hook(NULL);
+
+            if (!found) {
+                result = -ECHOS_EAGAIN;
+                break;
+            }
+            result = copy_to_user(space, frame->rsi, &resolved, sizeof(resolved))
+                         ? 0
+                         : -ECHOS_EFAULT;
+            break;
+        }
+
+        case SYS_NETUDP: {
+            uint64_t port = frame->rdi;
+            uint64_t length = frame->rdx;
+            if (port == 0 || port > 65535 || length == 0 ||
+                length > ECHOS_NETUDP_MAX) {
+                result = -ECHOS_EINVAL;
+                break;
+            }
+            if (!user_range(space, frame->rsi, length)) {
+                result = -ECHOS_EFAULT;
+                break;
+            }
+            if (!net_ready()) {
+                result = -ECHOS_ENODEV;
+                break;
+            }
+            uint32_t gateway = net_get_config()->gateway;
+            if (gateway == 0) {
+                result = -ECHOS_ENODEV;
+                break;
+            }
+
+            uint8_t request[ECHOS_NETUDP_MAX];
+            uint8_t reply[ECHOS_NETUDP_MAX];
+            if (!copy_from_user(space, frame->rsi, request, length)) {
+                result = -ECHOS_EFAULT;
+                break;
+            }
+
+            uint64_t reply_length = 0;
+            net_set_wait_hook(net_syscall_relax);
+            bool exchanged = net_udp_exchange(gateway, (uint16_t)port, 47001,
+                                              request, length, reply,
+                                              sizeof(reply), &reply_length, 100);
+            net_set_wait_hook(NULL);
+
+            if (!exchanged) {
+                result = -ECHOS_EAGAIN;
+                break;
+            }
+            if (reply_length > length) reply_length = length;
+            result = copy_to_user(space, frame->rsi, reply, reply_length)
+                         ? (int64_t)reply_length
+                         : -ECHOS_EFAULT;
+            break;
+        }
 
         case SYS_PCILIST:
             pci_print_devices();

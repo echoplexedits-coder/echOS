@@ -1045,6 +1045,19 @@ void net_poll(void) {
 
 /* ---- blocking helpers -------------------------------------------------- */
 
+static net_wait_hook wait_hook;
+
+void net_set_wait_hook(net_wait_hook hook) { wait_hook = hook; }
+
+/*
+ * One iteration of a wait loop: let the caller (a system call) re-enable
+ * interrupts so the timer keeps advancing, then idle the pipeline briefly.
+ */
+static void net_relax(void) {
+    if (wait_hook != NULL) wait_hook();
+    __asm__ volatile("pause");
+}
+
 bool net_arp_resolve(uint32_t ip, uint8_t *mac_out, uint32_t timeout_ticks) {
     uint8_t mac[ETH_ADDR_LEN];
     if (net_arp_lookup(ip, mac)) {
@@ -1060,7 +1073,7 @@ bool net_arp_resolve(uint32_t ip, uint8_t *mac_out, uint32_t timeout_ticks) {
             if (mac_out != NULL) kcopy(mac_out, mac, ETH_ADDR_LEN);
             return true;
         }
-        __asm__ volatile("pause");
+        net_relax();
     }
     return false;
 }
@@ -1091,7 +1104,7 @@ bool net_ping(uint32_t dst_ip, uint16_t count, uint32_t timeout_ticks,
         uint64_t deadline = timer_ticks() + timeout_ticks;
         while (timer_ticks() < deadline && !icmp_wait.done) {
             net_poll();
-            __asm__ volatile("pause");
+            net_relax();
         }
         icmp_wait.active = false;
 
@@ -1124,7 +1137,7 @@ bool net_dns_lookup(const char *name, uint32_t *out_ip, uint32_t timeout_ticks) 
             *out_ip = dns_result_ip;
             return true;
         }
-        __asm__ volatile("pause");
+        net_relax();
     }
     return false;
 }
@@ -1156,7 +1169,7 @@ bool net_udp_exchange(uint32_t dst_ip, uint16_t dst_port, uint16_t src_port,
             udp_rx_active = false;
             return true;
         }
-        __asm__ volatile("pause");
+        net_relax();
     }
     udp_rx_active = false;
     return false;
@@ -1241,7 +1254,7 @@ bool net_tcp_connect(struct net_tcp_conn *conn, uint32_t dst_ip,
                 tcp_send_segment(conn, TCP_FLAG_ACK, NULL, 0, conn->snd_nxt);
                 return true;
             }
-            __asm__ volatile("pause");
+            net_relax();
         }
     }
 
@@ -1274,7 +1287,7 @@ int net_tcp_send(struct net_tcp_conn *conn, const void *data, uint64_t length,
             if ((int32_t)(conn->snd_una - (start_seq + (uint32_t)length)) >= 0) {
                 return (int)length;
             }
-            __asm__ volatile("pause");
+            net_relax();
         }
     }
     return -1;
@@ -1299,7 +1312,7 @@ int net_tcp_recv(struct net_tcp_conn *conn, void *buffer, uint64_t max,
         if (conn->fin && conn->rx_length == 0) return 0;
         if (timer_ticks() >= deadline) return 0;
         net_poll();
-        __asm__ volatile("pause");
+        net_relax();
     }
 }
 
@@ -1328,7 +1341,7 @@ bool net_tcp_close(struct net_tcp_conn *conn, uint32_t timeout_ticks) {
                 acked = true;
                 break;
             }
-            __asm__ volatile("pause");
+            net_relax();
         }
     }
 
@@ -1339,7 +1352,7 @@ bool net_tcp_close(struct net_tcp_conn *conn, uint32_t timeout_ticks) {
         uint64_t deadline = timer_ticks() + timeout_ticks;
         while (timer_ticks() < deadline && !conn->fin && !conn->reset) {
             net_poll();
-            __asm__ volatile("pause");
+            net_relax();
         }
         conn->state = conn->fin ? NET_TCP_TIME_WAIT : NET_TCP_CLOSED;
     } else {
