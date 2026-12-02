@@ -1,8 +1,8 @@
 EchOS Build Information
 =======================
 
-Version: 0.3 (Milestone 18)
-Build Date: 2026-12-01
+Version: 0.4 (networking bring-up)
+Build Date: 2026-12-02
 
 Toolchain:
   Compiler: GCC 13.3.0 (host gcc, freestanding mode)
@@ -10,6 +10,7 @@ Toolchain:
   Linker: GNU ld (via gcc -nostdlib)
   ISO tool: xorriso 1.5.6
   Bootloader: Limine 12.11.2 (pinned, SHA-256 verified)
+  Emulator: QEMU 8.2.2 (q35, TCG)
 
 Target:
   Architecture: x86_64
@@ -19,21 +20,32 @@ Target:
 
 Build targets:
   make kernel     - compile and link build/echos.elf
-  make user       - build 37 native user programs
+  make user       - build 44 native user programs
   make iso        - build hybrid BIOS/UEFI ISO
   make testdisk   - build 64 MiB FAT32 test disk
-  make test       - full automated test suite
+  make test       - full automated boot test suite
+  scripts/test-network.sh   - VirtIO-net runtime verification (attaches a NIC)
+  scripts/test-net-tools.sh - ip/netstat/ping/nslookup/udptest from the shell
 
 Source statistics:
-  Kernel C files: 40+
-  Kernel assembly files: 6
-  User programs: 37
-  System calls: 51 (0-50)
+  Kernel C files: 41
+  Kernel assembly files: 4
+  User programs: 44
+  System calls: 56 (0-55)
   Signals: 22 (1-22 usable, 32 total)
   Process slots: 32
   Descriptor slots per process: 16
 
+Networking status:
+  VirtIO-net legacy driver (1AF4:1000) VERIFIED against a real emulated device
+  under QEMU: DHCP lease 10.0.2.15/24 via 10.0.2.2, gateway ARP, 3/3 ICMP
+  replies, UDP echo, a real DNS A record, and a TCP connection through
+  TIME-WAIT. The modern device (1AF4:1041) is reported but not driven, and
+  there is no TCP listener or general socket API yet.
+
+Release artifact:
+  dist/echos.iso   (5,326,848 bytes)
+  SHA-256 in SHA256SUMS
+
 Git:
-  Branch: freebuff/dffd06c3af4d943b3878429a
-  HEAD: 109fbf3
-  Commits: 17+
+  Branch: main (pushed), development branch freebuff/dffd06c3af4d943b3878429a

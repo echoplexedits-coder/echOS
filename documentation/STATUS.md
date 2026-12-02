@@ -33,7 +33,7 @@ Status vocabulary: `NOT STARTED`, `IN DEVELOPMENT`, `IMPLEMENTED`,
 | 9 | Process lifecycle, IPC and shell: process table, fork/exec/wait, pipes, console input, directory iteration, user-space shell | TESTED (QEMU only) — 89 processes in a boot, blocking pipes and console reads, 16 applications, an interactive shell driven through the QEMU monitor, every counter back at baseline after 3 churn rounds |
 | 10 | Userspace: C library, file manager, editor, job control | NOT STARTED (a freestanding runtime and a working shell exist) |
 | 11 | Desktop: graphics, window manager, taskbar, applications | NOT STARTED |
-| 12 | Advanced hardware: USB, NVMe, networking, audio, power management | NOT STARTED |
+| 12 | Advanced hardware: USB, NVMe, networking, audio, power management | PARTIAL: VirtIO-net verified on the wire (DHCP, ARP, ICMP, UDP, DNS, minimal TCP); USB, NVMe, audio and power management not started |
 | 13 | Release: stability, security review, real hardware validation | NOT STARTED |
 | 14 | Shell, pipeline and descriptor integrity audit: parser edge cases, pipeline ownership and cleanup, `dup2` accounting, scheduler ready-queue invariant | TESTED (QEMU, BIOS + UEFI) — 74 clean exits, 27 printed refusals, 4-stage pipelines, a `dup2` self-test inside PIPETEST, 40 interactive shell checks |
 | 15 | Writable storage: AHCI write path, FAT32 mutation, VFS write semantics, shell `>`/`>>`, user utilities | COMPILED + STORAGE SUITE WRITTEN; live QEMU run UNVERIFIED in this environment |
@@ -125,7 +125,8 @@ Status vocabulary: `NOT STARTED`, `IN DEVELOPMENT`, `IMPLEMENTED`,
 | Stress and leak test (10 loads, 5 faults, 15 refusals, 3 churn rounds) | TESTED | `Lifecycle : 3 churn rounds, 27 processes, 0 leaked spaces, frames, pipes, descriptors or heap`; `User test : ... heap back to 192 bytes, 0 spaces, 0 frames, 0 open fds, 0 pipes, 0 blocked threads` — the boot test requires those lines verbatim |
 | Sleep and yield (`SYS_SLEEP`, `SYS_YIELD`) | TESTED | `SLEEPTEST: sleep_ticks(0) returned after 0 ticks`, `sleep_ms(50) took 5 ticks`, rounding and wake order checked |
 | Shared memory and message-passing IPC | NOT STARTED | pipes are the only IPC |
-| Drivers: NVMe, USB, audio, network | NOT STARTED | |
+| Driver: network (VirtIO-net legacy) | TESTED | boot `NETTEST` report + `scripts/test-network.sh bios`; DHCP lease, ARP, ICMP, UDP echo, DNS A record, TCP ESTABLISHED/TIME-WAIT |
+| Drivers: NVMe, USB, audio | NOT STARTED | |
 | Userspace: libc, file manager, editor, desktop, packaging | NOT STARTED | the freestanding runtime, 16 applications and a working shell exist; there is no POSIX libc, no editor and no desktop |
 
 ## Build and test status
@@ -405,11 +406,15 @@ Limitations introduced or still present:
 - USB, NVMe, SMP and ACPI power management are **not implemented**, and there
   is no socket API, so no application can open a connection yet;
   `CLOCK_REALTIME` is refused because no wall clock exists.
-- Networking is **partial and untested on the wire**: the VirtIO-net legacy
-  driver and the Ethernet/ARP/IPv4/ICMP/UDP/TCP framing code exist, and the
-  checksum, address, ARP cache, DHCP option and DNS message parsers are
-  covered by a boot self-test. No QEMU run has ever attached a virtio-net
-  device, so "a packet reached the device" is unverified.
+- Networking is **verified on the wire** under QEMU with a real emulated
+  VirtIO-net device: DHCP obtains a lease, the gateway ARP resolves, ICMP echo
+  replies arrive, a UDP datagram is echoed by a host service, DNS returns a
+  real A record, and a TCP client completes HANDSHAKE -> data -> TIME-WAIT.
+  `net_runtime_test()` prints one `NETTEST` line per stage and
+  `scripts/test-network.sh` asserts it. What remains partial: no TCP listener,
+  no socket API for arbitrary programs, no IPv6, no modern (0x1041) VirtIO
+  device support, and the UEFI path with a NIC has not been re-tested inside
+  this environment's command time limit.
 - Writable FAT32, GPT parsing, user accounts and the graphics primitives are
   implemented; storage persistence is covered by `scripts/test-persist.sh`.
   GPT parsing has a synthetic self-test, and the graphics primitives are

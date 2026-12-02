@@ -41,11 +41,14 @@
 
 ### Networking
 - VirtIO-net PCI devices, legacy I/O interface (0x1000) only
-- Ethernet, ARP (cache and pending queue), IPv4, ICMP echo, UDP
-- DHCP client and DNS query encoder (no live lease or lookup has been
-  verified: no QEMU run has attached a NIC yet)
-- The checksum, address, ARP, DHCP and DNS code is exercised by a boot
-  self-test; the device path itself is UNVERIFIED
+- Ethernet, ARP (cache, pending queue, timeout), IPv4, ICMP echo, UDP
+- DHCP client and DNS A lookups, both verified against a real device
+- Minimal TCP client: handshake, data both ways, orderly close, RST
+- VERIFIED under QEMU 8.2.2 / q35 / BIOS with `-device virtio-net-pci`: the
+  device initialises, DHCP binds 10.0.2.15/24 via 10.0.2.2, the gateway ARP
+  resolves, ICMP gets 3/3 replies, UDP echoes through a host service, DNS
+  returns a real A record and a TCP connection reaches TIME-WAIT
+  (`scripts/test-network.sh bios`)
 
 ### Timers
 - PIT (Programmable Interval Timer) at 100 Hz
@@ -64,9 +67,10 @@
 
 - USB (xHCI, USB keyboard/mouse) — NOT IMPLEMENTED
 - NVMe — NOT IMPLEMENTED
-- Modern VirtIO-net (0x1041, PCI capabilities) — NOT IMPLEMENTED
+- Modern VirtIO-net (0x1041, registers behind PCI capabilities) — recognised
+  and reported, NOT driven
 - WiFi, physical Ethernet MAC drivers — NOT IMPLEMENTED
-- TCP connection management, HTTP and sockets — NOT IMPLEMENTED
+- TCP listener, HTTP and a general socket API — NOT IMPLEMENTED
 - Audio — NOT IMPLEMENTED
 - SMP (multi-core) — NOT IMPLEMENTED
 - 5-level paging — NOT IMPLEMENTED
