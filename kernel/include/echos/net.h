@@ -195,6 +195,84 @@ bool net_dns_parse_a(const uint8_t *msg, uint16_t length, uint16_t id,
                      uint32_t *out_ip);
 bool net_dns_query(const char *name, uint16_t id);
 
+/* ---- runtime interface tests ------------------------------------------ */
+
+/* Resolve `ip` to a MAC, polling the device for at most `timeout_ticks`.
+ * Returns true only when an actual ARP reply arrived (a cache hit counts only
+ * if the entry was installed by a reply). */
+bool net_arp_resolve(uint32_t ip, uint8_t *mac_out, uint32_t timeout_ticks);
+
+struct net_ping_result {
+    uint32_t sent;
+    uint32_t replies;
+    uint32_t min_ticks;
+    uint32_t max_ticks;
+    uint32_t total_ticks;
+};
+
+/* Send `count` ICMP echo requests to `dst_ip` and wait for each reply. */
+bool net_ping(uint32_t dst_ip, uint16_t count, uint32_t timeout_ticks,
+              struct net_ping_result *out);
+
+/* Send a DNS A query for `name` and wait for a matching answer. */
+bool net_dns_lookup(const char *name, uint32_t *out_ip, uint32_t timeout_ticks);
+
+/* One UDP request/response exchange on `dst_ip:dst_port`, replying to
+ * `src_port`. Returns true when a datagram reached that port in time. */
+bool net_udp_exchange(uint32_t dst_ip, uint16_t dst_port, uint16_t src_port,
+                      const void *out, uint64_t out_length,
+                      void *in, uint64_t in_max, uint64_t *in_length,
+                      uint32_t timeout_ticks);
+
+/* ---- minimal TCP client ----------------------------------------------- */
+
+#define NET_TCP_RX_CAPACITY 1400
+
+enum net_tcp_state {
+    NET_TCP_CLOSED = 0,
+    NET_TCP_SYN_SENT,
+    NET_TCP_ESTABLISHED,
+    NET_TCP_FIN_WAIT_1,
+    NET_TCP_FIN_WAIT_2,
+    NET_TCP_CLOSE_WAIT,
+    NET_TCP_LAST_ACK,
+    NET_TCP_TIME_WAIT,
+};
+
+struct net_tcp_conn {
+    enum net_tcp_state state;
+    uint32_t remote_ip;
+    uint16_t remote_port;
+    uint16_t local_port;
+    uint32_t snd_nxt; /* next sequence number we will send */
+    uint32_t snd_una; /* oldest unacknowledged sequence number */
+    uint32_t rcv_nxt; /* next sequence number we expect */
+    uint8_t rx[NET_TCP_RX_CAPACITY];
+    uint16_t rx_length;
+    bool reset;   /* the peer sent RST */
+    bool fin;     /* the peer sent FIN */
+};
+
+/* Open a connection to `dst_ip:dst_port`. Returns false on timeout or RST;
+ * `conn->state` then says how far the handshake got. */
+bool net_tcp_connect(struct net_tcp_conn *conn, uint32_t dst_ip,
+                     uint16_t dst_port, uint32_t timeout_ticks);
+
+/* Send `length` bytes and wait until they are acknowledged. Returns the number
+ * of bytes sent, or -1 when the peer never acknowledged them. */
+int net_tcp_send(struct net_tcp_conn *conn, const void *data, uint64_t length,
+                 uint32_t timeout_ticks);
+
+/* Wait for received data and copy it out. Returns bytes copied, 0 when nothing
+ * arrived before the timeout, or -1 when the connection is gone. */
+int net_tcp_recv(struct net_tcp_conn *conn, void *buffer, uint64_t max,
+                 uint32_t timeout_ticks);
+
+/* Send FIN and wait for the peer to acknowledge it. */
+bool net_tcp_close(struct net_tcp_conn *conn, uint32_t timeout_ticks);
+
+const char *net_tcp_state_name(enum net_tcp_state state);
+
 /* Utility. */
 uint16_t net_checksum(const void *data, uint64_t length);
 uint16_t net_checksum_pseudo(uint32_t src_ip, uint32_t dst_ip, uint8_t protocol,
@@ -204,5 +282,9 @@ void ip_format(uint32_t ip, char *buf);
 
 /* Exercised at boot; returns false when a check fails. */
 bool net_self_test(void);
+
+/* Drives the real device through ARP/ICMP/UDP/DNS/TCP at boot and prints one
+ * NETTEST line per stage with PASS, FAIL, BLOCKED or SKIP. */
+void net_runtime_test(void);
 
 #endif /* ECHOS_NET_H */

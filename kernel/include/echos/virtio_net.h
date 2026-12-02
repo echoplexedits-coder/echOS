@@ -29,8 +29,8 @@
 #define VIRTIO_STATUS_FEATURES_OK 8
 #define VIRTIO_STATUS_FAILED 128
 
-/* VirtIO-net feature bits. */
-#define VIRTIO_NET_F_MAC 1
+/* VirtIO-net feature bits (VirtIO 1.2, section 5.1.3). */
+#define VIRTIO_NET_F_MAC 5
 #define VIRTIO_NET_F_STATUS 16
 #define VIRTIO_NET_F_CTRL_VQ 17
 #define VIRTIO_NET_F_MRG_RXBUF 15

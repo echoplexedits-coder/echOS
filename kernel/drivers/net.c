@@ -16,6 +16,7 @@
 #include <echos/virtio_net.h>
 #include <echos/types.h>
 #include <echos/kprintf.h>
+#include <echos/pit.h>
 
 #define ARP_CACHE_SIZE 8
 #define ARP_PENDING_MAX 8
@@ -43,6 +44,36 @@ static uint32_t dhcp_xid = 0x4543484f; /* "ECHO" */
 static bool dhcp_bound;
 static uint32_t dns_last_ip;
 static uint16_t dns_last_id;
+
+/* One outstanding ICMP echo, matched by id and sequence number. A ping is a
+ * synchronous operation, so a single slot is enough and cannot be
+ * mis-attributed. */
+struct icmp_wait {
+    bool active;
+    bool done;
+    uint16_t id;
+    uint16_t seq;
+    uint64_t started;
+    uint32_t elapsed;
+};
+static struct icmp_wait icmp_wait;
+
+/* Result mailbox for an in-flight DNS lookup. */
+static bool dns_result_valid;
+static uint32_t dns_result_ip;
+static uint64_t dns_result_tick;
+static uint16_t dns_expect_id;
+
+/* Single UDP receive slot used by net_udp_exchange(). */
+static bool udp_rx_active;
+static bool udp_rx_ready;
+static uint16_t udp_rx_port;
+static uint8_t *udp_rx_buffer;
+static uint64_t udp_rx_capacity;
+static uint64_t udp_rx_length;
+
+/* The single TCP connection the client tracks. */
+static struct net_tcp_conn *tcp_active;
 
 /* ---- helpers ---------------------------------------------------------- */
 
@@ -87,7 +118,16 @@ uint16_t net_checksum(const void *data, uint64_t length) {
     while ((sum >> 16) != 0) {
         sum = (sum & 0xFFFFu) + (sum >> 16);
     }
-    return (uint16_t)(~sum & 0xFFFFu);
+    /*
+     * The result is byte-swapped on purpose. Every caller stores it into a
+     * uint16_t field of a packed protocol header, and the CPU writes those
+     * little-endian; returning net_htons() here is what makes the two bytes
+     * land on the wire in the order the checksum requires. Returning the raw
+     * host-order sum put every IP/UDP/ICMP/TCP checksum on the wire reversed,
+     * which the peer quietly drops -- QEMU's slirp discarded the DHCP
+     * DISCOVER for exactly this reason.
+     */
+    return net_htons((uint16_t)(~sum & 0xFFFFu));
 }
 
 uint16_t net_checksum_pseudo(uint32_t src_ip, uint32_t dst_ip, uint8_t protocol,
@@ -121,7 +161,8 @@ uint16_t net_checksum_pseudo(uint32_t src_ip, uint32_t dst_ip, uint8_t protocol,
     while ((sum >> 16) != 0) {
         sum = (sum & 0xFFFFu) + (sum >> 16);
     }
-    return (uint16_t)(~sum & 0xFFFFu);
+    /* Byte-swapped for the same reason as net_checksum(). */
+    return net_htons((uint16_t)(~sum & 0xFFFFu));
 }
 
 /* ---- ARP -------------------------------------------------------------- */
@@ -200,9 +241,11 @@ void net_arp_request(uint32_t ip) {
     request.proto_len = 4;
     request.op = net_htons(ARP_OP_REQUEST);
     kcopy(request.sender_mac, config.mac, ETH_ADDR_LEN);
-    request.sender_ip = config.ip;
+    /* Addresses are kept in host order everywhere above layer 2; the wire
+     * fields are big-endian, so they are converted on the way in and out. */
+    request.sender_ip = net_htonl(config.ip);
     /* target mac stays zero, target ip is the address we want. */
-    request.target_ip = ip;
+    request.target_ip = net_htonl(ip);
 
     uint8_t broadcast[ETH_ADDR_LEN] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
     if (net_send_frame_type(broadcast, ETH_TYPE_ARP, (const uint8_t *)&request,
@@ -320,8 +363,8 @@ static uint16_t ip_build(uint8_t *packet, uint32_t dst_ip, uint8_t protocol,
     ip->ttl = 64;
     ip->protocol = protocol;
     ip->checksum = 0;
-    ip->src_ip = config.ip;
-    ip->dst_ip = dst_ip;
+    ip->src_ip = net_htonl(config.ip);
+    ip->dst_ip = net_htonl(dst_ip);
     ip->checksum = net_checksum(ip, IP_HEADER_SIZE);
     kcopy(packet + IP_HEADER_SIZE, payload, payload_len);
     return (uint16_t)(IP_HEADER_SIZE + payload_len);
@@ -718,15 +761,16 @@ static void handle_arp(const uint8_t *frame, uint64_t length) {
     }
 
     uint16_t op = net_ntohs(arp->op);
+    uint32_t sender_ip = net_ntohl(arp->sender_ip);
     if (op == ARP_OP_REPLY) {
-        net_arp_insert(arp->sender_ip, arp->sender_mac);
-        flush_pending(arp->sender_ip);
+        net_arp_insert(sender_ip, arp->sender_mac);
+        flush_pending(sender_ip);
         return;
     }
     if (op != ARP_OP_REQUEST) return;
 
     /* Someone asks for our address: answer to their MAC directly. */
-    if (arp->target_ip != config.ip || !config.configured) return;
+    if (net_ntohl(arp->target_ip) != config.ip || !config.configured) return;
 
     struct arp_packet reply;
     kzero(&reply, sizeof(reply));
@@ -736,14 +780,14 @@ static void handle_arp(const uint8_t *frame, uint64_t length) {
     reply.proto_len = 4;
     reply.op = net_htons(ARP_OP_REPLY);
     kcopy(reply.sender_mac, config.mac, ETH_ADDR_LEN);
-    reply.sender_ip = config.ip;
+    reply.sender_ip = net_htonl(config.ip);
     kcopy(reply.target_mac, arp->sender_mac, ETH_ADDR_LEN);
-    reply.target_ip = arp->sender_ip;
+    reply.target_ip = arp->sender_ip; /* already in wire order */
 
     if (net_send_frame_type(arp->sender_mac, ETH_TYPE_ARP,
                             (const uint8_t *)&reply, sizeof(reply)) >= 0) {
         stats.arp_replies_sent++;
-        net_arp_insert(arp->sender_ip, arp->sender_mac);
+        net_arp_insert(sender_ip, arp->sender_mac);
     }
     (void)eth;
 }
@@ -759,6 +803,12 @@ static void handle_icmp(const uint8_t *frame, uint64_t length, uint32_t src_ip,
     if (total < ihl + 8) return;
     uint16_t icmp_len = (uint16_t)(total - ihl);
     if (ETH_HEADER_SIZE + ihl + icmp_len > length) return;
+
+    /* A reply is only trusted when its own checksum validates. */
+    if (net_checksum(req, icmp_len) != 0) {
+        stats.checksum_errors++;
+        return;
+    }
 
     if (req->type == ICMP_ECHO_REQUEST) {
         uint8_t reply[IP_MAX_PAYLOAD];
@@ -780,8 +830,8 @@ static void handle_icmp(const uint8_t *frame, uint64_t length, uint32_t src_ip,
         rip->ttl = 64;
         rip->protocol = IP_PROTO_ICMP;
         rip->checksum = 0;
-        rip->src_ip = config.ip;
-        rip->dst_ip = src_ip;
+        rip->src_ip = net_htonl(config.ip);
+        rip->dst_ip = net_htonl(src_ip);
         rip->checksum = net_checksum(rip, IP_HEADER_SIZE);
         kcopy(packet + IP_HEADER_SIZE, reply, icmp_len);
 
@@ -792,6 +842,14 @@ static void handle_icmp(const uint8_t *frame, uint64_t length, uint32_t src_ip,
         (void)dst_ip;
     } else if (req->type == ICMP_ECHO_REPLY) {
         stats.icmp_echo_received++;
+        uint16_t id = net_ntohs(req->id);
+        uint16_t seq = net_ntohs(req->seq);
+        if (icmp_wait.active && id == icmp_wait.id && seq == icmp_wait.seq) {
+            uint64_t now = timer_ticks();
+            icmp_wait.elapsed = (uint32_t)(now - icmp_wait.started);
+            icmp_wait.done = true;
+            icmp_wait.active = false;
+        }
     }
 }
 
@@ -809,19 +867,116 @@ static void handle_udp(const uint8_t *frame, uint64_t length, uint32_t src_ip,
     uint16_t src_port = net_ntohs(udp->src_port);
     stats.udp_received++;
 
+    /* Hand the datagram to a waiting net_udp_exchange(), if the port matches. */
+    if (udp_rx_active && dst_port == udp_rx_port) {
+        uint64_t take = data_len;
+        if (take > udp_rx_capacity) take = udp_rx_capacity;
+        kcopy(udp_rx_buffer, data, take);
+        udp_rx_length = take;
+        udp_rx_ready = true;
+    }
+
     if (dst_port == NET_PORT_DHCP_CLIENT) {
         dhcp_handle(data, data_len);
     } else if (src_port == NET_PORT_DNS) {
         uint32_t resolved;
-        if (net_dns_parse_a(data, data_len, (uint16_t)((data[0] << 8) | data[1]),
-                            &resolved)) {
-            char buf[16];
-            ip_format(resolved, buf);
-            kprintf("DNS         : %s\n", buf);
+        uint16_t answer_id = (uint16_t)((data[0] << 8) | data[1]);
+        /* Only accept the answer to the query we actually asked. */
+        if (dns_result_valid == false && net_dns_parse_a(data, data_len, dns_expect_id,
+                                                         &resolved)) {
+            dns_result_ip = resolved;
+            dns_result_tick = timer_ticks();
+            dns_result_valid = true;
         }
+        (void)answer_id;
     }
     (void)src_ip;
     (void)ip;
+}
+
+/* ---- TCP receive ------------------------------------------------------ */
+
+static int tcp_send_segment(struct net_tcp_conn *connection, uint8_t flags,
+                            const void *data, uint16_t length, uint32_t seq);
+
+static void handle_tcp(const uint8_t *frame, uint64_t length, uint32_t src_ip,
+                       const struct ip_header *ip, uint64_t ihl) {
+    struct net_tcp_conn *c = tcp_active;
+    if (c == NULL) return;
+    if (src_ip != c->remote_ip) return;
+    if (length < ETH_HEADER_SIZE + ihl + TCP_HEADER_SIZE) return;
+
+    const struct tcp_header *tcp =
+        (const struct tcp_header *)(frame + ETH_HEADER_SIZE + ihl);
+    if (net_ntohs(tcp->src_port) != c->remote_port) return;
+    if (net_ntohs(tcp->dst_port) != c->local_port) return;
+
+    uint16_t total = net_ntohs(ip->total_len);
+    if (total < ihl + TCP_HEADER_SIZE) return;
+    uint16_t tcp_len = (uint16_t)(total - ihl);
+    if (ETH_HEADER_SIZE + ihl + tcp_len > length) return;
+
+    uint64_t data_offset = (uint64_t)(tcp->data_offset >> 4) * 4;
+    if (data_offset < TCP_HEADER_SIZE || data_offset > tcp_len) return;
+
+    /* The pseudo-header sum covers the checksum field itself: a valid
+     * segment folds to zero. */
+    if (net_checksum_pseudo(src_ip, net_ntohl(ip->dst_ip), IP_PROTO_TCP, tcp_len,
+                            tcp, tcp_len) != 0) {
+        stats.checksum_errors++;
+        return;
+    }
+
+    uint8_t flags = tcp->flags;
+    uint32_t seq = net_ntohl(tcp->seq_num);
+    uint32_t ack = net_ntohl(tcp->ack_num);
+    uint16_t payload = (uint16_t)(tcp_len - data_offset);
+
+    if ((flags & TCP_FLAG_RST) != 0) {
+        c->reset = true;
+        c->state = NET_TCP_CLOSED;
+        tcp_active = NULL;
+        return;
+    }
+
+    /* Accept a cumulative acknowledgement only inside the window we sent. */
+    if ((flags & TCP_FLAG_ACK) != 0) {
+        if ((int32_t)(ack - c->snd_una) > 0 &&
+            (int32_t)(ack - c->snd_nxt) <= 0) {
+            c->snd_una = ack;
+        }
+    }
+
+    if ((flags & TCP_FLAG_SYN) != 0 && c->state == NET_TCP_SYN_SENT) {
+        c->rcv_nxt = seq + 1;
+        c->state = NET_TCP_ESTABLISHED;
+    }
+
+    if (payload > 0) {
+        if (seq == c->rcv_nxt) {
+            uint64_t room = NET_TCP_RX_CAPACITY - c->rx_length;
+            uint16_t take = payload > room ? (uint16_t)room : payload;
+            kcopy(c->rx + c->rx_length, (const uint8_t *)tcp + data_offset, take);
+            c->rx_length = (uint16_t)(c->rx_length + take);
+            c->rcv_nxt = seq + payload;
+            tcp_send_segment(c, TCP_FLAG_ACK, NULL, 0, c->snd_nxt);
+        } else if ((int32_t)(seq - c->rcv_nxt) < 0) {
+            /* Already delivered: re-acknowledge so the peer stops retrying. */
+            tcp_send_segment(c, TCP_FLAG_ACK, NULL, 0, c->snd_nxt);
+        }
+    }
+
+    if ((flags & TCP_FLAG_FIN) != 0) {
+        c->rcv_nxt = seq + payload + 1;
+        c->fin = true;
+        tcp_send_segment(c, TCP_FLAG_ACK, NULL, 0, c->snd_nxt);
+        if (c->state == NET_TCP_ESTABLISHED) {
+            c->state = NET_TCP_CLOSE_WAIT;
+        } else if (c->state == NET_TCP_FIN_WAIT_1 ||
+                   c->state == NET_TCP_FIN_WAIT_2) {
+            c->state = NET_TCP_TIME_WAIT;
+        }
+    }
 }
 
 static void handle_ipv4(const uint8_t *frame, uint64_t length) {
@@ -841,7 +996,8 @@ static void handle_ipv4(const uint8_t *frame, uint64_t length) {
     uint16_t total = net_ntohs(ip->total_len);
     if (total < ihl) return;
 
-    uint32_t dst = ip->dst_ip;
+    uint32_t dst = net_ntohl(ip->dst_ip);
+    uint32_t src = net_ntohl(ip->src_ip);
     if (config.configured && dst != config.ip && dst != 0xFFFFFFFFu &&
         !is_multicast(dst)) {
         return; /* not for us */
@@ -849,14 +1005,15 @@ static void handle_ipv4(const uint8_t *frame, uint64_t length) {
 
     switch (ip->protocol) {
         case IP_PROTO_ICMP:
-            handle_icmp(frame, length, ip->src_ip, dst, ip, ihl);
+            handle_icmp(frame, length, src, dst, ip, ihl);
             break;
         case IP_PROTO_UDP:
-            handle_udp(frame, length, ip->src_ip, ip, ihl);
+            handle_udp(frame, length, src, ip, ihl);
             break;
         case IP_PROTO_TCP: {
             if (length >= ETH_HEADER_SIZE + ihl + TCP_HEADER_SIZE) {
                 stats.tcp_segments++;
+                handle_tcp(frame, length, src, ip, ihl);
             }
             break;
         }
@@ -884,6 +1041,313 @@ void net_poll(void) {
             handle_ipv4(buffer, (uint64_t)len);
         }
     }
+}
+
+/* ---- blocking helpers -------------------------------------------------- */
+
+bool net_arp_resolve(uint32_t ip, uint8_t *mac_out, uint32_t timeout_ticks) {
+    uint8_t mac[ETH_ADDR_LEN];
+    if (net_arp_lookup(ip, mac)) {
+        if (mac_out != NULL) kcopy(mac_out, mac, ETH_ADDR_LEN);
+        return true;
+    }
+
+    net_arp_request(ip);
+    uint64_t deadline = timer_ticks() + timeout_ticks;
+    while (timer_ticks() < deadline) {
+        net_poll();
+        if (net_arp_lookup(ip, mac)) {
+            if (mac_out != NULL) kcopy(mac_out, mac, ETH_ADDR_LEN);
+            return true;
+        }
+        __asm__ volatile("pause");
+    }
+    return false;
+}
+
+bool net_ping(uint32_t dst_ip, uint16_t count, uint32_t timeout_ticks,
+              struct net_ping_result *out) {
+    if (!config.configured || out == NULL || count == 0) return false;
+
+    kzero(out, sizeof(*out));
+    out->min_ticks = 0xFFFFFFFFu;
+    uint16_t id = (uint16_t)((timer_ticks() * 7919u) ^ 0x4543u);
+
+    for (uint16_t i = 0; i < count; i++) {
+        icmp_wait.active = true;
+        icmp_wait.done = false;
+        icmp_wait.id = id;
+        icmp_wait.seq = i;
+        icmp_wait.started = timer_ticks();
+        icmp_wait.elapsed = 0;
+
+        if (net_send_icmp_echo(dst_ip, id, i) < 0) {
+            icmp_wait.active = false;
+            out->sent++;
+            continue;
+        }
+        out->sent++;
+
+        uint64_t deadline = timer_ticks() + timeout_ticks;
+        while (timer_ticks() < deadline && !icmp_wait.done) {
+            net_poll();
+            __asm__ volatile("pause");
+        }
+        icmp_wait.active = false;
+
+        if (icmp_wait.done) {
+            out->replies++;
+            out->total_ticks += icmp_wait.elapsed;
+            if (icmp_wait.elapsed < out->min_ticks) out->min_ticks = icmp_wait.elapsed;
+            if (icmp_wait.elapsed > out->max_ticks) out->max_ticks = icmp_wait.elapsed;
+        }
+    }
+
+    if (out->replies == 0) out->min_ticks = 0;
+    return out->replies != 0;
+}
+
+bool net_dns_lookup(const char *name, uint32_t *out_ip, uint32_t timeout_ticks) {
+    if (!config.configured || config.dns == 0 || name == NULL || out_ip == NULL) {
+        return false;
+    }
+    if (!net_arp_resolve(config.dns, NULL, timeout_ticks)) return false;
+
+    dns_result_valid = false;
+    dns_expect_id = (uint16_t)(timer_ticks() & 0xFFFFu);
+    if (!net_dns_query(name, dns_expect_id)) return false;
+
+    uint64_t deadline = timer_ticks() + timeout_ticks;
+    while (timer_ticks() < deadline) {
+        net_poll();
+        if (dns_result_valid) {
+            *out_ip = dns_result_ip;
+            return true;
+        }
+        __asm__ volatile("pause");
+    }
+    return false;
+}
+
+bool net_udp_exchange(uint32_t dst_ip, uint16_t dst_port, uint16_t src_port,
+                      const void *out, uint64_t out_length,
+                      void *in, uint64_t in_max, uint64_t *in_length,
+                      uint32_t timeout_ticks) {
+    if (!config.configured || in == NULL || in_max == 0) return false;
+    if (!net_arp_resolve(dst_ip, NULL, timeout_ticks)) return false;
+
+    udp_rx_active = true;
+    udp_rx_ready = false;
+    udp_rx_port = src_port;
+    udp_rx_buffer = in;
+    udp_rx_capacity = in_max;
+    udp_rx_length = 0;
+
+    if (net_send_udp(dst_ip, dst_port, src_port, out, out_length) < 0) {
+        udp_rx_active = false;
+        return false;
+    }
+
+    uint64_t deadline = timer_ticks() + timeout_ticks;
+    while (timer_ticks() < deadline) {
+        net_poll();
+        if (udp_rx_ready) {
+            if (in_length != NULL) *in_length = udp_rx_length;
+            udp_rx_active = false;
+            return true;
+        }
+        __asm__ volatile("pause");
+    }
+    udp_rx_active = false;
+    return false;
+}
+
+/* ---- TCP client -------------------------------------------------------- */
+
+const char *net_tcp_state_name(enum net_tcp_state state) {
+    switch (state) {
+        case NET_TCP_CLOSED: return "CLOSED";
+        case NET_TCP_SYN_SENT: return "SYN-SENT";
+        case NET_TCP_ESTABLISHED: return "ESTABLISHED";
+        case NET_TCP_FIN_WAIT_1: return "FIN-WAIT-1";
+        case NET_TCP_FIN_WAIT_2: return "FIN-WAIT-2";
+        case NET_TCP_CLOSE_WAIT: return "CLOSE-WAIT";
+        case NET_TCP_LAST_ACK: return "LAST-ACK";
+        case NET_TCP_TIME_WAIT: return "TIME-WAIT";
+        default: return "?";
+    }
+}
+
+static int tcp_send_segment(struct net_tcp_conn *connection, uint8_t flags,
+                            const void *data, uint16_t length, uint32_t seq) {
+    if (connection == NULL || length > NET_TCP_RX_CAPACITY) return -1;
+
+    uint16_t seg_len = (uint16_t)(TCP_HEADER_SIZE + length);
+    uint8_t segment[TCP_HEADER_SIZE + NET_TCP_RX_CAPACITY];
+    kzero(segment, TCP_HEADER_SIZE);
+
+    struct tcp_header *tcp = (struct tcp_header *)segment;
+    tcp->src_port = net_htons(connection->local_port);
+    tcp->dst_port = net_htons(connection->remote_port);
+    tcp->seq_num = net_htonl(seq);
+    tcp->ack_num = (flags & TCP_FLAG_ACK) ? net_htonl(connection->rcv_nxt) : 0;
+    tcp->data_offset = (uint8_t)((TCP_HEADER_SIZE / 4) << 4);
+    tcp->flags = flags;
+    tcp->window = net_htons((uint16_t)NET_TCP_RX_CAPACITY);
+    tcp->checksum = 0;
+    tcp->urgent = 0;
+    if (length > 0) {
+        kcopy(segment + TCP_HEADER_SIZE, data, length);
+    }
+    tcp->checksum = net_checksum_pseudo(config.ip, connection->remote_ip,
+                                        IP_PROTO_TCP, seg_len, segment, seg_len);
+
+    uint8_t packet[IP_HEADER_SIZE + TCP_HEADER_SIZE + NET_TCP_RX_CAPACITY];
+    uint16_t len = ip_build(packet, connection->remote_ip, IP_PROTO_TCP,
+                            segment, seg_len);
+    int sent = net_send_l3(connection->remote_ip, packet, len);
+    return sent < 0 ? -1 : (int)length;
+}
+
+bool net_tcp_connect(struct net_tcp_conn *conn, uint32_t dst_ip,
+                     uint16_t dst_port, uint32_t timeout_ticks) {
+    if (!config.configured || conn == NULL) return false;
+    if (!net_arp_resolve(dst_ip, NULL, timeout_ticks)) return false;
+
+    kzero(conn, sizeof(*conn));
+    conn->state = NET_TCP_SYN_SENT;
+    conn->remote_ip = dst_ip;
+    conn->remote_port = dst_port;
+    conn->local_port = (uint16_t)(49152u + (uint16_t)(timer_ticks() * 37u & 0x3FFFu));
+    conn->snd_nxt = (uint32_t)(timer_ticks() * 1103515245u + 12345u) | 1u;
+    conn->snd_una = conn->snd_nxt;
+    tcp_active = conn;
+
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (tcp_send_segment(conn, TCP_FLAG_SYN, NULL, 0, conn->snd_nxt) < 0) {
+            tcp_active = NULL;
+            return false;
+        }
+        conn->snd_nxt++;
+
+        uint64_t deadline = timer_ticks() + timeout_ticks;
+        while (timer_ticks() < deadline) {
+            net_poll();
+            if (conn->reset) {
+                tcp_active = NULL;
+                return false;
+            }
+            if (conn->state == NET_TCP_ESTABLISHED) {
+                tcp_send_segment(conn, TCP_FLAG_ACK, NULL, 0, conn->snd_nxt);
+                return true;
+            }
+            __asm__ volatile("pause");
+        }
+    }
+
+    tcp_active = NULL;
+    return false;
+}
+
+int net_tcp_send(struct net_tcp_conn *conn, const void *data, uint64_t length,
+                 uint32_t timeout_ticks) {
+    if (conn == NULL || data == NULL || length == 0 ||
+        length > NET_TCP_RX_CAPACITY) {
+        return -1;
+    }
+    if (conn->state != NET_TCP_ESTABLISHED && conn->state != NET_TCP_CLOSE_WAIT) {
+        return -1;
+    }
+
+    uint32_t start_seq = conn->snd_nxt;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (tcp_send_segment(conn, TCP_FLAG_PSH | TCP_FLAG_ACK, data,
+                             (uint16_t)length, start_seq) < 0) {
+            return -1;
+        }
+        conn->snd_nxt = start_seq + (uint32_t)length;
+
+        uint64_t deadline = timer_ticks() + timeout_ticks;
+        while (timer_ticks() < deadline) {
+            net_poll();
+            if (conn->reset) return -1;
+            if ((int32_t)(conn->snd_una - (start_seq + (uint32_t)length)) >= 0) {
+                return (int)length;
+            }
+            __asm__ volatile("pause");
+        }
+    }
+    return -1;
+}
+
+int net_tcp_recv(struct net_tcp_conn *conn, void *buffer, uint64_t max,
+                 uint32_t timeout_ticks) {
+    if (conn == NULL || buffer == NULL || max == 0) return -1;
+
+    uint64_t deadline = timer_ticks() + timeout_ticks;
+    for (;;) {
+        if (conn->rx_length > 0) {
+            uint64_t take = conn->rx_length > max ? max : conn->rx_length;
+            kcopy(buffer, conn->rx, take);
+            for (uint64_t i = take; i < conn->rx_length; i++) {
+                conn->rx[i - take] = conn->rx[i];
+            }
+            conn->rx_length = (uint16_t)(conn->rx_length - take);
+            return (int)take;
+        }
+        if (conn->reset) return -1;
+        if (conn->fin && conn->rx_length == 0) return 0;
+        if (timer_ticks() >= deadline) return 0;
+        net_poll();
+        __asm__ volatile("pause");
+    }
+}
+
+bool net_tcp_close(struct net_tcp_conn *conn, uint32_t timeout_ticks) {
+    if (conn == NULL) return false;
+    if (conn->state == NET_TCP_CLOSED) return true;
+
+    uint32_t fin_seq = conn->snd_nxt;
+    if (conn->state == NET_TCP_ESTABLISHED || conn->state == NET_TCP_CLOSE_WAIT) {
+        conn->state = NET_TCP_FIN_WAIT_1;
+    }
+
+    bool acked = false;
+    for (int attempt = 0; attempt < 3 && !acked; attempt++) {
+        if (tcp_send_segment(conn, TCP_FLAG_FIN | TCP_FLAG_ACK, NULL, 0,
+                             fin_seq) < 0) {
+            break;
+        }
+        conn->snd_nxt = fin_seq + 1;
+
+        uint64_t deadline = timer_ticks() + timeout_ticks;
+        while (timer_ticks() < deadline) {
+            net_poll();
+            if (conn->reset) break;
+            if ((int32_t)(conn->snd_una - (fin_seq + 1)) >= 0) {
+                acked = true;
+                break;
+            }
+            __asm__ volatile("pause");
+        }
+    }
+
+    /* Give the peer a moment to close from its side; either way the local
+     * endpoint is done and no further traffic is accepted. */
+    if (acked && conn->state == NET_TCP_FIN_WAIT_1) {
+        conn->state = NET_TCP_FIN_WAIT_2;
+        uint64_t deadline = timer_ticks() + timeout_ticks;
+        while (timer_ticks() < deadline && !conn->fin && !conn->reset) {
+            net_poll();
+            __asm__ volatile("pause");
+        }
+        conn->state = conn->fin ? NET_TCP_TIME_WAIT : NET_TCP_CLOSED;
+    } else {
+        conn->state = NET_TCP_CLOSED;
+    }
+
+    if (tcp_active == conn) tcp_active = NULL;
+    return acked;
 }
 
 /* ---- configuration ---------------------------------------------------- */
@@ -994,7 +1458,7 @@ bool net_self_test(void) {
         0x45, 0x00, 0x00, 0x73, 0x00, 0x00, 0x40, 0x00, 0x40, 0x11,
         0x00, 0x00, 0xC0, 0xA8, 0x00, 0x01, 0xC0, 0xA8, 0x00, 0xC7,
     };
-    if (net_checksum(header, sizeof(header)) != 0xB861) return false;
+    if (net_checksum(header, sizeof(header)) != net_htons(0xB861)) return false;
 
     static const uint8_t header_filled[20] = {
         0x45, 0x00, 0x00, 0x73, 0x00, 0x00, 0x40, 0x00, 0x40, 0x11,

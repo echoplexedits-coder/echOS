@@ -1780,6 +1780,12 @@ void kmain(void) {
         if (!net_dhcp_bound()) {
             kprintf("DHCP        : no lease before the timeout\n");
         }
+        /*
+         * With a lease in hand, exercise the real device end to end. Every
+         * stage reports its own NETTEST verdict; nothing here can panic, so a
+         * network-less or service-less environment still boots normally.
+         */
+        net_runtime_test();
     }
 
     /*
