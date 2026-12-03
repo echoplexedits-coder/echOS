@@ -32,6 +32,7 @@ it at runtime.
 | 15 / 16 | Writable storage (AHCI write path, FAT32 mutation, shell `>`/`>>`) and storage reliability (atomic append, failure-safe truncation, mount validation, LBA28/48) | implemented; the storage suites were not re-run in the session that added Milestone 19 |
 | 18 | Signals, TTY, process groups, sessions and shell job control | implemented; its suites were not re-run in the session that added Milestone 19 |
 | 19 | Graphics engine, window manager and desktop shell: surfaces, rasterisers, alpha blending, bitmap text, a software compositor (z-order, focus, decorations, damage, partial present), a panel with launcher and live counters, three applications and a save-under cursor | implemented and **tested in QEMU (BIOS)**: 72 pixel-exact boot checks on both firmwares, plus `make test-desktop`, which injects real mouse/keyboard input and compares real 1280x800 screendumps |
+| 20 | User-space graphics architecture: the graphics server, the desktop shell and three GUI applications run in ring 3; the kernel keeps only shared-memory objects, bounded message queues, one screen mapping and drained PS/2 input | implemented and **tested in QEMU (BIOS)**: `make test-gfx` boots entry 7, injects real mouse/keyboard input, compares real 1280x800 screendumps and asserts the serial log (three applications, close box, force quit and kernel cleanup); the BIOS boot, exception and desktop suites pass. The UEFI graphics session is **not verified** |
 
 | 10 | multiprocessor scheduling and USB are still not started |
 
@@ -208,7 +209,7 @@ limitation are in
 
 ## Native applications
 
-Sixteen programs are compiled from ordinary freestanding C in `user/` and loaded
+Forty-nine programs are compiled from ordinary freestanding C in `user/` and loaded
 from `/BIN` at boot. They are real ELF64 executables - `readelf -h` on them
 says `Type: EXEC`, `Machine: Advanced Micro Devices X86-64`, no `INTERP`
 segment - and the kernel neither contains nor prints their text.
@@ -231,6 +232,11 @@ segment - and the kernel neither contains nor prints their text.
 | `DIRTEST.ELF` | root, `/BIN`, empty and nested directories, long names, sizes and every error path |
 | `INPUTTEST.ELF` | two line-buffered reads from the console, blocking until Enter arrives |
 | `ORPHANTEST.ELF` | a child outlives its parent and is reaped by the orphan policy with its status intact |
+| `GFXSERVER.ELF` | the ring 3 graphics server: the whole window system, composition, focus and input routing |
+| `DESKTOP.ELF` | the ring 3 desktop shell: forks the server, its own panel, launcher and task buttons, forks and reaps applications |
+| `MONITOR.ELF` | a GUI application drawing its own shared surface (kernel counters and the process list) and receiving keys |
+| `FILES.ELF` | a GUI application over the real VFS, with scrolling and a list it reads from disk |
+| `SETTINGS.ELF` | a GUI application that persists `/SETTINGS.CFG` with a real write |
 
 The user ABI lives in `include/echos/abi.h` and is shared by kernel and user
 code; the runtime in `user/runtime/` is a thin layer over `int 0x80`
@@ -286,7 +292,7 @@ Verified tool versions for this milestone:
 make toolchain     # report compiler, xorriso, qemu, prefix
 make tools         # download checksum-verified Limine 12.11.2 and build its host tool
 make kernel        # compile + link build/echos.elf
-make user          # build the sixteen native user programs into build/user/bin
+make user          # build the forty-nine native user programs into build/user/bin
 make iso           # build/echos.iso  (hybrid BIOS/UEFI, El Torito verified)
 make testdisk      # build the 64 MiB FAT32 test disk used by the tests
 make run           # boot the ISO in QEMU on BIOS (needs a display)
@@ -299,6 +305,7 @@ make test-exceptions  # only the deliberate page-fault self-test
 make test-input    # only the injected PS/2 keyboard and mouse trace
 make test-shell    # only the interactive user-space shell session
 make test-desktop  # boot the desktop, inject mouse/keyboard, check screendumps
+make test-gfx      # boot the user-space graphics session, inject mouse/keyboard, check screendumps
 make clean
 ```
 

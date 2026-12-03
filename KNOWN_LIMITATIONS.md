@@ -5,9 +5,13 @@
 - USB subsystem (xHCI, HID, mass storage)
 - Package manager (echopkg is a stub)
 - GPU acceleration, page flipping, vsync and a separate render thread
-- A window protocol between a ring 3 program and the compositor: an
-  application cannot open a window or receive input events yet
-- Window resize handles, snapping, tiling, per-window cursors, window menus
+- Graphics server restart recovery: if GFXSERVER.ELF exits the clients keep
+  running with a dead window system; there is no supervisor that restarts it
+- Window dragging from the title bar and resizing from an edge
+- Restoring a hidden (minimised) window: the panel keeps its task button
+  but a task-button click does not restore it yet
+- Window snapping, tiling, per-window cursors, window menus, overview,
+  workspaces, keyboard shortcuts; a second screen mapping is refused
 - Desktop notifications, clipboard, lock screen, user sessions, HiDPI
   scaling, multiple displays and screen blanking (DPMS)
 - Installer
@@ -32,12 +36,22 @@
   timeout, DHCP client, DNS lookups and a minimal TCP client). VERIFIED against
   a real emulated device: see the `NETTEST` report in NETWORKING_GUIDE.md. The
   modern VirtIO device (1AF4:1041) is reported but not driven.
-- Graphics (Milestone 19): surfaces with a clipping invariant, rasterisers,
-  alpha blending, bitmap text, a window manager (z-order, focus,
-  decorations, damage, partial presentation) and a desktop shell with a
-  panel, launcher, three applications and a save-under cursor. TESTED in
-  QEMU BIOS: 72 boot checks plus `make test-desktop`, which injects real
-  PS/2 input and compares real 1280x800 screendumps. The applications are
+- Graphics (Milestone 19 kernel desktop, retained as entry 6): surfaces with
+  a clipping invariant, rasterisers, alpha blending, bitmap text, a window
+  manager and a desktop shell with a panel, launcher and a save-under cursor.
+  TESTED in QEMU BIOS: 72 boot checks plus `make test-desktop`, which
+  injects real PS/2 input and compares real 1280x800 screendumps.
+- User-space graphics (Milestone 20): the graphics server, the desktop shell
+  and three GUI applications are ring 3 programs that talk over the
+  `ECHOS_GFX_*` protocol with shared surfaces; the kernel keeps only
+  shared-memory objects, message queues, the screen mapping and drained PS/2
+  input. TESTED in QEMU BIOS: `make test-gfx` boots entry 7, injects real
+  mouse and keyboard input through the QEMU monitor, checks 1280x800
+  screendumps and asserts the serial log, including a close box and a force
+  quit that the kernel's exit notification cleans up. UNVERIFIED: the
+  graphics session on UEFI (the UEFI boot test did not finish inside the
+  300 s command limit) and recovery after the server itself exits. The
+  applications are
   kernel functions drawing into client surfaces, not separate processes;
   composition is software only. See documentation/GRAPHICS_DESKTOP.md.
 - User management (salted password hashes and permission checks self-tested;

@@ -1,16 +1,17 @@
 # EchOS — development dashboard
 
 Last updated: 2026-12-03
-Version: 0.4 (Milestone 19: graphics, window manager, desktop)
-Current milestone: **19 — graphics engine, window manager and desktop
-shell** (surfaces, clipping, rasterisers, alpha blending, bitmap text, a
-software compositor with z-order, focus, decorations, damage and partial
-presentation, a panel with launcher and live counters, three applications and
-a save-under cursor). The kernel and all 44 user programs compile and link
-warning-free. The new work is **TESTED in QEMU (BIOS)**: the boot self-test
-runs 72 pixel-exact checks on both firmwares, and `make test-desktop` drives
-the desktop through the QEMU monitor with injected mouse and keyboard input
-while comparing real screendumps pixel by pixel.
+Version: 0.5 (Milestone 20: user-space graphics architecture)
+Current milestone: **20 — user-space graphics architecture** (the graphics
+server, the desktop shell and three GUI applications are ring 3 programs; the
+kernel keeps only shared-memory objects, message queues, the screen mapping
+and drained PS/2 input). The kernel and all 49 user programs compile and
+link warning-free. The new work is **TESTED in QEMU (BIOS)**: the boot
+self-test runs on both firmwares and reports the four new mechanisms, and
+`make test-gfx` boots the graphics entry, injects mouse and keyboard input
+through the QEMU monitor, compares real 1280x800 screendumps and asserts the
+serial log (three applications, close box, force quit, kernel cleanup). The
+Milestone 19 desktop remains as boot entry 6 (recovery console).
 
 This environment does have the full toolchain (`gcc`, `xorriso`, `mtools`,
 `qemu-system-x86_64` under `~/.echos-tools`), so the toolchain claim in
@@ -49,7 +50,8 @@ Status vocabulary: `NOT STARTED`, `IN DEVELOPMENT`, `IMPLEMENTED`,
 | 14 | Shell, pipeline and descriptor integrity audit: parser edge cases, pipeline ownership and cleanup, `dup2` accounting, scheduler ready-queue invariant | TESTED (QEMU, BIOS + UEFI) — 74 clean exits, 27 printed refusals, 4-stage pipelines, a `dup2` self-test inside PIPETEST, 40 interactive shell checks |
 | 15 | Writable storage: AHCI write path, FAT32 mutation, VFS write semantics, shell `>`/`>>`, user utilities | COMPILED + STORAGE SUITE WRITTEN; live QEMU run UNVERIFIED in this environment |
 | 16 | Filesystem integrity and storage reliability: atomic append, failure-safe truncation, mount validation, LBA28/48, append/truncation tests, persistence harness | COMPILED, warning-free; `STORAGETEST`/`APPENDTEST`/persistence wired; live execution not re-run this session |
-| 19 | Graphics and desktop: surfaces, rasterisers, blending, clipping, text, window manager (z-order, focus, decorations, damage, partial present), panel, launcher, three applications, save-under cursor | TESTED (QEMU, BIOS): 72 boot self-test checks pass on both firmwares; `make test-desktop` injects real mouse/keyboard input and compares real 1280x800 screendumps (9 serial reports, 12 pixel checks) |
+| 19 | Graphics and desktop: surfaces, rasterisers, blending, clipping, text, window manager (z-order, focus, decorations, damage, partial present), panel, launcher, three applications, save-under cursor | TESTED (QEMU, BIOS): 72 boot self-test checks pass on both firmwares; `make test-desktop` injects real mouse/keyboard input and compares real 1280x800 screendumps (9 serial reports, 12 pixel checks). **Retained as entry 6, the recovery console**; the window system moved to ring 3 in Milestone 20 |
+| 20 | User-space graphics architecture: ring 3 graphics server, `ECHOS_GFX_*` protocol, shared-memory objects, per-process message queues, one screen mapping, drained PS/2 input, compositor, window manager, close/maximise/force-quit, kernel exit notifications, user-space desktop shell, client toolkit, System Monitor, Files and Settings | TESTED (QEMU, BIOS): `make test-gfx` boots entry 7 and asserts 21 serial reports, 7 pixel checks and 6 application/window/cleanup checks; `make test-desktop` and `make test-exceptions` still pass (regression) |
 
 ## Milestone 19 — graphics engine, window manager and desktop
 
@@ -356,6 +358,34 @@ and mouse/keyboard input. Full detail, contracts and limitations live in
 | Physical x86_64 machines | — | not tested |
 
 No physical hardware compatibility is claimed.
+
+## Milestone 20 — user-space graphics architecture
+
+Status: `TESTED (QEMU, BIOS)` for the ring 3 server, desktop and three
+applications; the kernel side is tested for both firmwares by the boot
+self-test. Detail and contracts live in
+[GRAPHICS_ARCHITECTURE.md](GRAPHICS_ARCHITECTURE.md),
+[GRAPHICS_SERVER.md](GRAPHICS_SERVER.md),
+[WINDOW_MANAGER.md](WINDOW_MANAGER.md),
+[GUI_TOOLKIT.md](GUI_TOOLKIT.md),
+[INPUT_ARCHITECTURE.md](INPUT_ARCHITECTURE.md),
+[DESKTOP_ARCHITECTURE.md](DESKTOP_ARCHITECTURE.md) and
+[GRAPHICS_TESTING.md](GRAPHICS_TESTING.md).
+
+| Component | Status | Evidence |
+| --- | --- | --- |
+| Shared-memory objects (create, attach, last detach frees, fork shares) | TESTED | `SELFTEST : graphics IPC (shared memory, messages, input) ok` at boot |
+| Bounded message queues (300 sends, `EBUSY` when full, FIFO receive) | TESTED | the same self-test |
+| One screen mapping for one process (`VMM_FOREIGN`), second refused | TESTED | the same self-test; the server maps the screen in ring 3 |
+| Drained PS/2 input queue for `SYS_INPUTPOLL` | TESTED | the same self-test; the server draws the cursor from it |
+| Kernel exit notification (`from == 0`, `ECHOS_GFX_MSG_EXIT`) | TESTED | `force quit 'System Monitor'`, `client pid 122 exited, 1 window(s) removed` |
+| Ring 3 graphics server (compositor, z-order, focus, decorations) | TESTED | `ready, compositing in ring 3`; 7 screendump checks |
+| Ring 3 desktop shell (panel, launcher, task buttons, fork/exec/reap) | TESTED | `user-space shell pid`; launcher open/close, three applications |
+| Three applications (System Monitor, Files, Settings) | TESTED | `window 3 'System Monitor'`, `Files : window`, `Settings : window` and their body pixels |
+| Input routing (keys to the focus, clicks to the window under the pointer, right click force quit) | TESTED | `key 30 -> window 3`, `force quit 'System Monitor' pid 122` |
+| Invalid requests are refused and damage nothing | TESTED | unknown window ids and foreign commands in the server; the session keeps drawing |
+| UEFI graphics session | **UNVERIFIED** | the UEFI boot test did not finish inside the 300 s command limit |
+| Server restart recovery | **NOT IMPLEMENTED** | documented, not tested |
 
 ## Milestone 16 — filesystem integrity and storage reliability
 

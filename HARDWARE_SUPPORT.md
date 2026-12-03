@@ -37,7 +37,7 @@
   integer scale for the desktop
 - Drawing primitives (rect, alpha rect, gradients, outline, rounded rect,
   line, disc, blit, text) checked against off-screen buffers at boot
-- Software compositor: a back buffer, windows with a title bar, border,
+- Ring 3 graphics server: composition, windows with a title bar, border,
   buttons and an alpha shadow, z-order, focus, damage and partial present
 - Desktop shell: wallpaper, a panel with a start button, taskbar buttons, a
   network indicator and the PIT uptime, a launcher and a save-under cursor

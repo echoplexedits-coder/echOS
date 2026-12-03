@@ -1,4 +1,16 @@
-# EchOS graphics engine, window manager and desktop
+# EchOS graphics engine, window manager and desktop (kernel, Milestone 19)
+
+> **This document describes the Milestone 19 kernel-space desktop, which is
+> still built and still boots as entry 6 (the recovery console). Since
+> Milestone 20 the window system itself runs in ring 3; the architecture,
+> protocol, toolkit and desktop shell are documented in
+> [GRAPHICS_ARCHITECTURE.md](GRAPHICS_ARCHITECTURE.md),
+> [GRAPHICS_SERVER.md](GRAPHICS_SERVER.md),
+> [WINDOW_MANAGER.md](WINDOW_MANAGER.md),
+> [GUI_TOOLKIT.md](GUI_TOOLKIT.md),
+> [INPUT_ARCHITECTURE.md](INPUT_ARCHITECTURE.md),
+> [DESKTOP_ARCHITECTURE.md](DESKTOP_ARCHITECTURE.md) and
+> [GRAPHICS_TESTING.md](GRAPHICS_TESTING.md)
 
 Milestone 19 turns the framebuffer primitives that existed since Milestone 5
 into three real layers:
