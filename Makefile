@@ -62,7 +62,7 @@ LDFLAGS := -nostdlib -no-pie \
 export PATH := $(ECHOS_TOOLS)/usr/bin:$(ECHOS_TOOLS)/bin:$(PATH)
 export LD_LIBRARY_PATH := $(ECHOS_TOOLS)/usr/lib/x86_64-linux-gnu:$(ECHOS_TOOLS)/lib/x86_64-linux-gnu:$(LD_LIBRARY_PATH)
 
-.PHONY: all kernel user iso iso-bios iso-uefi run run-bios run-uefi test test-exceptions test-input test-shell testdisk test-storage test-persist test-signals test-jobs test-process-control test-desktop test-network tools toolchain clean help release
+.PHONY: all kernel user iso iso-bios iso-uefi run run-bios run-uefi test test-exceptions test-input test-shell testdisk test-storage test-persist test-signals test-jobs test-process-control test-desktop test-gfx test-network tools toolchain clean help release
 
 all: iso
 
@@ -87,6 +87,7 @@ help:
 	@echo "  make test-jobs     shell job control: & jobs fg bg ^Z ^C, pipelines"
 	@echo "  make test-process-control  both of the above"
 	@echo "  make test-desktop  boot the desktop, inject mouse/keyboard, check screendumps"
+	@echo "  make test-gfx      boot the user-space graphics session and check it"
 	@echo "  make clean       remove build output"
 
 toolchain:
@@ -182,6 +183,12 @@ test-desktop: iso
 
 test-network: iso testdisk
 	@scripts/test-network.sh
+
+# Milestone 20: the ring 3 graphics server, the user-space desktop shell and
+# three statute GUI applications, driven through the QEMU monitor and checked
+# against real screendumps.
+test-gfx: iso testdisk
+	@scripts/test-gfx.sh
 
 release: iso testdisk
 	@scripts/mk-release.sh
