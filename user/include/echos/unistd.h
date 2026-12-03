@@ -101,6 +101,41 @@ int sleep_ms(uint64_t milliseconds);
 /* Give the CPU to another runnable thread now. */
 int yield(void);
 
+/* The kernel network stack's live configuration and counters (Milestone 20's
+ * desktop indicator reads it). */
+int netinfo(struct echos_netinfo *info);
+
+/* ---- Milestone 20: the user-space graphics architecture ------------------- */
+
+/*
+ * Create an anonymous shared surface of `size` bytes. The id is passed to the
+ * graphics server in a window request; whoever maps it shares the same frames.
+ * Returns the id or -1 with errno.
+ */
+int shm_create(const char *name, size_t size);
+
+/* Map a shared surface into this process; *address receives its base. */
+int shm_attach(int id, void **address);
+
+/* Copy one message to the process `pid`. The kernel stamps the sender id, so
+ * a receiver always knows who is talking. Returns bytes sent or -1. */
+int msg_send(int pid, const void *data, size_t length);
+
+/* Pop one queued message: 1 when one was stored, 0 when none is waiting. */
+int msg_recv(struct echos_msg *message);
+
+/* The graphics server's pid, or 0 when no graphics session is running. */
+int gfx_server(void);
+
+/* The framebuffer this session was started with. */
+int screen_info(struct echos_screeninfo *info);
+
+/* Map the framebuffer (the graphics server only; errno EPERM otherwise). */
+int screen_map(void);
+
+/* One PS/2 event for the graphics server: 1 stored, 0 when none is waiting. */
+int input_poll(struct echos_input_event *event);
+
 /* Create a pipe; fds[0] reads, fds[1] writes. */
 int pipe(int fds[2]);
 int dup2(int oldfd, int newfd);

@@ -31,6 +31,9 @@
 #define EEXIST  ECHOS_EEXIST
 #define ENOTEMPTY ECHOS_ENOTEMPTY
 #define EXDEV   ECHOS_EXDEV
+#define EBUSY   ECHOS_EBUSY
+#define EPROTO  ECHOS_EPROTO
+#define ETIMEDOUT ECHOS_ETIMEDOUT
 
 /* Last error of this process, set by the wrappers in <echos/unistd.h>. */
 extern int errno;

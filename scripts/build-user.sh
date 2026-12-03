@@ -91,14 +91,24 @@ sources="user/bin/hello.c \
          user/bin/netstat.c \
          user/bin/ping.c \
          user/bin/nslookup.c \
-         user/bin/udptest.c"
+         user/bin/udptest.c \
+         user/bin/gfxserver.c \
+         user/bin/desktop.c \
+         user/bin/monitor.c \
+         user/bin/files.c \
+         user/bin/settings.c"
 
+# The runtime and the GUI library are linked into every program: the
+# graphics server and the applications share one surface rasteriser and one
+# window protocol client (Milestone 20).
 runtime="user/runtime/crt0.S \
          user/runtime/syscall.S \
          user/runtime/start.c \
          user/runtime/unistd.c \
          user/runtime/io.c \
-         user/runtime/string.c"
+         user/runtime/string.c \
+         user/lib/surface.c \
+         user/lib/gui.c"
 
 objects=""
 for source in $runtime; do

@@ -112,6 +112,60 @@ int yield(void) {
     return (int)check(echos_syscall3(SYS_YIELD, 0, 0, 0));
 }
 
+/* ---- Milestone 20: the user-space graphics architecture ------------------- */
+
+int netinfo(struct echos_netinfo *info) {
+    return (int)check(echos_syscall3(SYS_NETINFO, (long)(uintptr_t)info, 0, 0));
+}
+
+int shm_create(const char *name, size_t size) {
+    return (int)check(echos_syscall3(SYS_SHMCREATE, (long)(uintptr_t)name,
+                                      (long)size, 0));
+}
+
+int shm_attach(int id, void **address) {
+    if (address == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    return (int)check(echos_syscall3(SYS_SHM_ATTACH, id,
+                                     (long)(uintptr_t)address, 0));
+}
+
+int msg_send(int pid, const void *data, size_t length) {
+    return (int)check(echos_syscall3(SYS_MSGSEND, pid,
+                                     (long)(uintptr_t)data,
+                                     (long)length));
+}
+
+int msg_recv(struct echos_msg *message) {
+    return (int)check(echos_syscall3(SYS_MSGRECV, (long)(uintptr_t)message,
+                                     0, 0));
+}
+
+int gfx_server(void) {
+    return (int)echos_syscall3(SYS_GFXSERVER, 0, 0, 0);
+}
+
+int screen_info(struct echos_screeninfo *info) {
+    return (int)check(echos_syscall3(SYS_SCREENINFO, (long)(uintptr_t)info, 0,
+                                     0));
+}
+
+int screen_map(void) {
+    return (int)check(echos_syscall3(SYS_SCREENMAP, 0, 0, 0));
+}
+
+int input_poll(struct echos_input_event *event) {
+    return (int)echos_syscall3(SYS_INPUTPOLL, (long)(uintptr_t)event, 0, 0);
+}
+
+int waitpid_flags(int pid, uint64_t *status, int options) {
+    return (int)check(echos_syscall3(SYS_WAIT, (long)pid,
+                                     (long)(uintptr_t)status,
+                                     (long)options));
+}
+
 int pipe(int fds[2]) {
     return (int)check(echos_syscall3(SYS_PIPE, (long)(uintptr_t)fds, 0, 0));
 }
@@ -299,11 +353,6 @@ int setsid(void) {
 
 int getsid(int pid) {
     return (int)check(echos_syscall3(SYS_GETSID, pid, 0, 0));
-}
-
-int waitpid_flags(int pid, uint64_t *status, int options) {
-    return (int)check(echos_syscall3(SYS_WAIT, pid,
-                                     (long)(uintptr_t)status, options));
 }
 
 int waitpgid(int pgid, uint64_t *status, int options) {
