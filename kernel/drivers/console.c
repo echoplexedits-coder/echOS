@@ -217,6 +217,10 @@ bool console_ready(void) {
     return con.ready;
 }
 
+void console_detach_framebuffer(void) {
+    con.ready = false;
+}
+
 void console_clear(void) {
     if (!con.ready) {
         return;

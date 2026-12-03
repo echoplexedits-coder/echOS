@@ -57,6 +57,7 @@
 #include <echos/clock.h>
 #include <echos/sync.h>
 #include <echos/atomic.h>
+#include <echos/desktop.h>
 
 #define ECHOS_NAME    "EchOS"
 #define ECHOS_VERSION "0.1"
@@ -1696,6 +1697,7 @@ void kmain(void) {
      * the boot test requires verbatim.
      */
     if (!console_self_test()) panic("console drawing self-test failed");
+    if (!desktop_self_test()) panic("graphics and window self-test failed");
     if (!user_self_test()) panic("user management self-test failed");
     if (!gpt_self_test()) panic("GPT parser self-test failed");
     if (!net_self_test()) panic("network stack self-test failed");
@@ -2046,6 +2048,15 @@ void kmain(void) {
                 "events dropped), %llu line(s) completed, %llu byte(s) pending\n",
                 console_input_dropped(), ps2_key_events_dropped(),
                 console_input_lines(), console_input_pending());
+    }
+
+    /*
+     * Entry 6 (`echos.desktop=1`): hand the framebuffer to the desktop
+     * compositor instead of idling on the text console. Never returns, and
+     * never runs on a normal boot, so the boot tests are unaffected.
+     */
+    if (cmdline_contains("echos.desktop=1")) {
+        desktop_run();
     }
 
     kprintf("Kernel idle: scheduler complete, timer running.\n");

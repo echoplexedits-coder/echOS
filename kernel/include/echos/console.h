@@ -16,6 +16,14 @@
 bool console_init(struct limine_framebuffer *fb);
 
 void console_clear(void);
+
+/*
+ * Detach the framebuffer without resetting the console: logging keeps
+ * working over serial, but console output no longer touches the screen.
+ * The desktop compositor takes the framebuffer over with this, so kernel
+ * messages cannot paint over a drawn desktop.
+ */
+void console_detach_framebuffer(void);
 void console_putc(char c);
 void console_write(const char *text);
 
