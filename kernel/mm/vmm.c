@@ -123,7 +123,8 @@ static uint64_t leaf_flags(uint64_t flags) {
         flags &= ~VMM_NO_EXECUTE;
     }
     return (flags & (VMM_WRITABLE | VMM_USER | VMM_WRITE_THROUGH |
-                     VMM_CACHE_DISABLE | VMM_NO_EXECUTE | VMM_COW)) |
+                     VMM_CACHE_DISABLE | VMM_NO_EXECUTE | VMM_COW |
+                     VMM_FOREIGN)) |
            VMM_PRESENT;
 }
 
@@ -559,7 +560,11 @@ bool vmm_space_map_page(uint64_t space, uint64_t virtual, uint64_t physical,
         return false;
     }
     *slot = (physical & ENTRY_ADDRESS_MASK) | leaf_flags(flags) | VMM_USER;
-    user_frames++;
+    if ((flags & VMM_FOREIGN) == 0) {
+        /* Device memory is not the allocator's: it is not counted as a user
+         * frame, and it must never be released. */
+        user_frames++;
+    }
 
     /*
      * Normally a space is populated before it is ever loaded, but if this is
@@ -709,11 +714,16 @@ bool vmm_space_unmap_page(uint64_t space, uint64_t virtual) {
         return false;
     }
     uint64_t frame = *slot & ENTRY_ADDRESS_MASK;
+    uint64_t flags = *slot;
     *slot = 0;
+    vmm_space_invalidate(space, virtual);
+    if ((flags & VMM_FOREIGN) != 0) {
+        /* The framebuffer belongs to the firmware, not to this allocator. */
+        return true;
+    }
     if (user_frames != 0) {
         user_frames--;
     }
-    vmm_space_invalidate(space, virtual);
     pmm_free_frame(frame);
     return true;
 }
@@ -917,8 +927,19 @@ bool vmm_space_clone_cow(uint64_t dst, uint64_t src) {
                     uint64_t flags = entry & (VMM_WRITABLE |
                                               VMM_WRITE_THROUGH |
                                               VMM_CACHE_DISABLE |
-                                              VMM_NO_EXECUTE | VMM_COW);
+                                              VMM_NO_EXECUTE | VMM_COW |
+                                              VMM_FOREIGN);
                     uint64_t frame = entry & ENTRY_ADDRESS_MASK;
+
+                    if ((flags & VMM_FOREIGN) != 0) {
+                        /* Device memory: the same page with the same
+                         * permissions in both spaces, never retained or
+                         * COW-protected, because it has no frame owner. */
+                        if (!vmm_space_map_page(dst, virtual, frame, flags)) {
+                            return false;
+                        }
+                        continue;
+                    }
 
                     if (!pmm_frame_retain(frame)) {
                         /*
@@ -963,7 +984,7 @@ bool vmm_space_clone_cow(uint64_t dst, uint64_t src) {
  * parent (copy-on-write) or with a sibling (shared read-only text) survives
  * until its last owner is destroyed. */
 static void release_user_frame(uint64_t entry) {
-    if ((entry & VMM_PRESENT) == 0) {
+    if ((entry & VMM_PRESENT) == 0 || (entry & VMM_FOREIGN) != 0) {
         return;
     }
     pmm_free_frame(entry & ENTRY_ADDRESS_MASK);

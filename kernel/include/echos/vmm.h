@@ -30,6 +30,17 @@
 #define VMM_COW              (1ULL << 9)
 
 /*
+ * Device memory the physical allocator does not own (the framebuffer).
+ *
+ * A leaf carrying VMM_FOREIGN is never reference-counted: unmapping it must
+ * not release a frame the boot loader handed out, and forking a process that
+ * maps it (the graphics server) must copy the entry as it is instead of
+ * trying to retain it. Only the graphics server ever maps such a page, so
+ * sharing it between the parent and a forked child is exactly right.
+ */
+#define VMM_FOREIGN          (1ULL << 10)
+
+/*
  * Device MMIO window: 512 MiB of uncached mappings, still empty at boot.
  * The window must not reach the top of the address space: base + size is
  * used as a bound and a window ending at 2^64 would compare against zero.

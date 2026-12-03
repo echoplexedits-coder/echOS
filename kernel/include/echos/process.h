@@ -273,6 +273,18 @@ int64_t process_map_anon(struct process *process, uint64_t hint,
                          uint64_t length, uint64_t prot,
                          uint64_t *address_out);
 
+/*
+ * Map `page_count` already allocated frames at a free address at or above
+ * `hint` (0 means the process's mmap hint), with `prot` (VMM_* bits; the user
+ * bit and non-executable are added here). Used by shared memory, whose frames
+ * belong to the object, not to this process: the caller retains each frame
+ * before mapping it, so the mapping and the object each hold a reference.
+ * Returns 0 with *address_out set, or a negative -errno with nothing mapped.
+ */
+int64_t process_map_frames(struct process *process, uint64_t hint,
+                           const uint64_t *frames, uint64_t page_count,
+                           uint64_t prot, uint64_t *address_out);
+
 /* Release [address, address+length): unmap the anonymous pages that exist and
  * shrink or split the areas that cover them. */
 int64_t process_unmap(struct process *process, uint64_t address,

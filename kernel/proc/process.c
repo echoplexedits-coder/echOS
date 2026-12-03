@@ -35,6 +35,7 @@
  */
 
 #include <echos/process.h>
+#include <echos/gfxipc.h>
 #include <echos/elf.h>
 #include <echos/fd.h>
 #include <echos/thread.h>
@@ -716,6 +717,21 @@ static void process_release(void *owner) {
         return;
     }
     process->thread = NULL;
+    /*
+     * Shared memory goes first: it unmaps the mappings it owns (dropping the
+     * mapping's frame references) and frees the objects that are no longer
+     * attached. Destroying the address space afterwards releases whatever is
+     * left, so no frame is released twice.
+     */
+    gfxipc_process_exit(process);
+    /*
+     * The graphics server is told the process is gone here as well as in
+     * process_exit(): a process killed by a fatal signal or a CPU exception
+     * never runs its own exit path, and its windows must still disappear.
+     * A second notification for a process that did call exit() is harmless:
+     * by then the server has no windows left for that pid.
+     */
+    gfxipc_notify_exit(process_pid(process));
     if (process->space != 0) {
         vmm_space_destroy(process->space);
         process->space = 0;
@@ -1137,6 +1153,13 @@ void process_exit(struct process *process, uint64_t status) {
      * parent that is already on its way out.
      */
     reparent_children(process);
+    /*
+     * The graphics server must know which windows to forget now, not when the
+     * zombie is reaped: a dead client's surface has to disappear from the
+     * screen as soon as the process is gone. A kernel process (from 0) is
+     * never a client.
+     */
+    gfxipc_notify_exit(process_pid(process));
 }
 
 void process_note_fault(struct process *process, uint64_t vector) {
@@ -1396,6 +1419,56 @@ int64_t process_map_anon(struct process *process, uint64_t hint,
 
     if (start + rounded > process->mmap_hint) {
         process->mmap_hint = start + rounded;
+    }
+    *address_out = start;
+    return 0;
+}
+
+int64_t process_map_frames(struct process *process, uint64_t hint,
+                           const uint64_t *frames, uint64_t page_count,
+                           uint64_t prot, uint64_t *address_out) {
+    if (process == NULL || process->space == 0 || frames == NULL ||
+        page_count == 0 || address_out == NULL) {
+        return -ECHOS_EINVAL;
+    }
+    const uint64_t page = VMM_PAGE_SIZE;
+    if (page_count > (VMA_LIMIT - VMA_BASE) / page) {
+        return -ECHOS_EINVAL;
+    }
+    uint64_t length = page_count * page;
+    if (hint != 0 && (hint & (page - 1)) != 0) {
+        return -ECHOS_EINVAL;
+    }
+
+    uint64_t candidate = (hint != 0) ? hint : process->mmap_hint;
+    uint64_t start = vma_space_find_gap(&process->vmas, candidate, length);
+    if (start == 0 || (hint != 0 && start != hint)) {
+        return -ECHOS_ENOMEM;
+    }
+
+    /* The data is present from the first store: no lazy flag, because these
+     * frames already exist and the page fault handler must never try to
+     * create a page for them. */
+    if (!vma_space_add(&process->vmas, start, length, prot, VMA_ANON)) {
+        return -ECHOS_ENOMEM;
+    }
+
+    uint64_t flags = VMM_USER | (prot & VMM_WRITABLE) | VMM_NO_EXECUTE;
+    uint64_t mapped = 0;
+    for (uint64_t index = 0; index < page_count; index++) {
+        if (!vmm_space_map_page(process->space, start + index * page,
+                                frames[index], flags)) {
+            for (uint64_t done = 0; done < mapped; done++) {
+                vmm_space_unmap_page(process->space, start + done * page);
+            }
+            (void)vma_space_remove(&process->vmas, start, length);
+            return -ECHOS_ENOMEM;
+        }
+        mapped++;
+    }
+
+    if (start + length > process->mmap_hint) {
+        process->mmap_hint = start + length;
     }
     *address_out = start;
     return 0;

@@ -14,7 +14,7 @@
 #include <echos/heap.h>
 #include <echos/kprintf.h>
 
-#include "font8x8_basic.h"
+#include <echos/font8x8_basic.h>
 
 #define GFX_GLYPH 8
 #define GFX_MAX_SURFACE_PIXELS (16u * 1024u * 1024u) /* 64 MiB at 4 B/px */

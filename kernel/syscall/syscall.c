@@ -21,6 +21,7 @@
 
 #include <echos/syscall.h>
 #include <echos/process.h>
+#include <echos/gfxipc.h>
 #include <echos/fd.h>
 #include <echos/thread.h>
 #include <echos/scheduler.h>
@@ -1829,6 +1830,139 @@ void syscall_dispatch(struct interrupt_frame *frame) {
         case SYS_PCILIST:
             pci_print_devices();
             result = 0;
+            break;
+
+        /* ---- Milestone 20: user-space graphics ------------------------ */
+
+        case SYS_SCREENINFO: {
+            if (!user_range(space, frame->rdi, sizeof(struct echos_screeninfo))) {
+                result = -ECHOS_EFAULT;
+                break;
+            }
+            struct echos_screeninfo info;
+            if (!gfxipc_screen_info(&info)) {
+                result = -ECHOS_ENODEV;
+                break;
+            }
+            result = copy_to_user(space, frame->rdi, &info, sizeof(info))
+                         ? 0
+                         : -ECHOS_EFAULT;
+            break;
+        }
+
+        case SYS_SCREENMAP:
+            /* Refused for any process but the graphics server. */
+            result = gfxipc_screen_map(process);
+            if (result < 0) {
+                syscall_rejects++;
+            }
+            break;
+
+        case SYS_INPUTPOLL: {
+            if (!user_range(space, frame->rdi, sizeof(struct echos_input_event))) {
+                result = -ECHOS_EFAULT;
+                break;
+            }
+            struct echos_input_event event;
+            int64_t polled = gfxipc_input_poll(&event);
+            if (polled != 1) {
+                /* 0: no event this time; anything else is -errno. */
+                result = polled;
+                break;
+            }
+            result = copy_to_user(space, frame->rdi, &event, sizeof(event))
+                         ? 1
+                         : -ECHOS_EFAULT;
+            break;
+        }
+
+        case SYS_SHMCREATE: {
+            uint64_t length = frame->rsi;
+            char name[ECHOS_SHM_NAME_MAX];
+            uint64_t copied = 0;
+            bool terminated = false;
+            while (copied < sizeof(name)) {
+                char c;
+                if (!copy_from_user(space, frame->rdi + copied, &c, 1)) {
+                    break;
+                }
+                name[copied++] = c;
+                if (c == '\0') {
+                    terminated = true;
+                    break;
+                }
+            }
+            if (!terminated) {
+                result = -ECHOS_ENAMETOOLONG;
+                break;
+            }
+            result = gfxipc_shm_create(process, name, length);
+            if (result < 0) {
+                syscall_rejects++;
+            }
+            break;
+        }
+
+        case SYS_SHM_ATTACH: {
+            if (!user_range(space, frame->rsi, sizeof(uint64_t))) {
+                result = -ECHOS_EFAULT;
+                break;
+            }
+            uint64_t address = 0;
+            result = gfxipc_shm_attach(process, (uint32_t)frame->rdi, &address);
+            if (result < 0) {
+                syscall_rejects++;
+                break;
+            }
+            result = copy_to_user(space, frame->rsi, &address, sizeof(address))
+                         ? 0
+                         : -ECHOS_EFAULT;
+            break;
+        }
+
+        case SYS_MSGSEND: {
+            uint64_t pid = frame->rdi;
+            uint64_t length = frame->rdx;
+            if (pid == 0 || pid > 0xFFFFFFFFULL || length == 0 ||
+                length > ECHOS_MSG_DATA) {
+                result = -ECHOS_EINVAL;
+                break;
+            }
+            if (!user_range(space, frame->rsi, length)) {
+                result = -ECHOS_EFAULT;
+                break;
+            }
+            uint8_t payload[ECHOS_MSG_DATA];
+            if (!copy_from_user(space, frame->rsi, payload, length)) {
+                result = -ECHOS_EFAULT;
+                break;
+            }
+            result = gfxipc_msg_send(process, (uint32_t)pid, payload, length);
+            if (result < 0) {
+                syscall_rejects++;
+            }
+            break;
+        }
+
+        case SYS_MSGRECV: {
+            if (!user_range(space, frame->rdi, sizeof(struct echos_msg))) {
+                result = -ECHOS_EFAULT;
+                break;
+            }
+            struct echos_msg message;
+            int64_t received = gfxipc_msg_recv(process, &message);
+            if (received != 1) {
+                result = received;
+                break;
+            }
+            result = copy_to_user(space, frame->rdi, &message, sizeof(message))
+                         ? 1
+                         : -ECHOS_EFAULT;
+            break;
+        }
+
+        case SYS_GFXSERVER:
+            result = (int64_t)gfxipc_server();
             break;
 
         default:

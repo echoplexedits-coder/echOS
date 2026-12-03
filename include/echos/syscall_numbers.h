@@ -87,6 +87,19 @@
 #define SYS_NETPING     53 /* netping(ip, count, &r) - replies or -errno  */
 #define SYS_NETDNS      54 /* netdns(name, &ip)      - 0 or -errno        */
 #define SYS_NETUDP      55 /* netudp(port, buf, len) - reply length or -errno */
-#define SYS_SYSCALL_COUNT 56
+/*
+ * Milestone 20: the user-space graphics architecture. The kernel takes no
+ * part in drawing a window; these calls only move memory, messages, the one
+ * screen mapping and input events between processes.
+ */
+#define SYS_SHMCREATE   56 /* shmcreate(name, size)     - id or -errno       */
+#define SYS_SHM_ATTACH  57 /* shm_attach(id, &address)  - 0 or -errno         */
+#define SYS_MSGSEND     58 /* msgsend(pid, buf, len)   - bytes or -errno      */
+#define SYS_MSGRECV     59 /* msgrecv(&message)        - 1, 0 or -errno        */
+#define SYS_GFXSERVER   60 /* gfxserver()              - server pid, 0 for none*/
+#define SYS_SCREENINFO  61 /* screeninfo(&info)        - 0 or -errno          */
+#define SYS_SCREENMAP   62 /* screenmap()              - 0 or -errno          */
+#define SYS_INPUTPOLL   63 /* inputpoll(&event)        - 1, 0 or -errno        */
+#define SYS_SYSCALL_COUNT 64
 
 #endif /* ECHOS_SYSCALL_NUMBERS_H */

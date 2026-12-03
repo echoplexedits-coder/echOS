@@ -12,7 +12,7 @@
 #include <echos/serial.h>
 #include <echos/kprintf.h>
 
-#include "font8x8_basic.h"
+#include <echos/font8x8_basic.h>
 
 #define GLYPH_W 8
 #define GLYPH_H 8

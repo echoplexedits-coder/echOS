@@ -126,6 +126,9 @@
 #define ECHOS_EAGAIN  11 /* no free process slot right now               */
 #define ECHOS_ENOMEM  12 /* out of physical memory / address space       */
 #define ECHOS_EFAULT  14 /* user pointer not mapped, or not user memory  */
+#define ECHOS_EBUSY   16 /* the resource is owned by another process     */
+#define ECHOS_EPROTO  71 /* a reply that does not answer the request    */
+#define ECHOS_ETIMEDOUT 110 /* the server did not answer in time         */
 #define ECHOS_ENOTDIR 20 /* path is not a directory                      */
 #define ECHOS_EISDIR  21 /* path names a directory                       */
 #define ECHOS_EPIPE   32 /* no process holds the other end of the pipe   */
@@ -563,6 +566,113 @@ struct echos_netping {
     uint32_t max_ms;
     uint32_t avg_ms;
     uint32_t padding;
+};
+
+/* ------------------------------------------------------------------------- */
+/* User-space graphics (Milestone 20)                                        */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * The graphics architecture is user space; the kernel only moves memory and
+ * events. These structures are what both sides agree on:
+ *
+ *   SYS_SCREENINFO  describes the framebuffer. A panel that is not 32-bit
+ *                   direct colour is refused, because the compositor speaks
+ *                   exactly one pixel format.
+ *   SYS_SCREENMAP   maps it, for the graphics server only.
+ *   SYS_SHMCREATE / SYS_SHM_ATTACH  share a pixel buffer between a client
+ *                   and the server without copying it through a syscall.
+ *   SYS_MSGSEND / SYS_MSGRECV  carry window requests and events between
+ *                   processes; the kernel stamps the sender.
+ *   SYS_INPUTPOLL   hands one PS/2 event to the graphics server.
+ */
+#define ECHOS_SHM_NAME_MAX 32
+
+/* Where SYS_SCREENMAP maps the framebuffer: one fixed address, far below
+ * the mmap window and above the program image, so the server's pointer to
+ * the screen is the same in every server process. */
+#define ECHOS_SCREEN_BASE 0x00000F0000000000ULL
+
+struct echos_screeninfo {
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;  /* pixels per row, may be wider than width */
+    uint32_t bpp;     /* must be 32                               */
+    uint64_t size;    /* mapped bytes of the framebuffer          */
+};
+
+/* Input event kinds handed to the graphics server. The server turns raw
+ * scancodes and movements into window events; the kernel never does. */
+#define ECHOS_INPUT_KEY    1
+#define ECHOS_INPUT_MOVE   2
+#define ECHOS_INPUT_BUTTON 3
+#define ECHOS_INPUT_WHEEL  4
+
+struct echos_input_event {
+    uint32_t kind;      /* ECHOS_INPUT_*                          */
+    uint32_t code;      /* scancode for a key                      */
+    int32_t dx;         /* movement, positive right/up              */
+    int32_t dy;
+    uint32_t modifiers; /* PS/2 modifier bits, buttons for a mouse  */
+    uint32_t pressed;   /* 1 for a press, 0 for a release          */
+    char character[8];  /* printable ASCII, or empty                */
+};
+
+/* Largest payload of one message, and its queue slot in the kernel. */
+#define ECHOS_MSG_DATA 1000
+
+struct echos_msg {
+    uint32_t from;   /* the kernel's answer, never the payload's claim */
+    uint32_t length; /* bytes used in data                            */
+    uint8_t data[ECHOS_MSG_DATA];
+};
+
+/* Kernel notification to the graphics server: a process it was talking to
+ * has exited, so its windows must go. `from` is 0 for a kernel message. */
+#define ECHOS_GFX_MSG_EXIT 0x80
+
+/* Window protocol messages. The graphics server owns the meaning of every
+ * field; the kernel copies the bytes without interpreting them. */
+#define ECHOS_GFX_HELLO      1 /* client -> server: who am I             */
+#define ECHOS_GFX_HELLO_ACK  2 /* server -> client: welcome              */
+#define ECHOS_GFX_CREATE     3 /* client -> server: new window           */
+#define ECHOS_GFX_CREATED    4 /* server -> client: id, shm id, size     */
+#define ECHOS_GFX_DESTROY    5 /* client -> server: close my window      */
+#define ECHOS_GFX_PRESENT    6 /* client -> server: my buffer is ready   */
+#define ECHOS_GFX_CONFIGURE  7 /* client -> server: move and/or resize   */
+#define ECHOS_GFX_TITLE      8 /* client -> server: new title            */
+#define ECHOS_GFX_EVENT      9 /* server -> client: an event happened    */
+#define ECHOS_GFX_RAISE     10 /* client -> server: bring me to the top  */
+#define ECHOS_GFX_PING      11 /* client -> server: are you there?       */
+#define ECHOS_GFX_ACTIVATE  12 /* desktop -> server: raise pid x's window */
+#define ECHOS_GFX_VISIBLE   13 /* client -> server: show or hide in flags */
+
+/* Event kinds in an ECHOS_GFX_EVENT message (field `flags`). */
+#define ECHOS_GFX_EV_KEY     1
+#define ECHOS_GFX_EV_MOVE    2
+#define ECHOS_GFX_EV_BUTTON  3
+#define ECHOS_GFX_EV_WHEEL   4
+#define ECHOS_GFX_EV_FOCUS   5
+#define ECHOS_GFX_EV_BLUR    6
+#define ECHOS_GFX_EV_CLOSE   7
+
+/* One window protocol message. The fields are generic integers: the server
+ * gives each message type its own meaning, exactly as a protocol struct
+ * should, and no pointer ever crosses the boundary. */
+struct echos_gfx_msg {
+    uint32_t type;    /* ECHOS_GFX_*                                  */
+    uint32_t window;  /* window id, 0 when not yet assigned          */
+    int32_t x;
+    int32_t y;
+    int32_t width;
+    int32_t height;
+    uint32_t key;     /* scancode or button mask                     */
+    uint32_t mods;
+    uint32_t shm_id;
+    uint32_t shm_bytes;
+    uint32_t flags;   /* event kind, pressed state                   */
+    uint32_t character;
+    char title[48];
 };
 
 /* Longest hostname SYS_NETDNS accepts, including the terminating NUL. */

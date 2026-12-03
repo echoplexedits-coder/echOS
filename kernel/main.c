@@ -58,6 +58,7 @@
 #include <echos/sync.h>
 #include <echos/atomic.h>
 #include <echos/desktop.h>
+#include <echos/gfxipc.h>
 
 #define ECHOS_NAME    "EchOS"
 #define ECHOS_VERSION "0.1"
@@ -1586,6 +1587,68 @@ static void shell_edge_demo(void) {
  * ELF64 program, exactly the one the -c commands above ran. The boot test
  * types into it through the QEMU monitor and checks the serial log.
  */
+/*
+ * Milestone 20: the graphics session. The kernel starts the user-space
+ * graphics server, remembers its pid (which is the only process the screen is
+ * ever handed to), and restarts it if it dies -- a display server crash must
+ * not take the kernel with it. The text console stays detached only once the
+ * server has actually mapped the screen, so a server that never starts leaves
+ * the recovery console intact.
+ */
+static void graphics_session(void) {
+    if (!gfxipc_screen_valid()) {
+        kprintf("GfxSession : no 32-bit framebuffer to share, the text "
+                "console stays\n");
+        return;
+    }
+
+    kprintf("GfxSession : starting the user-space graphics server\n");
+    for (uint32_t attempt = 1; attempt <= 3; attempt++) {
+        const char *argv[1] = {"GFXSERVER.ELF"};
+        const struct process_spec spec = {
+            .path = "/BIN/GFXSERVER.ELF",
+            .name = "gfxserver",
+            .argv = argv,
+            .argc = 1,
+        };
+
+        enum process_error error = PROCESS_OK;
+        enum elf_status elf = ELF_OK;
+        struct process *server = process_create(&spec, &error, &elf);
+        if (server == NULL) {
+            kprintf("GfxSession : the graphics server could not be loaded: "
+                    "%s (%s)\n",
+                    process_error_text(error), elf_status_name(elf));
+            break;
+        }
+
+        uint32_t pid = process_pid(server);
+        gfxipc_set_server(pid);
+        if (!process_start(server)) {
+            kprintf("GfxSession : could not create the server's thread\n");
+            gfxipc_set_server(0);
+            break;
+        }
+        kprintf("GfxSession : graphics server pid %u (attempt %u)\n", pid,
+                attempt);
+
+        while (process_live(server)) {
+            __asm__ volatile("hlt");
+            thread_yield();
+            scheduler_reap_all();
+        }
+        kprintf("GfxSession : graphics server exited with status %llu\n",
+                process_exit_status(server));
+        scheduler_reap_all();
+        gfxipc_set_server(0);
+        if (attempt < 3) {
+            kprintf("GfxSession : restarting the graphics server\n");
+        }
+    }
+
+    kprintf("GfxSession : graphics session ended, the kernel stays idle\n");
+}
+
 static void interactive_shell(void) {
     const char *argv[1] = {"SHELL.ELF"};
     const struct process_spec spec = {
@@ -1697,7 +1760,18 @@ void kmain(void) {
      * the boot test requires verbatim.
      */
     if (!console_self_test()) panic("console drawing self-test failed");
+    /*
+     * The framebuffer is recorded once here, before any self-test and long
+     * before a graphics session starts: the kernel text console has already
+     * been handed the same framebuffer, and the record only describes it.
+     */
+    gfxipc_screen_record((uint32_t)report.fb_width,
+                         (uint32_t)report.fb_height,
+                         (uint32_t)(report.fb_pitch / 4), report.fb_bpp,
+                         report.fb_physical, report.fb_bytes);
+
     if (!desktop_self_test()) panic("graphics and window self-test failed");
+    if (!gfxipc_self_test()) panic("graphics IPC self-test failed");
     if (!user_self_test()) panic("user management self-test failed");
     if (!gpt_self_test()) panic("GPT parser self-test failed");
     if (!net_self_test()) panic("network stack self-test failed");
@@ -2055,6 +2129,17 @@ void kmain(void) {
      * compositor instead of idling on the text console. Never returns, and
      * never runs on a normal boot, so the boot tests are unaffected.
      */
+    /*
+     * Entry 7 (`echos.gfx=1`): the Milestone 20 graphics session. The kernel
+     * only starts and supervises the user-space graphics server; the desktop,
+     * the window manager and every application are ordinary ring 3 programs
+     * from here on. The older kernel-space desktop remains entry 6 as the
+     * reference implementation and the recovery environment.
+     */
+    if (cmdline_contains("echos.gfx=1")) {
+        graphics_session();
+    }
+
     if (cmdline_contains("echos.desktop=1")) {
         desktop_run();
     }

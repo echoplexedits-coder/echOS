@@ -17,6 +17,8 @@
 #include <echos/abi.h>
 #include <echos/pipe.h>
 #include <echos/console_input.h>
+#include <echos/process.h>
+#include <echos/irq.h>
 #include <echos/kprintf.h>
 #include <echos/types.h>
 #include <echos/abi.h>
@@ -309,6 +311,63 @@ int64_t fd_read(struct file_descriptor *descriptor, void *buffer,
     return (int64_t)bytes_read; /* 0 means end of file */
 }
 
+/*
+ * Console lines are assembled per process and written as one unit.
+ *
+ * The graphics session has several processes writing to the same console (the
+ * server, the desktop shell and each application), and a `printf` is several
+ * short writes in user space. Writing each fragment straight through would
+ * interleave two processes' characters in the middle of a line, which makes
+ * the serial log unreadable and the boot test's line checks meaningless.
+ *
+ * The buffer is per process and the write is made with interrupts disabled,
+ * so a line reaches the serial console whole. The cost is the serial time of
+ * one line (about a millisecond at 115200 baud) with the timer held off,
+ * which is the trade a text console makes for readable output.
+ */
+#define ECHOS_OUTPUT_LINE_MAX 192
+
+struct console_line {
+    uint32_t pid;
+    uint32_t length;
+    char text[ECHOS_OUTPUT_LINE_MAX + 1];
+};
+
+static struct console_line console_lines[PROCESS_MAX];
+
+static struct console_line *console_line_for(uint32_t pid) {
+    struct console_line *line = &console_lines[pid % PROCESS_MAX];
+    if (line->pid != pid) {
+        line->pid = pid;
+        line->length = 0;
+    }
+    return line;
+}
+
+static void console_line_flush(struct console_line *line) {
+    if (line->length == 0) {
+        return;
+    }
+    line->text[line->length] = '\0';
+    uint64_t flags = irq_save_disable();
+    kprintf("%s", line->text);
+    irq_restore(flags);
+    line->length = 0;
+}
+
+static void console_line_char(uint32_t pid, char c) {
+    struct console_line *line = console_line_for(pid);
+    if (c == '\n') {
+        line->text[line->length++] = '\n';
+        console_line_flush(line);
+        return;
+    }
+    if (line->length >= ECHOS_OUTPUT_LINE_MAX - 1) {
+        console_line_flush(line);
+    }
+    line->text[line->length++] = c;
+}
+
 int64_t fd_write(struct file_descriptor *descriptor, const void *buffer,
                  uint64_t length) {
     if (descriptor == NULL || buffer == NULL) {
@@ -330,24 +389,16 @@ int64_t fd_write(struct file_descriptor *descriptor, const void *buffer,
             while (written < length && source[written] != '\0') {
                 written++;
             }
-            /*
-             * Printed in fixed-size pieces. A 4 KiB write used to put a 4 KiB
-             * array on the 8 KiB kernel stack; a descriptor write must not be
-             * able to overflow the stack it runs on.
-             */
-            uint64_t done = 0;
-            while (done < written) {
-                char chunk[128];
-                uint64_t count = written - done;
-                if (count > sizeof(chunk) - 1) {
-                    count = sizeof(chunk) - 1;
-                }
-                for (uint64_t i = 0; i < count; i++) {
-                    chunk[i] = source[done + i];
-                }
-                chunk[count] = '\0';
-                kprintf("%s", chunk);
-                done += count;
+            uint32_t pid = 0;
+            struct process *process = process_current();
+            if (process != NULL) {
+                pid = process_pid(process);
+            }
+            /* One line at a time, whole: see console_line_char(). A 4 KiB
+             * write never lands on the kernel stack because only the line
+             * buffer (192 bytes) is used. */
+            for (uint64_t index = 0; index < written; index++) {
+                console_line_char(pid, source[index]);
             }
             return (int64_t)written;
         }
