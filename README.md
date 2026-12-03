@@ -28,7 +28,12 @@ it at runtime.
 | 11 | Memory and process infrastructure: refcounted frames with double-free detection, copy-on-write `fork`, demand-paged anonymous mappings, `mmap`/`munmap`/`mprotect`, VMA manager, heap diagnostics and stress test, mutex/spinlock/semaphore/condvar/wait queues, per-thread FXSAVE state, priority scheduling, process groups and sessions, syscalls 19–32 | implemented, boot-tested in QEMU (BIOS + UEFI); two new ring 3 programs exercise lazy pages, COW across fork, `mprotect`, contained faults, and MXCSR isolation between four processes; every allocator, address-space and FPU counter returns to baseline |
 | 13 | Shell and ABI: quote-aware parsing, `$NAME` expansion, command history, four-stage pipelines, input redirection, `dup2` (syscall 33) | implemented, interactive shell test in QEMU (BIOS) passes; output redirection is refused because the filesystem is still read-only |
 | 14 | Shell, pipeline and descriptor integrity audit: parser edge cases, pipeline ownership and cleanup, `dup2` accounting, and a scheduler ready-queue fix | implemented, boot-tested in QEMU (BIOS + UEFI) and driven interactively (40 checks); found and fixed a ready-queue corruption that deadlocked any three-stage pipeline |
-| 10 / 12 | multiprocessor scheduling, networking, USB, NVMe: not started |
+| 12 | Networking: VirtIO-net legacy driver, DHCP, ARP, ICMP, UDP, DNS and a minimal TCP client | implemented and verified against a real emulated device under QEMU BIOS (`scripts/test-network.sh`); the modern device, a TCP listener and a socket API do not exist |
+| 15 / 16 | Writable storage (AHCI write path, FAT32 mutation, shell `>`/`>>`) and storage reliability (atomic append, failure-safe truncation, mount validation, LBA28/48) | implemented; the storage suites were not re-run in the session that added Milestone 19 |
+| 18 | Signals, TTY, process groups, sessions and shell job control | implemented; its suites were not re-run in the session that added Milestone 19 |
+| 19 | Graphics engine, window manager and desktop shell: surfaces, rasterisers, alpha blending, bitmap text, a software compositor (z-order, focus, decorations, damage, partial present), a panel with launcher and live counters, three applications and a save-under cursor | implemented and **tested in QEMU (BIOS)**: 72 pixel-exact boot checks on both firmwares, plus `make test-desktop`, which injects real mouse/keyboard input and compares real 1280x800 screendumps |
+
+| 10 | multiprocessor scheduling and USB are still not started |
 
 The full, continuously updated dashboard is in
 [documentation/STATUS.md](documentation/STATUS.md); design notes live in
@@ -162,14 +167,42 @@ What the kernel currently does:
   from the framebuffer description
 - prints a boot banner, a boot report and subsystem status lines
 
-What does **not** exist yet (and is therefore not claimed): filesystem writes,
-partition tables, demand paging or copy-on-write, dynamic linking or shared
-libraries, signals, thread creation from user mode, per-process priorities or
-CPU accounting, SMP, a POSIX libc, a desktop environment, a package manager,
-networking, audio or USB. `fork` copies eagerly (documented and tested), the
-scheduler is round-robin over a 10-tick slice, and the FAT32 volume is
-read-only. Each of those is a named future milestone, not a hidden stub. See
+What does **not** exist yet (and is therefore not claimed): SMP or multiple
+CPUs, USB, NVMe, audio, power management, a POSIX libc, dynamic linking or
+shared libraries, a package manager, a TCP listener or a general socket API,
+window resizing handles or snapping, a ring 3 window protocol (a user program
+cannot open a window yet), GPU acceleration or vsync, and any physical
+hardware validation. Each of those is a named future milestone, not a hidden
+stub, and the full list with its evidence is in
+[documentation/KNOWN_LIMITATIONS.md](documentation/KNOWN_LIMITATIONS.md) and
 [documentation/STATUS.md](documentation/STATUS.md).
+
+---
+
+## Desktop (Milestone 19)
+
+`make test-desktop` boots entry 6 (`echos.desktop=1`), where the kernel hands
+the framebuffer to the desktop compositor instead of ending on the text
+console. The desktop draws its frames itself into a 1280x800 back buffer:
+
+- a wallpaper gradient, a 32-pixel panel with a start button, one button per
+  application, a network indicator and the PIT uptime, a launcher, three
+  applications and a save-under mouse cursor;
+- a window manager with z-order, focus, a title bar, close and maximise
+  buttons, an alpha shadow, damage tracking and partial presentation;
+- applications that render live kernel state: uptime and ticks, heap use,
+  process and thread counts, free frames and syscall counts, the real FAT32
+  root directory through the VFS, and a version/screen summary.
+
+![EchOS desktop in QEMU](documentation/screenshots/qemu-desktop.png)
+
+![The launcher open over the windows](documentation/screenshots/qemu-desktop-launcher.png)
+
+Both pictures are converted from real QEMU `screendump` output that
+`scripts/test-desktop.sh` also compares pixel by pixel (panel, wallpaper,
+window z-order, launcher, cursor). The design, the contracts and every
+limitation are in
+[documentation/GRAPHICS_DESKTOP.md](documentation/GRAPHICS_DESKTOP.md).
 
 ---
 
@@ -265,6 +298,7 @@ make test          # headless BIOS + UEFI boot tests, memory/heap/ACPI/PCI/timer
 make test-exceptions  # only the deliberate page-fault self-test
 make test-input    # only the injected PS/2 keyboard and mouse trace
 make test-shell    # only the interactive user-space shell session
+make test-desktop  # boot the desktop, inject mouse/keyboard, check screendumps
 make clean
 ```
 
@@ -569,7 +603,8 @@ physical load address. The framebuffer console itself was checked with a QEMU
 ![EchOS booting in QEMU, framebuffer console](documentation/screenshots/qemu-bios-framebuffer.png)
 
 A prebuilt image from the verified build is at `dist/echos.iso` (BIOS + UEFI,
-4.6 MB); `make iso` regenerates it from source at any time.
+5.2 MiB); `make release` rebuilds it from source and refreshes
+`SHA256SUMS` at any time.
 
 Testing honesty: boot has been verified **in QEMU only**. No physical
 hardware has been tested, so hardware compatibility is not claimed. The

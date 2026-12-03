@@ -1,8 +1,8 @@
 EchOS Build Information
 =======================
 
-Version: 0.4 (networking bring-up)
-Build Date: 2026-12-02
+Version: 0.5 (graphics engine, window manager and desktop)
+Build Date: 2026-12-03
 
 Toolchain:
   Compiler: GCC 13.3.0 (host gcc, freestanding mode)
@@ -24,17 +24,19 @@ Build targets:
   make iso        - build hybrid BIOS/UEFI ISO
   make testdisk   - build 64 MiB FAT32 test disk
   make test       - full automated boot test suite
+  make test-desktop - boot the desktop, inject input, check real screendumps
   scripts/test-network.sh   - VirtIO-net runtime verification (attaches a NIC)
   scripts/test-net-tools.sh - ip/netstat/ping/nslookup/udptest from the shell
 
 Source statistics:
-  Kernel C files: 41
+  Kernel C files: 44
   Kernel assembly files: 4
   User programs: 44
   System calls: 56 (0-55)
   Signals: 22 (1-22 usable, 32 total)
   Process slots: 32
   Descriptor slots per process: 16
+  Desktop: 1 compositor, 3 applications, 72 boot self-test checks
 
 Networking status:
   VirtIO-net legacy driver (1AF4:1000) VERIFIED against a real emulated device
@@ -43,9 +45,20 @@ Networking status:
   TIME-WAIT. The modern device (1AF4:1041) is reported but not driven, and
   there is no TCP listener or general socket API yet.
 
+Graphics and desktop status:
+  Surfaces with a clipping invariant, rasterisers, alpha blending, bitmap
+  text, a window manager (z-order, focus, decorations, damage, partial
+  present) and a desktop shell (wallpaper, panel, launcher, three live
+  applications, save-under cursor). TESTED in QEMU BIOS: 72 pixel-exact
+  boot checks on both firmwares, and `make test-desktop`, which drives the
+  desktop with injected PS/2 mouse/keyboard input and compares real
+  1280x800 screendumps. Composition is software only: no GPU driver,
+  vsync, page flipping, HiDPI, multiple displays or ring 3 window protocol.
+
 Release artifact:
-  dist/echos.iso   (5,326,848 bytes)
-  SHA-256 in SHA256SUMS
+  dist/echos.iso   (5,474,304 bytes, built by `make release`)
+  SHA-256 in SHA256SUMS (e9d5562630ae71f8e141c9987c0a448898d2f4168bf2883f1555775ffef44209)
+  `sha256sum -c SHA256SUMS` verifies it
 
 Git:
   Branch: main (pushed), development branch freebuff/dffd06c3af4d943b3878429a

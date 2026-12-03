@@ -32,10 +32,15 @@
 - PS/2 mouse (3/4-byte packets, wheel)
 
 ### Display
-- Linear framebuffer (32-bit RGB, via Limine)
-- 8x8 bitmap font at 2x scale (16x16 cells)
-- Drawing primitives (rect, line, circle, blit) checked against an
-  off-screen buffer at boot
+- Linear framebuffer (32-bit RGB, via Limine), 1280x800 tested
+- 8x8 bitmap font at 2x scale (16x16 cells) for the boot console, at an
+  integer scale for the desktop
+- Drawing primitives (rect, alpha rect, gradients, outline, rounded rect,
+  line, disc, blit, text) checked against off-screen buffers at boot
+- Software compositor: a back buffer, windows with a title bar, border,
+  buttons and an alpha shadow, z-order, focus, damage and partial present
+- Desktop shell: wallpaper, a panel with a start button, taskbar buttons, a
+  network indicator and the PIT uptime, a launcher and a save-under cursor
 - Software cursor with save-under (moves without leaving a trail)
 - Serial console (COM1, 16550 UART)
 
@@ -71,6 +76,9 @@
   and reported, NOT driven
 - WiFi, physical Ethernet MAC drivers — NOT IMPLEMENTED
 - TCP listener, HTTP and a general socket API — NOT IMPLEMENTED
+- GPU acceleration, vsync and page flipping — NOT IMPLEMENTED (composition
+  is a software copy to the framebuffer)
+- Multiple displays, HiDPI scaling, DPMS — NOT IMPLEMENTED
 - Audio — NOT IMPLEMENTED
 - SMP (multi-core) — NOT IMPLEMENTED
 - 5-level paging — NOT IMPLEMENTED

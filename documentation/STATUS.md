@@ -1,14 +1,25 @@
 # EchOS — development dashboard
 
-Last updated: 2026-12-01
-Version: 0.3 (Milestone 18 + Distribution Release)
-Current milestone: **18 — signals, TTY, process groups, job control and Unix
-process semantics** (implemented: pending signals, masks, validated handler
-frames and `SIGRETURN`, default actions, `EINTR` policy, sessions, a terminal
-with a line discipline and foreground process group, shell jobs with `&`
-`jobs` `fg` `bg` `wait`, and nine new ring-3 test programs. The kernel and all
-36 user programs compile and link; the new suites are **UNVERIFIED** because
-this environment has no `qemu-system-x86_64`, `xorriso` or `mtools`.)
+Last updated: 2026-12-03
+Version: 0.4 (Milestone 19: graphics, window manager, desktop)
+Current milestone: **19 — graphics engine, window manager and desktop
+shell** (surfaces, clipping, rasterisers, alpha blending, bitmap text, a
+software compositor with z-order, focus, decorations, damage and partial
+presentation, a panel with launcher and live counters, three applications and
+a save-under cursor). The kernel and all 44 user programs compile and link
+warning-free. The new work is **TESTED in QEMU (BIOS)**: the boot self-test
+runs 72 pixel-exact checks on both firmwares, and `make test-desktop` drives
+the desktop through the QEMU monitor with injected mouse and keyboard input
+while comparing real screendumps pixel by pixel.
+
+This environment does have the full toolchain (`gcc`, `xorriso`, `mtools`,
+`qemu-system-x86_64` under `~/.echos-tools`), so the toolchain claim in
+earlier versions of this file was wrong. In this session the baseline was
+re-measured: `make kernel`, `make user`, `make iso`, `make testdisk` and
+`scripts/boot-test.sh bios` all pass, and `make test-desktop` passes. The
+other suites (exceptions, input, shell, signals, jobs, storage, persistence,
+network) were **not re-run in this session**; their last recorded result is
+kept below and is not a claim about the current tree.
 
 Milestone 16 (filesystem integrity, storage reliability and kernel hardening)
 remains complete: atomic `O_APPEND`, failure-safe FAT32 truncation ordering,
@@ -37,7 +48,34 @@ Status vocabulary: `NOT STARTED`, `IN DEVELOPMENT`, `IMPLEMENTED`,
 | 13 | Release: stability, security review, real hardware validation | NOT STARTED |
 | 14 | Shell, pipeline and descriptor integrity audit: parser edge cases, pipeline ownership and cleanup, `dup2` accounting, scheduler ready-queue invariant | TESTED (QEMU, BIOS + UEFI) — 74 clean exits, 27 printed refusals, 4-stage pipelines, a `dup2` self-test inside PIPETEST, 40 interactive shell checks |
 | 15 | Writable storage: AHCI write path, FAT32 mutation, VFS write semantics, shell `>`/`>>`, user utilities | COMPILED + STORAGE SUITE WRITTEN; live QEMU run UNVERIFIED in this environment |
-| 16 | Filesystem integrity and storage reliability: atomic append, failure-safe truncation, mount validation, LBA28/48, append/truncation tests, persistence harness | COMPILED, warning-free; `STORAGETEST`/`APPENDTEST`/persistence wired; QEMU execution UNVERIFIED here |
+| 16 | Filesystem integrity and storage reliability: atomic append, failure-safe truncation, mount validation, LBA28/48, append/truncation tests, persistence harness | COMPILED, warning-free; `STORAGETEST`/`APPENDTEST`/persistence wired; live execution not re-run this session |
+| 19 | Graphics and desktop: surfaces, rasterisers, blending, clipping, text, window manager (z-order, focus, decorations, damage, partial present), panel, launcher, three applications, save-under cursor | TESTED (QEMU, BIOS): 72 boot self-test checks pass on both firmwares; `make test-desktop` injects real mouse/keyboard input and compares real 1280x800 screendumps (9 serial reports, 12 pixel checks) |
+
+## Milestone 19 — graphics engine, window manager and desktop
+
+Status: `TESTED (QEMU, BIOS)` for composition, z-order, focus, the launcher
+and mouse/keyboard input. Full detail, contracts and limitations live in
+[GRAPHICS_DESKTOP.md](GRAPHICS_DESKTOP.md).
+
+| Component | Status | Evidence |
+| --- | --- | --- |
+| Surfaces: heap-owned and wrapped, stride, clipping invariant | TESTED | `gfx_surface_create/wrap/destroy`; clipping checks in the boot self-test |
+| Rasterisers: rect, alpha rect, gradients, outline, rounded rect, line, disc | TESTED | exact pixel checks for every primitive at every boot |
+| Source-over blend with rounding to nearest | TESTED | `gfx_blend(0x0000FF, 0xFF0000, 128) == 0x80007F` |
+| Integer square root (rounded corners, discs) | TESTED | `gfx_isqrt(16) == 4`, `gfx_isqrt(7) == 2` in the boot checks |
+| 8x8 bitmap text at integer scale, transparent and solid background | TESTED | `A` glyph columns asserted, `gfx_text_width("AB",2) == 32` |
+| Blit, alpha blit and region blit | TESTED | region blit edge checks in the boot self-test |
+| Window manager: open, close, raise, focus, focus-next, move, resize, minimise, maximise | TESTED | z-order pixel at an overlap point, focus fallback, move clamping; UI drives focus and raise |
+| Decorations: border, title bar, title text, close/maximise buttons, alpha shadow | TESTED | drawn every frame; the screendump shows them and the test clicks the buttons' taskbar paths |
+| Damage accumulation and partial presentation | TESTED | present copies exactly 100 pixels, leaves the rest white, second present draws nothing |
+| Wallpaper gradient that is a pure function of the row | TESTED | a 10-row repair equals the same rows of a full paint (this caught a real bug: the first version interpolated over the damaged rectangle) |
+| Panel: start button, taskbar per application, network indicator, PIT uptime | TESTED | panel pixel at (600,8) in the screendump; `NO NET` shown when no link exists |
+| Launcher: open/close, hover, item launch | TESTED | launcher pixel appears after the click and is gone after the second click |
+| Applications: System Monitor, Files, About EchOS | TESTED | screendump shows live uptime, ticks, heap, process/syscall counts and the real FAT32 root listing |
+| Cursor with save-under | TESTED | white cursor pixels at the centre of the boot frame; no trail (restore before every compose) |
+| Input: PS/2 mouse move/click/drag, Tab and Escape | TESTED | injected through the QEMU monitor; `click at`, `focus ->` and `key Tab ->` reports asserted |
+| Framebuffer console detach in desktop mode | TESTED | `console_detach_framebuffer()`; kernel logs continue on COM1 only |
+| Desktop entry `echos.desktop=1` (Limine entry 6) | TESTED | `make test-desktop` boots it and never enters it on a normal boot |
 
 ## Components
 
