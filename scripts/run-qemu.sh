@@ -6,6 +6,9 @@
 # Environment:
 #   ECHOS_SERIAL   QEMU serial backend (default: "mon:stdio")
 #   ECHOS_DISPLAY  QEMU display backend (default: QEMU's own default)
+#   ECHOS_RESOLUTION  initial screen size as WxH (default: 1280x800). The
+#                  standard VGA device takes it as xres/yres properties, and
+#                  the ring 3 desktop queries the framebuffer for its layout.
 #   ECHOS_MEMORY   guest RAM (default: 512M)
 #   ECHOS_TOOLS    optional local toolchain prefix
 #   ECHOS_ISO      ISO image to boot (default: build/echos.iso)
@@ -35,7 +38,29 @@ if [ ! -f "$ISO" ]; then
     exit 1
 fi
 
+RESOLUTION="${ECHOS_RESOLUTION:-1280x800}"
+case "$RESOLUTION" in
+    *x*)
+        WIDTH="${RESOLUTION%x*}"
+        HEIGHT="${RESOLUTION#*x}"
+        case "$WIDTH$HEIGHT" in
+            *[!0-9]*)
+                echo "error: ECHOS_RESOLUTION must be two numbers, WxH" >&2
+                exit 1 ;;
+        esac ;;
+    *)
+        echo "error: ECHOS_RESOLUTION must be WxH, e.g. 1280x800" >&2
+        exit 1 ;;
+esac
+
 set -- -M q35 -m "$MEMORY" -cdrom "$ISO" -boot d -serial "$SERIAL"
+# QEMU's standard VGA comes up at 1280 x 800 with a 32-bit framebuffer the
+# kernel can hand to the graphics server. Asking for another size is a global
+# property on the device, which only the non-default case needs: some initial
+# modes come up 8-bit, which the graphics session refuses to share.
+if [ "$RESOLUTION" != "1280x800" ]; then
+    set -- "$@" -global VGA.xres="$WIDTH" -global VGA.yres="$HEIGHT"
+fi
 
 DISK="${ECHOS_DISK:-build/testdisk.img}"
 if [ "$DISK" != "none" ] && [ -f "$DISK" ]; then

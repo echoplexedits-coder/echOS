@@ -20,10 +20,11 @@ The serial console is a file (`-serial file:...`), so input on the console
 would not reach the kernel anyway; the QEMU monitor is the only way to type
 into the guest. Two details matter:
 
-- **mouse moves are relative.** `mouse_move` moves the pointer by a delta, so
-  the script saturates it into the top-left corner first (30 moves of
-  `-100,-100`), then adds exactly one move to the target. A check that
-  assumes an absolute position drifts by the size of the previous move.
+- **mouse moves are relative.** `mouse_move` moves the pointer by a delta,
+  and QEMU silently drops part of a single move larger than about 250 px. The
+  script therefore saturates the pointer into the top-left corner (60 moves of
+  `-100,-100`) and then approaches the target in steps of at most 100 px. A
+  single large move is what drifts.
 - **the monitor commands are asynchronous.** Each command is followed by a
   short `time.sleep()`; a screendump after a move waits longer than the
   server's redraw (a few milliseconds) because the injection and the
@@ -36,26 +37,29 @@ failed check is printed, never swallowed:
 
 | Check | Evidence |
 | --- | --- |
-| the server runs | `ready, compositing in ring 3` |
-| the shell runs | `Desktop    : user-space shell pid` |
-| the launcher exists | `window 2 'Launcher'` |
-| open/close the launcher | two clicks on `Apps`, the serial log |
-| an application starts | `started 'System Monitor' pid`, `window 3` |
-| the key is routed | `key 30 -> window 3 ('System Monitor')` |
-| the close box works | `window 3 close requested`, `close requested, exiting` |
-| a crash is cleaned up | `force quit`, `exited, 1 window(s) removed` |
-| Files and Settings run | `Files      : window`, `Settings   : window` |
+| the server runs | `ready, compositing in ring 3`, `screen 1280x800, 32 bits per pixel` |
+| the shell runs | `Desktop    : user-space shell pid 120 on a 1280x800 screen` |
+| the dock and launcher exist | `window 1 'Dock'`, `window 2 'Launcher'`, their `348x58` / `388x280` geometry |
+| the launcher opens and closes | `launcher opened`, Escape, `launcher closed` |
+| the search filters | `launcher search 'fi', 1 of 3 applications` |
+| an application starts | `started 'Files' pid`, `window 4 'Files' from pid` |
+| the key is routed | `key 57 -> window 6 ('System Monitor')` |
+| the close box works | `close requested, exiting`, `window N (...) closed` |
+| a crash is cleaned up | `force quit 'System Monitor'`, `exited, 1 window(s) removed` |
+| Settings runs | `Settings   : window`, `saved the light theme to /SETTINGS.CFG` |
+| the card is a real window | `window 3 'Notification' from pid`, `notification 'Files' (started)` |
 | the four mechanisms | `SELFTEST    : graphics IPC ...` |
-| the screen is real | a 1280x800 screendump, > 40 colours |
-| the panel is drawn | dangling pixel in the panel |
-| the wallpaper | the gradient's two bands |
-| the launcher is hidden | the pixel is wallpaper at boot |
-| the cursor is drawn | the arrow's pixel |
-| the launcher is drawn | the pixel is the launcher after a click |
-| the monitor is drawn | a client pixel and its title bar |
-| the panel stays on top | the panel pixel after an application appears |
-| the Files body | a list pixel in the Files window |
-| the Settings body | a form pixel in the Settings window |
+| the screen is real | a 1280x800 screendump |
+| the wallpaper is designed | six distinct `y` samples at `x = 0` |
+| the dock is blended | the floating token over the wallpaper, not a hard cut |
+| the launcher is drawn | floating body, accent search field, > 120 text pixels |
+| the search filtered | one row of text at row 0, none at row 1 |
+| the launcher closed | no floating pixels in the panel rectangle, boot frame restored |
+| the Files body | `DS_WINDOW` at the centre, accent traffic lights, > 200 text pixels |
+| the Settings body | `DS_WINDOW`, > 200 text pixels, accent controls |
+| the monitor body | `DS_WINDOW` across its rectangle |
+| the notification card | accent bar, > 60 text pixels, floating body |
+| the window is gone | the wallpaper pixel is back at `(640, 700)` |
 
 `The panel's button, the launcher's title bar and the monitor's close
 box are found by geometry, so a change to a decoration's size breaks a
@@ -76,6 +80,23 @@ screendump check, not a log check.
 - **The close box is small.** It is 16x16 px and the saturated pointer is
   within a few pixels, so the click lands in the middle of the box, not at
   its edge.
+
+## The redesigned shell
+
+The Milestone 20 session is the dark design system: the dock is a 348x58
+floating panel at the bottom centre, the launcher is 388x280 above it, and a
+window is decorated by the server unless its owner is the desktop shell. The
+test's coordinates are therefore derived from the shell's own geometry log
+(`Desktop    : dock at (466,730) 348x58`, `Desktop    : launcher at
+(446,434) 388x280`) and every window's close box is computed from the
+server's `window N at (x,y) WxH` line, so a change to a window's cascade
+position moves the click with it instead of breaking the test.
+
+One resolution is covered: 1280x800, QEMU's default for the standard VGA.
+`scripts/run-qemu.sh` accepts `ECHOS_RESOLUTION=WxH`, and the shell lays
+itself out from the framebuffer size it is given, but the harness's
+coordinates are for 1280x800 only; another size needs its own driver
+coordinates and is **not** part of this test.
 
 ## What is not covered
 
