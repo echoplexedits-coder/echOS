@@ -1,5 +1,5 @@
 /*
- * EchOS — the native GUI toolkit (Milestone 20).
+ * EchOS — the native GUI toolkit (Design edition).
  *
  * An application is an ordinary ring 3 program. It connects to the graphics
  * server, asks for a window, receives a shared pixel buffer, draws into it
@@ -8,10 +8,14 @@
  * the syscalls wrapped in <echos/unistd.h>, and no application needs a
  * kernel change to open a window.
  *
- * The widgets below are deliberately small and stateless: an application
- * draws a button, and on the next event checks the same rectangle for a
- * click. That keeps the toolkit free of hidden state while still giving
- * every EchOS program the same visual language.
+ * Every widget below takes its colours from a `struct gx_theme`, and every
+ * theme is built from the tokens in <echos/design.h>: applications do not
+ * invent colours, so the whole session looks like one operating system.
+ *
+ * The widgets are deliberately small and stateless: an application draws a
+ * button, and on the next event checks the same rectangle for a click. That
+ * keeps the toolkit free of hidden state while still giving every EchOS
+ * program the same visual language.
  */
 #ifndef ECHOS_USER_GUI_H
 #define ECHOS_USER_GUI_H
@@ -19,6 +23,8 @@
 #include <echos/types.h>
 #include <echos/gfx.h>
 #include <echos/abi.h>
+#include <echos/design.h>
+#include <echos/wallpaper.h>
 
 #define GX_MAX_WINDOWS 8
 #define GX_TITLE_MAX   48
@@ -42,10 +48,20 @@ struct gx_window {
     struct gfx_surface surface;
     int32_t width;
     int32_t height;
+    /* Where the server put the window on the screen (the client area's
+     * top left corner), reported in CREATED and after every move, so a
+     * floating panel can sample the wallpaper that sits behind it. */
+    int32_t x;
+    int32_t y;
     char title[GX_TITLE_MAX];
 };
 
-/* A tiny theme, so every application can share one look. */
+/*
+ * The shared theme. The first group is the original toolkit palette, kept
+ * because every application already speaks it; the second group is the
+ * design system's own surfaces, so a new screen does not have to derive a
+ * floating card from a window colour.
+ */
 struct gx_theme {
     uint32_t back;
     uint32_t panel;
@@ -58,10 +74,38 @@ struct gx_theme {
     uint32_t border;
     uint32_t good;
     uint32_t bad;
+    /* Design-system surfaces. */
+    uint32_t surface;
+    uint32_t window;
+    uint32_t floating;
+    uint32_t accent_bright;
+    uint32_t cyan;
+    uint32_t violet;
+    uint32_t warn;
+    uint32_t shadow;
+    uint32_t scrim;
 };
 
 extern const struct gx_theme gx_dark;
 extern const struct gx_theme gx_light;
+
+/* ---- preferences --------------------------------------------------------- */
+
+/*
+ * What the Settings application persists in /SETTINGS.CFG. The format is
+ * deliberately line based and forgiving: a line this build does not know is
+ * ignored, not an error, so an older file still loads.
+ */
+struct gx_prefs {
+    bool light;      /* light surfaces instead of the dark identity */
+    uint32_t accent; /* one of the accent tokens                    */
+};
+
+void gx_prefs_defaults(struct gx_prefs *prefs);
+int gx_prefs_load(struct gx_prefs *prefs);           /* 0, or -1 with errno */
+int gx_prefs_save(const struct gx_prefs *prefs);      /* 0, or -1 with errno */
+
+/* ---- connection and windows -------------------------------------------- */
 
 /* Connect to the graphics server: 0, or -1 with errno (ENOENT with no
  * graphics session, ETIMEDOUT when the server does not answer). */
@@ -95,10 +139,64 @@ void gx_show(struct gx_window *window, bool visible);
 /* One queued event for `window`: 1, 0 when none is waiting (-1 on error). */
 int gx_poll(struct gx_window *window, struct gx_event *event);
 
+/* An event the server reported for the desktop background (a click that hit
+ * no window at all). Only the desktop shell receives these. */
+int gx_background_poll(struct gx_event *event);
+
 /* Wait up to `timeout_ms` for an event: 1, 0 on timeout, -1 on error. Uses
  * sleep, never a busy loop. */
 int gx_wait(struct gx_window *window, struct gx_event *event,
             uint64_t timeout_ms);
+
+/* ---- the design system -------------------------------------------------- */
+
+/* A rounded fill, a rounded blended fill and a soft shadow, in screen or
+ * surface coordinates as the caller chooses. */
+void gx_round(struct gfx_surface *surface, struct gfx_rect r, int32_t radius,
+              uint32_t rgb);
+void gx_round_alpha(struct gfx_surface *surface, struct gfx_rect r,
+                    int32_t radius, uint32_t rgb, uint8_t alpha);
+void gx_shadow(struct gfx_surface *surface, struct gfx_rect r, int32_t radius,
+               int32_t spread, uint8_t alpha);
+void gx_round_outline(struct gfx_surface *surface, struct gfx_rect r,
+                      int32_t radius, uint32_t rgb);
+
+/* Icons from the one geometric set; `kind` is a `enum gx_icon_kind`. */
+enum gx_icon_kind {
+    GX_ICON_APPS = 0,
+    GX_ICON_FOLDER,
+    GX_ICON_FILE,
+    GX_ICON_GEAR,
+    GX_ICON_ACTIVITY,
+    GX_ICON_TERMINAL,
+    GX_ICON_SEARCH,
+    GX_ICON_HOME,
+    GX_ICON_DISK,
+    GX_ICON_NETWORK,
+    GX_ICON_POWER,
+    GX_ICON_CHEVRON,
+    GX_ICON_CLOCK,
+    GX_ICON_LEAF,
+};
+void gx_icon(struct gfx_surface *surface, int32_t x, int32_t y, int32_t size,
+             enum gx_icon_kind kind, uint32_t rgb);
+
+/* Text that cannot overflow: cut at `width` pixels with a full stop. */
+void gx_text_fit(struct gfx_surface *surface, int32_t x, int32_t y,
+                 int32_t width, const char *text, uint8_t scale,
+                 uint32_t rgb);
+
+/* A card: soft shadow, rounded surface, a hairline border, and a header
+ * strip with a title and an optional subtitle. */
+void gx_card(struct gfx_surface *surface, struct gfx_rect r,
+             const struct gx_theme *theme);
+void gx_card_header(struct gfx_surface *surface, struct gfx_rect r,
+                    const char *title, const char *subtitle,
+                    const struct gx_theme *theme);
+
+/* A status dot: a small filled disc plus a halo, for running indicators. */
+void gx_status_dot(struct gfx_surface *surface, int32_t cx, int32_t cy,
+                   int32_t radius, uint32_t rgb);
 
 /* ---- widgets ------------------------------------------------------------ */
 
@@ -112,12 +210,23 @@ void gx_heading(struct gfx_surface *surface, int32_t x, int32_t y,
 void gx_button(struct gfx_surface *surface, struct gfx_rect r,
                const char *label, bool hot, bool active,
                const struct gx_theme *theme);
+void gx_icon_button(struct gfx_surface *surface, struct gfx_rect r,
+                    enum gx_icon_kind kind, bool hot, bool active,
+                    const struct gx_theme *theme);
 bool gx_hit(struct gfx_rect r, int32_t x, int32_t y);
 void gx_row(struct gfx_surface *surface, struct gfx_rect r, const char *label,
             bool selected, bool hot, const struct gx_theme *theme);
+void gx_list_row(struct gfx_surface *surface, struct gfx_rect r,
+                 enum gx_icon_kind icon, const char *label, const char *tail,
+                 bool selected, bool hot, const struct gx_theme *theme);
+void gx_sidebar_item(struct gfx_surface *surface, struct gfx_rect r,
+                     enum gx_icon_kind icon, const char *label,
+                     bool selected, bool hot, const struct gx_theme *theme);
 void gx_checkbox(struct gfx_surface *surface, int32_t x, int32_t y,
                  bool checked, const char *label,
                  const struct gx_theme *theme);
+void gx_toggle(struct gfx_surface *surface, struct gfx_rect r, bool on,
+               const char *label, const struct gx_theme *theme);
 void gx_progress(struct gfx_surface *surface, struct gfx_rect r,
                  uint32_t permille, const struct gx_theme *theme);
 void gx_scrollbar(struct gfx_surface *surface, struct gfx_rect r,
@@ -125,7 +234,49 @@ void gx_scrollbar(struct gfx_surface *surface, struct gfx_rect r,
                   const struct gx_theme *theme);
 void gx_tab(struct gfx_surface *surface, struct gfx_rect r, const char *label,
             bool active, const struct gx_theme *theme);
+void gx_tab_icon(struct gfx_surface *surface, struct gfx_rect r,
+                 enum gx_icon_kind icon, const char *label, bool active,
+                 const struct gx_theme *theme);
 void gx_separator(struct gfx_surface *surface, int32_t x, int32_t y,
                   int32_t width, const struct gx_theme *theme);
+void gx_search_field(struct gfx_surface *surface, struct gfx_rect r,
+                     const char *text, bool active,
+                     const struct gx_theme *theme);
+void gx_breadcrumb(struct gfx_surface *surface, struct gfx_rect r,
+                   const char *path, const struct gx_theme *theme);
+void gx_tooltip(struct gfx_surface *surface, int32_t x, int32_t y,
+                const char *text, const struct gx_theme *theme);
+
+/* Dialogs: a dimmed scrim over the whole surface, a card with a title, a
+ * body and two buttons. The caller draws the scrim, then the card, then
+ * checks the returned button rectangles for a click. */
+void gx_scrim(struct gfx_surface *surface, const struct gx_theme *theme);
+void gx_dialog(struct gfx_surface *surface, struct gfx_rect r, const char *title,
+               const char *line1, const char *line2,
+               const struct gx_theme *theme);
+void gx_dialog_button(struct gfx_surface *surface, struct gfx_rect r,
+                      const char *label, bool primary, bool hot,
+                      const struct gx_theme *theme);
+
+/* Cards from the dashboard: a label, a value, an accent bar and an optional
+ * proportion bar (permille, or 1001 for none). */
+void gx_stat_card(struct gfx_surface *surface, struct gfx_rect r,
+                  const char *label, const char *value, uint32_t accent,
+                  uint32_t permille, const struct gx_theme *theme);
+
+/* A live sparkline from real samples; `values` are scaled to `maximum`. */
+void gx_sparkline(struct gfx_surface *surface, struct gfx_rect r,
+                  const uint32_t *values, uint32_t count, uint32_t maximum,
+                  uint32_t accent, const struct gx_theme *theme);
+
+/* A notification card: an accent bar, an icon, a title and a body. */
+void gx_notification(struct gfx_surface *surface, struct gfx_rect r,
+                     enum gx_icon_kind icon, const char *title,
+                     const char *body, const struct gx_theme *theme);
+
+/* Fill a floating window's whole surface with the wallpaper underneath it,
+ * so its rounded corners sit on the pixels the server actually painted. */
+void gx_wallpaper_under(struct gx_window *window, int32_t screen_w,
+                        int32_t screen_h);
 
 #endif /* ECHOS_USER_GUI_H */

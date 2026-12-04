@@ -53,6 +53,18 @@ void gfx_outline(struct gfx_surface *surface, struct gfx_rect r,
                  int32_t thickness, uint32_t rgb);
 void gfx_round_rect(struct gfx_surface *surface, struct gfx_rect r,
                     int32_t radius, uint32_t rgb);
+
+/* A rounded rectangle blended into what is already there: this is how a
+ * floating panel over a gradient keeps its soft edge. */
+void gfx_round_rect_alpha(struct gfx_surface *surface, struct gfx_rect r,
+                          int32_t radius, uint32_t rgb, uint8_t alpha);
+
+/* A ring (an annulus) of `thickness` pixels; `exclude` drops whole
+ * quadrants (1 top, 2 right, 4 bottom, 8 left) so the power glyph can be
+ * an open arc instead of a closed circle. */
+void gfx_ring(struct gfx_surface *surface, int32_t cx, int32_t cy,
+              int32_t radius, int32_t thickness, uint32_t rgb,
+              uint32_t exclude);
 void gfx_line(struct gfx_surface *surface, int32_t x0, int32_t y0, int32_t x1,
               int32_t y1, int32_t thickness, uint32_t rgb);
 void gfx_disc(struct gfx_surface *surface, int32_t cx, int32_t cy,
@@ -71,6 +83,14 @@ void gfx_text(struct gfx_surface *surface, int32_t x, int32_t y,
 void gfx_text_bg(struct gfx_surface *surface, int32_t x, int32_t y,
                  const char *text, uint8_t scale, uint32_t fg, uint32_t bg);
 int32_t gfx_text_width(const char *text, uint8_t scale);
+
+/* Text with `tracking` extra pixels between the glyphs: the small caps
+ * labels of the design system use it, without a second font. */
+void gfx_text_tracked(struct gfx_surface *surface, int32_t x, int32_t y,
+                      const char *text, uint8_t scale, int32_t tracking,
+                      uint32_t fg);
+int32_t gfx_text_width_tracked(const char *text, uint8_t scale,
+                               int32_t tracking);
 
 uint32_t gfx_blend(uint32_t dst, uint32_t src, uint32_t alpha);
 int32_t gfx_isqrt(uint64_t value);

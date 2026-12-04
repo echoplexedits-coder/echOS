@@ -1,14 +1,16 @@
 /*
- * EchOS — the graphics server (Milestone 20).
+ * EchOS — the graphics server (Design edition).
  *
  * This is an ordinary ring 3 program. It owns the screen because the kernel
  * hands the framebuffer to the process it started as the server, and to no
  * other process. Everything the desktop used to do inside the kernel happens
  * here instead:
  *
- *   compositor   wallpaper, windows in z-order, shadows and decorations,
- *                clipped partial redraws and a save-under cursor;
- *   window manager  create, destroy, move, resize, focus, raise, maximise;
+ *   compositor   the wallpaper, windows in z-order, rounded frames, soft
+ *                shadows, title bars with their controls, a clipped partial
+ *                redraw and a save-under cursor;
+ *   window manager  create, destroy, move, resize, focus, raise, maximise,
+ *                minimise and restore;
  *   input router  the PS/2 events are turned into window events for the
  *                focused window, with client coordinates.
  *
@@ -22,6 +24,10 @@
  * trusting the client to clean up after itself; every message is validated
  * before it changes anything, so a malformed request cannot crash the
  * compositor.
+ *
+ * The visual language comes from <echos/design.h> and the wallpaper from
+ * <echos/wallpaper.h>, the same tokens and the same pixels the desktop
+ * shell samples for the corners of its floating panels.
  */
 
 #include <echos/gui.h>
@@ -30,27 +36,22 @@
 #include <echos/runtime.h>
 
 #define SERVER_WINDOWS 16
-#define TITLE_HEIGHT   24
-#define BORDER          1
-#define SHADOW_OFFSET   4
+#define TITLE_HEIGHT   DS_TITLE_HEIGHT
+#define BORDER         DS_BORDER_WIDTH
+#define RADIUS         DS_RADIUS_WINDOW
+#define SHADOW_OFFSET  DS_SHADOW_OFFSET
+#define SHADOW_SPREAD  DS_SHADOW_SPREAD
 #define MIN_CLIENT_W   64
 #define MIN_CLIENT_H   32
 #define CURSOR_W       12
 #define CURSOR_H       18
 #define DAMAGE_MAX     24
-#define CLOSE_BOX      16
-#define MAX_BOX        16
+#define CONTROL_BOX    20
+#define CONTROL_RADIUS  5
 
-#define COLOR_WALL_TOP     0x0C1220u
-#define COLOR_WALL_BOTTOM  0x1A2C42u
-#define COLOR_FRAME        0x0A0F16u
-#define COLOR_TITLE        0x18222Eu
-#define COLOR_TITLE_FOCUS  0x22344Au
-#define COLOR_TEXT         0xE6EDF3u
-#define COLOR_TEXT_DIM     0x8C9AABu
-#define COLOR_BORDER       0x1B2634u
-#define COLOR_ACCENT       0x4C8DFFu
-#define COLOR_CLOSE        0xD06A6Au
+/* The stat pieces: every pixel count is a real rectangle the compositor
+ * repainted, not a guess. */
+#define STATS_FRAMES   512
 
 struct server_window {
     bool used;
@@ -62,6 +63,8 @@ struct server_window {
     int32_t width;
     int32_t height;
     struct gfx_surface client;
+    int32_t client_width;
+    int32_t client_height;
     uint64_t shm_bytes;
     uint32_t shm_id;
     bool maximized;
@@ -87,6 +90,7 @@ static uint32_t modifiers;
 static struct gfx_rect damages[DAMAGE_MAX];
 static uint32_t damage_count;
 static uint64_t frames;
+static uint64_t painted_pixels;
 
 #define MOD_CTRL  0x04u
 #define MOD_ALT   0x08u
@@ -127,34 +131,67 @@ static void copy_title(char *destination, uint32_t capacity,
     destination[index] = '\0';
 }
 
-static uint32_t blend(uint32_t dst, uint32_t src, uint32_t alpha) {
-    return gfx_blend(dst, src, alpha);
-}
-
 /* ------------------------------------------------------------------------- */
 /* Geometry                                                                   */
 /* ------------------------------------------------------------------------- */
 
+static struct gfx_rect client_rect(const struct server_window *w) {
+    return (struct gfx_rect){w->x, w->y, w->width, w->height};
+}
+
+/* The desktop shell's own windows are undecorated: the shell draws its
+ * own rounded floating panels, so a title bar and controls would be a
+ * second frame around a frame. Every other window gets the compositor's
+ * frame. */
+static bool decorated(const struct server_window *w) {
+    return w->owner != desktop_pid;
+}
+
+/* The frame is the title bar and the client area, with the one pixel border
+ * around both: the rounded shape the compositor draws. */
 static struct gfx_rect frame_rect(const struct server_window *w) {
+    if (!decorated(w)) {
+        return client_rect(w);
+    }
     return (struct gfx_rect){w->x - BORDER, w->y - TITLE_HEIGHT - BORDER,
                              w->width + 2 * BORDER,
                              w->height + TITLE_HEIGHT + 2 * BORDER};
 }
 
+static int32_t close_centre_x(const struct server_window *w) {
+    return w->x + w->width - 18;
+}
+
+static int32_t control_centre_y(const struct server_window *w) {
+    return w->y - TITLE_HEIGHT / 2;
+}
+
 static struct gfx_rect close_rect(const struct server_window *w) {
-    return (struct gfx_rect){w->x + w->width - CLOSE_BOX - 6,
-                             w->y - TITLE_HEIGHT + (TITLE_HEIGHT - CLOSE_BOX) / 2,
-                             CLOSE_BOX, CLOSE_BOX};
+    return (struct gfx_rect){close_centre_x(w) - CONTROL_BOX / 2,
+                             control_centre_y(w) - CONTROL_BOX / 2,
+                             CONTROL_BOX, CONTROL_BOX};
 }
 
-static struct gfx_rect max_rect(const struct server_window *w) {
-    return (struct gfx_rect){w->x + w->width - CLOSE_BOX - MAX_BOX - 12,
-                             w->y - TITLE_HEIGHT + (TITLE_HEIGHT - MAX_BOX) / 2,
-                             MAX_BOX, MAX_BOX};
+static struct gfx_rect maximise_rect(const struct server_window *w) {
+    return (struct gfx_rect){close_centre_x(w) - 22 - CONTROL_BOX / 2,
+                             control_centre_y(w) - CONTROL_BOX / 2,
+                             CONTROL_BOX, CONTROL_BOX};
 }
 
-static struct gfx_rect client_rect(const struct server_window *w) {
-    return (struct gfx_rect){w->x, w->y, w->width, w->height};
+static struct gfx_rect minimise_rect(const struct server_window *w) {
+    return (struct gfx_rect){close_centre_x(w) - 44 - CONTROL_BOX / 2,
+                             control_centre_y(w) - CONTROL_BOX / 2,
+                             CONTROL_BOX, CONTROL_BOX};
+}
+
+/* The horizontal inset of a rounded corner on one row, from the top. */
+static int32_t corner_inset(int32_t radius, int32_t row) {
+    int64_t d = (int64_t)radius * radius -
+                (int64_t)(radius - row) * (int64_t)(radius - row);
+    if (d < 0) {
+        d = 0;
+    }
+    return radius - gfx_isqrt((uint64_t)d);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -166,15 +203,15 @@ static void add_damage(struct gfx_rect r) {
         return;
     }
     /*
-     * Every rectangle is grown by the decorations and the drop shadow before
-     * it is clipped: a window's shadow reaches SHADOW_OFFSET pixels past its
-     * frame, and a damage region that stopped at the frame would leave a thin
-     * dark outline behind after a move that the wallpaper never repaints.
+     * Every rectangle is grown by the shadow, the frame and its glow before
+     * it is clipped: a window's shadow reaches past its frame, and a damage
+     * region that stopped at the frame would leave a thin dark outline
+     * behind after a move that the wallpaper never repainted.
      */
-    r.x -= SHADOW_OFFSET + BORDER + 2;
-    r.y -= SHADOW_OFFSET + BORDER + 2;
-    r.w += 2 * (SHADOW_OFFSET + BORDER + 2);
-    r.h += 2 * (SHADOW_OFFSET + BORDER + 2);
+    r.x -= SHADOW_SPREAD + BORDER + 2;
+    r.y -= SHADOW_SPREAD + BORDER + 2;
+    r.w += 2 * (SHADOW_SPREAD + BORDER + 2);
+    r.h += 2 * (SHADOW_SPREAD + BORDER + 2);
     struct gfx_rect bounds = {0, 0, screen.width, screen.height};
     r = gfx_intersect(r, bounds);
     if (gfx_rect_empty(r)) {
@@ -189,72 +226,201 @@ static void add_damage(struct gfx_rect r) {
     damages[damage_count++] = r;
 }
 
-static void paint_wallpaper(struct gfx_rect r) {
-    if (r.h <= 0) {
+/* A window's client pixels, scaled when the window is maximised: the
+ * client's buffer is a fixed rectangle, so enlarging the window is the
+ * server's job, not the client's. */
+static void blit_client(const struct server_window *w) {
+    if (w->client.pixels == NULL) {
         return;
     }
-    for (int32_t row = 0; row < r.h; row++) {
-        int32_t y = r.y + row;
-        uint32_t alpha = (uint32_t)((int64_t)y * 255 /
-                                    (screen.height > 1 ? screen.height - 1 : 1));
-        gfx_fill_rect(&screen, (struct gfx_rect){r.x, y, r.w, 1},
-                      blend(COLOR_WALL_TOP, COLOR_WALL_BOTTOM, alpha));
+    if (w->width == w->client_width && w->height == w->client_height) {
+        gfx_blit_region(&screen, w->x, w->y, &w->client, 0, 0, w->width,
+                        w->height);
+        return;
+    }
+    if (w->width <= 0 || w->height <= 0) {
+        return;
+    }
+    for (int32_t row = 0; row < w->height; row++) {
+        int32_t source_y = (int32_t)((int64_t)row * w->client_height /
+                                     w->height);
+        int32_t y = w->y + row;
+        if (y < 0 || y >= screen.height) {
+            continue;
+        }
+        for (int32_t column = 0; column < w->width; column++) {
+            int32_t source_x = (int32_t)((int64_t)column * w->client_width /
+                                         w->width);
+            int32_t x = w->x + column;
+            if (x < 0 || x >= screen.width) {
+                continue;
+            }
+            screen.pixels[(uint64_t)y * (uint64_t)screen.stride +
+                          (uint64_t)x] =
+                w->client.pixels[(uint64_t)source_y *
+                                     (uint64_t)w->client.stride +
+                                 (uint64_t)source_x];
+        }
+    }
+}
+
+static bool is_focused(const struct server_window *w) {
+    if (order_count == 0) {
+        return false;
+    }
+    return windows[order[order_count - 1]].id == w->id &&
+           windows[order[order_count - 1]].used;
+}
+
+static void paint_control(struct gfx_rect box, uint32_t colour,
+                          uint32_t glyph, bool hot, bool focused) {
+    if (!focused) {
+        colour = gfx_blend(colour, 0x202020u, 90);
+        glyph = 0x9AA5B4u;
+    }
+    int32_t cx = box.x + box.w / 2;
+    int32_t cy = box.y + box.h / 2;
+    gfx_ring(&screen, cx, cy, CONTROL_RADIUS + 1, 1,
+             gfx_blend(0xFFFFFFu, colour, 40), 0);
+    gfx_disc(&screen, cx, cy, CONTROL_RADIUS, colour);
+    int32_t arm = hot ? 3 : 2;
+    switch (glyph) {
+        case 1: /* close */
+            gfx_line(&screen, cx - arm, cy - arm, cx + arm, cy + arm, 1,
+                     0x1A0C10u);
+            gfx_line(&screen, cx + arm, cy - arm, cx - arm, cy + arm, 1,
+                     0x1A0C10u);
+            break;
+        case 2: /* minimise */
+            gfx_fill_rect(&screen, (struct gfx_rect){cx - arm, cy, 1 + 2 * arm,
+                                                     1},
+                          0x241A08u);
+            break;
+        case 3: /* maximise */
+            gfx_outline(&screen,
+                        (struct gfx_rect){cx - arm, cy - arm, 1 + 2 * arm,
+                                          1 + 2 * arm},
+                        1, 0x0D2016u);
+            break;
+        default:
+            break;
     }
 }
 
 static void paint_window(const struct server_window *w) {
     struct gfx_rect frame = frame_rect(w);
+    if (!decorated(w)) {
+        /* A floating panel: the shell painted its own shadow, rounding
+         * and contents, so the compositor only reads its pixels. */
+        blit_client(w);
+        return;
+    }
+    bool focused = is_focused(w);
 
-    /* Shadow: a soft offset rectangle under the frame. */
-    gfx_fill_rect_alpha(&screen,
-                        (struct gfx_rect){frame.x + SHADOW_OFFSET,
-                                          frame.y + SHADOW_OFFSET, frame.w,
-                                          frame.h},
-                        0x000000u, 90);
+    /* The drop shadow: three blended rounded rectangles, offset downwards,
+     * so the window floats above the wallpaper instead of being glued to
+     * it. */
+    for (int32_t layer = 0; layer < 3; layer++) {
+        int32_t grow = SHADOW_SPREAD * (3 - layer) / 3;
+        gfx_round_rect_alpha(&screen,
+                             (struct gfx_rect){frame.x - grow,
+                                               frame.y - grow +
+                                                   SHADOW_OFFSET,
+                                               frame.w + 2 * grow,
+                                               frame.h + 2 * grow},
+                             RADIUS + grow, 0x000000u,
+                             (uint8_t)(30 * (layer + 1) / 3));
+    }
 
-    gfx_fill_rect(&screen, frame, COLOR_FRAME);
+    /* The body: one rounded rectangle, then the title bar painted row by
+     * row so its two top corners follow the same circle. */
+    gx_round(&screen, frame, RADIUS, DS_WINDOW);
+    uint32_t top = focused ? 0x21324Cu : 0x18243Au;
+    uint32_t bottom = focused ? 0x18243Au : 0x141E2Eu;
+    int32_t title_rows = TITLE_HEIGHT > 0 ? TITLE_HEIGHT : 1;
+    for (int32_t row = 0; row < title_rows; row++) {
+        uint32_t alpha = (uint32_t)((int64_t)row * 255 / title_rows);
+        uint32_t colour = gfx_blend(top, bottom, alpha);
+        int32_t y = frame.y + row;
+        if (y < 0 || y >= screen.height) {
+            continue;
+        }
+        int32_t inset = row < RADIUS ? corner_inset(RADIUS, row) : BORDER;
+        int32_t left = frame.x + inset;
+        int32_t right = frame.x + frame.w - inset;
+        if (left < 0) {
+            left = 0;
+        }
+        if (right > screen.width) {
+            right = screen.width;
+        }
+        if (right > left) {
+            gfx_fill_rect(&screen, (struct gfx_rect){left, y, right - left, 1},
+                          colour);
+        }
+    }
     gfx_fill_rect(&screen,
-                  (struct gfx_rect){w->x, w->y - TITLE_HEIGHT, w->width,
-                                    TITLE_HEIGHT},
-                  w->owner == desktop_pid ? COLOR_TITLE : COLOR_TITLE_FOCUS);
-    /* The title bar of the focused window is the brighter one; a client that
-     * is not the focused window is dimmed, which is how the user can tell
-     * where the keyboard goes. */
-    bool focused = order_count != 0 &&
-                   windows[order[order_count - 1]].id == w->id;
-    if (!focused) {
-        gfx_fill_rect_alpha(&screen,
-                            (struct gfx_rect){w->x, w->y - TITLE_HEIGHT,
-                                              w->width, TITLE_HEIGHT},
-                            0x000000u, 70);
+                  (struct gfx_rect){frame.x + 1, w->y - 1, frame.w - 2, 1},
+                  gfx_blend(DS_ACCENT, DS_WINDOW, focused ? 150 : 40));
+
+    /* The client's own pixels, read only. */
+    blit_client(w);
+
+    /* Round the bottom corners over the client's rectangular buffer: the
+     * client cannot paint a rounded corner, so the compositor does. */
+    if (w->width > 2 * RADIUS && w->height > RADIUS) {
+        for (int32_t row = 0; row < RADIUS; row++) {
+            int32_t inset = corner_inset(RADIUS, row);
+            int32_t y = w->y + w->height - 1 - row;
+            if (y < 0 || y >= screen.height) {
+                continue;
+            }
+            int32_t left = frame.x;
+            int32_t right = frame.x + frame.w;
+            int32_t inner = frame.x + inset;
+            int32_t inner_right = frame.x + frame.w - inset;
+            if (left < 0) {
+                left = 0;
+            }
+            if (right > screen.width) {
+                right = screen.width;
+            }
+            if (inner > left) {
+                gfx_fill_rect(&screen,
+                              (struct gfx_rect){left, y, inner - left, 1},
+                              DS_WINDOW);
+            }
+            if (right > inner_right) {
+                gfx_fill_rect(&screen,
+                              (struct gfx_rect){inner_right, y,
+                                                right - inner_right, 1},
+                              DS_WINDOW);
+            }
+        }
     }
 
-    gfx_text(&screen, w->x + 8, w->y - TITLE_HEIGHT + 8, w->title, 1,
-             focused ? COLOR_TEXT : COLOR_TEXT_DIM);
-
-    struct gfx_rect close = close_rect(w);
-    gfx_fill_rect(&screen, close, COLOR_CLOSE);
-    gfx_text(&screen, close.x + 5, close.y + 4, "x", 1, 0xFFFFFFu);
-
-    struct gfx_rect maximize = max_rect(w);
-    gfx_outline(&screen, maximize, 1, COLOR_TEXT_DIM);
-    if (w->maximized) {
-        gfx_fill_rect(&screen,
-                      (struct gfx_rect){maximize.x + 2, maximize.y + 2,
-                                        maximize.w - 4, maximize.h - 4},
-                      COLOR_TEXT_DIM);
+    /* The title, and the three controls. */
+    int32_t room = frame.w - 3 * 22 - 24;
+    if (room > 0) {
+        gx_text_fit(&screen, w->x + 10, w->y - TITLE_HEIGHT / 2 - 4, room,
+                    w->title, 1, focused ? DS_TEXT : DS_TEXT_SECONDARY);
     }
+    bool over_close = gfx_rect_contains(close_rect(w), cursor_x, cursor_y);
+    bool over_max = gfx_rect_contains(maximise_rect(w), cursor_x, cursor_y);
+    bool over_min = gfx_rect_contains(minimise_rect(w), cursor_x, cursor_y);
+    paint_control(minimise_rect(w), DS_WARNING, 2, over_min, focused);
+    paint_control(maximise_rect(w), DS_SUCCESS, 3, over_max, focused);
+    paint_control(close_rect(w), DS_ERROR, 1, over_close, focused);
 
-    /* The client surface is read, never written: a client cannot paint over
-     * its own frame, and it cannot touch another window at all. */
-    gfx_blit(&screen, w->x, w->y, &w->client);
-
-    gfx_outline(&screen, frame, 1,
-                focused ? COLOR_ACCENT : COLOR_BORDER);
+    /* The one pixel outline: the accent colour when this is the window the
+     * keyboard goes to, a quiet border otherwise. */
+    gx_round_outline(&screen, frame, RADIUS,
+                     focused ? gfx_blend(DS_ACCENT, DS_WINDOW, 190)
+                             : DS_BORDER);
 }
 
 static void paint_rect(struct gfx_rect r) {
-    paint_wallpaper(r);
+    wallpaper_fill(&screen, r, screen.width, screen.height);
     for (uint32_t index = 0; index < order_count; index++) {
         struct server_window *w = &windows[order[index]];
         if (!w->used || !w->visible) {
@@ -288,6 +454,26 @@ static void cursor_draw(void) {
                                   (uint64_t)x];
             } else {
                 saved_under[index] = 0;
+            }
+        }
+    }
+    /* A one pixel dark rim keeps the pointer visible over a white window
+     * as well as over the dark wallpaper. */
+    for (int32_t row = 0; row < CURSOR_H; row++) {
+        uint8_t bits = cursor_shape[row];
+        for (int32_t column = 0; column < CURSOR_W; column++) {
+            if (!(bits & (0x80u >> column))) {
+                continue;
+            }
+            for (int32_t step = 0; step < 2; step++) {
+                int32_t x = cursor_x + column + (step == 0 ? 1 : 0);
+                int32_t y = cursor_y + row + 1;
+                if (x < 0 || y < 0 || x >= screen.width ||
+                    y >= screen.height) {
+                    continue;
+                }
+                screen.pixels[(uint64_t)y * (uint64_t)screen.stride +
+                              (uint64_t)x] = 0x0A1018u;
             }
         }
     }
@@ -334,11 +520,17 @@ static void render(void) {
     }
     cursor_erase();
     for (uint32_t index = 0; index < damage_count; index++) {
-        paint_rect(damages[index]);
+        struct gfx_rect r = damages[index];
+        painted_pixels += (uint64_t)r.w * (uint64_t)r.h;
+        paint_rect(r);
     }
     damage_count = 0;
     frames++;
     cursor_draw();
+    if ((frames % STATS_FRAMES) == 0) {
+        printf("GfxServer  : %llu frames, average damage %llu px, %u windows\n",
+               frames, painted_pixels / frames, order_count);
+    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -351,18 +543,34 @@ static void post_event(const struct server_window *w, uint32_t kind,
     struct echos_gfx_msg message;
     zero(&message, sizeof(message));
     message.type = ECHOS_GFX_EVENT;
-    message.window = w->id;
+    message.window = w != NULL ? w->id : 0;
     message.flags = (pressed << 8) | kind;
     message.key = key;
     message.mods = mods;
     message.x = client_x;
     message.y = client_y;
     message.character = character;
-    (void)msg_send((int)w->owner, &message, sizeof(message));
+    (void)msg_send((int)(w != NULL ? w->owner : desktop_pid), &message,
+                   sizeof(message));
+}
+
+/* A click that hit no window belongs to the desktop shell: it is what
+ * closes its launcher when the user clicks the wallpaper. */
+static void post_background(uint32_t kind, uint32_t pressed, int32_t x,
+                            int32_t y) {
+    struct echos_gfx_msg message;
+    zero(&message, sizeof(message));
+    message.type = ECHOS_GFX_EVENT;
+    message.window = 0;
+    message.flags = (pressed << 8) | kind;
+    message.x = x;
+    message.y = y;
+    (void)msg_send((int)desktop_pid, &message, sizeof(message));
 }
 
 static void reply_created(uint32_t pid, uint32_t id, uint32_t shm_id,
-                          uint64_t shm_bytes, int32_t width, int32_t height) {
+                          uint64_t shm_bytes, int32_t width, int32_t height,
+                          int32_t x, int32_t y) {
     struct echos_gfx_msg message;
     zero(&message, sizeof(message));
     message.type = ECHOS_GFX_CREATED;
@@ -371,6 +579,8 @@ static void reply_created(uint32_t pid, uint32_t id, uint32_t shm_id,
     message.shm_bytes = (uint32_t)shm_bytes;
     message.width = width;
     message.height = height;
+    message.x = x;
+    message.y = y;
     (void)msg_send((int)pid, &message, sizeof(message));
 }
 
@@ -480,7 +690,7 @@ static void remove_windows_of(uint32_t pid) {
     }
     if (removed != 0) {
         printf("GfxServer  : client pid %u exited, %u window(s) removed\n",
-                pid, removed);
+               pid, removed);
     }
     if (pid == desktop_pid) {
         desktop_pid = 0;
@@ -493,11 +703,7 @@ static void handle_create(uint32_t pid, const struct echos_gfx_msg *message) {
     if (width < MIN_CLIENT_W || height < MIN_CLIENT_H ||
         width > screen.width || height > screen.height) {
         printf("GfxServer  : refused a window of %dx%d from pid %u\n", width,
-                height, pid);
-        return;
-    }
-    if ((uint64_t)width * (uint64_t)height > (uint64_t)screen.width *
-                                                  (uint64_t)screen.height) {
+               height, pid);
         return;
     }
 
@@ -536,20 +742,22 @@ static void handle_create(uint32_t pid, const struct echos_gfx_msg *message) {
     }
     slot->width = width;
     slot->height = height;
+    slot->client_width = width;
+    slot->client_height = height;
     slot->shm_id = (uint32_t)shm;
     slot->shm_bytes = bytes;
     gfx_wrap(&slot->client, base, width, height, width);
-    gfx_fill(&slot->client, 0x11161Eu);
+    gfx_fill(&slot->client, DS_WINDOW);
 
     /* A cascade that stays inside the screen, so a new window never starts
-     * entirely off-screen. */
-    slot->x = 64 + (int32_t)((slot->id % 5) * 32);
-    slot->y = 96 + (int32_t)((slot->id % 5) * 28);
+     * entirely off-screen or under the dock. */
+    slot->x = 80 + (int32_t)((slot->id % 5) * 34);
+    slot->y = TITLE_HEIGHT + 40 + (int32_t)((slot->id % 5) * 30);
     if (slot->x + width > screen.width) {
         slot->x = screen.width - width;
     }
-    if (slot->y + height - TITLE_HEIGHT > screen.height) {
-        slot->y = screen.height - height;
+    if (slot->y + height > screen.height - 78) {
+        slot->y = screen.height - 78 - height;
     }
     if (slot->x < 0) {
         slot->x = 0;
@@ -558,11 +766,14 @@ static void handle_create(uint32_t pid, const struct echos_gfx_msg *message) {
         slot->y = TITLE_HEIGHT;
     }
 
-    reply_created(pid, slot->id, slot->shm_id, slot->shm_bytes, width, height);
+    reply_created(pid, slot->id, slot->shm_id, slot->shm_bytes, width, height,
+                  slot->x, slot->y);
     order_push(slot);
     focus_window(slot);
     printf("GfxServer  : window %u '%s' from pid %u (%dx%d)\n", slot->id,
-            slot->title, pid, width, height);
+           slot->title, pid, width, height);
+    printf("GfxServer  : window %u at (%d,%d) %dx%d\n", slot->id, slot->x,
+           slot->y, slot->width, slot->height);
 }
 
 static void handle_message(uint32_t pid, const struct echos_gfx_msg *message) {
@@ -588,7 +799,6 @@ static void handle_message(uint32_t pid, const struct echos_gfx_msg *message) {
         case ECHOS_GFX_DESTROY: {
             struct server_window *w = window_by_id(message->window);
             if (!owned_by(w, pid)) {
-                /* Only the creator can close a window. */
                 break;
             }
             remove_window(w);
@@ -636,7 +846,7 @@ static void handle_message(uint32_t pid, const struct echos_gfx_msg *message) {
                 if (message->width < MIN_CLIENT_W ||
                     message->height < MIN_CLIENT_H ||
                     message->width > w->width ||
-                    message->height > w->height) {
+                    message->height > w->height || w->maximized) {
                     printf("GfxServer  : refused a resize to %dx%d\n",
                            message->width, message->height);
                     break;
@@ -695,7 +905,8 @@ static void handle_message(uint32_t pid, const struct echos_gfx_msg *message) {
 
         case ECHOS_GFX_ACTIVATE: {
             /* Taskbar activation: only the desktop shell may raise another
-             * application's window. */
+             * application's window, and that is also what restores a
+             * window its own title bar minimised. */
             if (pid != desktop_pid) {
                 printf("GfxServer  : refused activation from pid %u\n", pid);
                 break;
@@ -709,6 +920,11 @@ static void handle_message(uint32_t pid, const struct echos_gfx_msg *message) {
                 }
             }
             if (best != NULL) {
+                if (!best->visible) {
+                    best->visible = true;
+                    add_damage(frame_rect(best));
+                    printf("GfxServer  : window %u restored\n", best->id);
+                }
                 focus_window(best);
             }
             break;
@@ -719,7 +935,7 @@ static void handle_message(uint32_t pid, const struct echos_gfx_msg *message) {
 
         default:
             printf("GfxServer  : ignored message %u from pid %u\n",
-                    message->type, pid);
+                   message->type, pid);
             break;
     }
 }
@@ -744,12 +960,10 @@ static void clamp_cursor(void) {
 }
 
 static void add_cursor_damage(void) {
-    add_damage((struct gfx_rect){cursor_x, cursor_y, CURSOR_W, CURSOR_H});
+    add_damage((struct gfx_rect){cursor_x - 1, cursor_y - 1, CURSOR_W + 2,
+                                 CURSOR_H + 2});
 }
 
-/* Window drag state, kept by the server: the client is told about a move
- * only through its frame position changing, which is what a window manager
- * does. */
 static struct server_window *drag_window;
 static bool drag_move;
 static bool drag_resize;
@@ -774,6 +988,12 @@ static void move_window(struct server_window *w, int32_t x, int32_t y) {
 
 static void resize_window(struct server_window *w, int32_t width,
                           int32_t height) {
+    if (width > w->client_width) {
+        width = w->client_width;
+    }
+    if (height > w->client_height) {
+        height = w->client_height;
+    }
     if (width < MIN_CLIENT_W) {
         width = MIN_CLIENT_W;
     }
@@ -796,23 +1016,32 @@ static void resize_window(struct server_window *w, int32_t width,
     printf("GfxServer  : window %u resized to %dx%d\n", w->id, width, height);
 }
 
-static void toggle_maximize(struct server_window *w) {
+static void toggle_maximize(struct server_window *w, bool visible_now) {
     if (!w->maximized) {
         w->restore = (struct gfx_rect){w->x, w->y, w->width, w->height};
         add_damage(frame_rect(w));
-        w->x = 0;
-        w->y = TITLE_HEIGHT;
+        w->x = BORDER;
+        w->y = TITLE_HEIGHT + BORDER;
+        w->width = screen.width - 2 * BORDER;
+        w->height = screen.height - TITLE_HEIGHT - 2 * BORDER;
         w->maximized = true;
         add_damage(frame_rect(w));
+        printf("GfxServer  : window %u maximized %dx%d\n", w->id, w->width,
+               w->height);
     } else {
         add_damage(frame_rect(w));
         w->x = w->restore.x;
         w->y = w->restore.y;
+        w->width = w->restore.w;
+        w->height = w->restore.h;
         w->maximized = false;
         add_damage(frame_rect(w));
+        printf("GfxServer  : window %u restored to (%d,%d) %dx%d\n", w->id,
+               w->x, w->y, w->width, w->height);
     }
-    printf("GfxServer  : window %u %s\n", w->id,
-            w->maximized ? "maximized" : "restored");
+    printf("GfxServer  : window %u at (%d,%d) %dx%d\n", w->id, w->x, w->y,
+           w->width, w->height);
+    (void)visible_now;
 }
 
 static void focus_next(void) {
@@ -855,11 +1084,17 @@ static void handle_move(int32_t dx, int32_t dy) {
     if (under != NULL) {
         int32_t client_x = cursor_x - under->x;
         int32_t client_y = cursor_y - under->y;
+        bool title = cursor_y < under->y;
+        if (title) {
+            add_damage(frame_rect(under));
+        }
         if (client_x >= 0 && client_y >= 0 && client_x < under->width &&
             client_y < under->height) {
             post_event(under, ECHOS_GFX_EV_MOVE, 0, buttons, 0, client_x,
                        client_y, 0);
         }
+    } else if (desktop_pid != 0) {
+        post_background(ECHOS_GFX_EV_MOVE, 0, cursor_x, cursor_y);
     }
 }
 
@@ -876,22 +1111,38 @@ static void handle_button(uint32_t code, bool pressed) {
     if (pressed) {
         add_cursor_damage();
         struct server_window *hit = hit_test(cursor_x, cursor_y);
-        if (code == 1) {
-            printf("GfxServer  : click at (%d,%d) -> %s\n", cursor_x, cursor_y,
-                   hit != NULL ? hit->title : "nothing");
-        }
+        printf("GfxServer  : click at (%d,%d) -> %s\n", cursor_x, cursor_y,
+               hit != NULL ? hit->title : "nothing");
         if (hit == NULL) {
+            if (desktop_pid != 0) {
+                post_background(ECHOS_GFX_EV_BUTTON, 1, cursor_x, cursor_y);
+            }
             return;
         }
         focus_window(hit);
 
-        if (gfx_rect_contains(close_rect(hit), cursor_x, cursor_y)) {
+        if (decorated(hit) &&
+            gfx_rect_contains(close_rect(hit), cursor_x, cursor_y)) {
             post_event(hit, ECHOS_GFX_EV_CLOSE, 0, 0, 1, 0, 0, 0);
             printf("GfxServer  : window %u close requested\n", hit->id);
             return;
         }
-        if (gfx_rect_contains(max_rect(hit), cursor_x, cursor_y)) {
-            toggle_maximize(hit);
+        if (decorated(hit) &&
+            gfx_rect_contains(maximise_rect(hit), cursor_x, cursor_y)) {
+            toggle_maximize(hit, hit->visible);
+            return;
+        }
+        if (decorated(hit) &&
+            gfx_rect_contains(minimise_rect(hit), cursor_x, cursor_y)) {
+            /* Minimise is a window-manager action, not a client one: the
+             * window stays alive and hidden, and the dock's activation
+             * message brings it back. */
+            add_damage(frame_rect(hit));
+            hit->visible = false;
+            printf("GfxServer  : window %u minimized\n", hit->id);
+            if (focused_window() == hit || focused_window() == NULL) {
+                focus_next();
+            }
             return;
         }
         if (cursor_y < hit->y) {
@@ -931,8 +1182,8 @@ static void handle_button(uint32_t code, bool pressed) {
 
 /*
  * The right button is not a window-manager button: it is delivered to the
- * window under the pointer, which is what lets the desktop's taskbar offer a
- * force-quit action without the server knowing what a taskbar is.
+ * window under the pointer, which is what lets the desktop's dock offer a
+ * force-quit action without the server knowing what a dock is.
  */
 static void handle_right_button(bool pressed) {
     if (!pressed) {
@@ -940,6 +1191,9 @@ static void handle_right_button(bool pressed) {
     }
     struct server_window *hit = hit_test(cursor_x, cursor_y);
     if (hit == NULL) {
+        if (desktop_pid != 0) {
+            post_background(ECHOS_GFX_EV_BUTTON, 1, cursor_x, cursor_y);
+        }
         return;
     }
     int32_t client_x = cursor_x - hit->x;
@@ -957,8 +1211,9 @@ static void handle_key(const struct echos_input_event *event) {
         if (focused != NULL) {
             int32_t client_x = cursor_x - focused->x;
             int32_t client_y = cursor_y - focused->y;
-            post_event(focused, ECHOS_GFX_EV_KEY, event->code, event->modifiers,
-                       0, client_x, client_y, (uint8_t)event->character[0]);
+            post_event(focused, ECHOS_GFX_EV_KEY, event->code,
+                       event->modifiers, 0, client_x, client_y,
+                       (uint8_t)event->character[0]);
         }
         return;
     }
@@ -980,7 +1235,7 @@ static void handle_key(const struct echos_input_event *event) {
     post_event(focused, ECHOS_GFX_EV_KEY, event->code, event->modifiers, 1,
                client_x, client_y, character);
     printf("GfxServer  : key %u -> window %u ('%s')\n", event->code,
-            focused->id, focused->title);
+           focused->id, focused->title);
 }
 
 static void handle_wheel(int32_t delta) {
@@ -1021,7 +1276,7 @@ static bool start(void) {
     cursor_draw();
 
     printf("GfxServer  : screen %dx%d, %u bits per pixel\n", screen.width,
-            screen.height, display.bpp);
+           screen.height, display.bpp);
     printf("GfxServer  : ready, compositing in ring 3\n");
     return true;
 }
@@ -1107,8 +1362,8 @@ int main(int argc, char **argv, char **envp) {
 
         render();
 
-        /* Reap the desktop shell without blocking the compositor, so its exit
-         * status is collected and its slot is freed. */
+        /* Reap the desktop shell without blocking the compositor, so its
+         * exit status is collected and its slot is freed. */
         uint64_t now = getticks();
         if (now - last_check >= 50) {
             last_check = now;
@@ -1117,7 +1372,7 @@ int main(int argc, char **argv, char **envp) {
                 int reaped = waitpid_flags(shell, &status, ECHOS_WNOHANG);
                 if (reaped == shell) {
                     printf("GfxServer  : desktop shell exited, status %llu\n",
-                            status);
+                           status);
                     shell = -1;
                 }
             }

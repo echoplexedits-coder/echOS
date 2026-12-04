@@ -241,6 +241,72 @@ void gfx_round_rect(struct gfx_surface *surface, struct gfx_rect r,
     }
 }
 
+void gfx_round_rect_alpha(struct gfx_surface *surface, struct gfx_rect r,
+                          int32_t radius, uint32_t rgb, uint8_t alpha) {
+    if (radius <= 0 || r.w < 2 * radius || r.h < 2 * radius) {
+        gfx_fill_rect_alpha(surface, r, rgb, alpha);
+        return;
+    }
+    gfx_fill_rect_alpha(surface,
+                        (struct gfx_rect){r.x, r.y + radius, r.w,
+                                          r.h - 2 * radius},
+                        rgb, alpha);
+    gfx_fill_rect_alpha(surface,
+                        (struct gfx_rect){r.x + radius, r.y,
+                                          r.w - 2 * radius, radius},
+                        rgb, alpha);
+    gfx_fill_rect_alpha(surface,
+                        (struct gfx_rect){r.x + radius, r.y + r.h - radius,
+                                          r.w - 2 * radius, radius},
+                        rgb, alpha);
+    for (int32_t dy = -radius + 1; dy <= radius - 1; dy++) {
+        int64_t d2 = (int64_t)radius * radius - (int64_t)dy * dy;
+        if (d2 < 0) {
+            continue;
+        }
+        int32_t inset = radius - gfx_isqrt((uint64_t)d2);
+        gfx_fill_rect_alpha(surface,
+                            (struct gfx_rect){r.x + inset,
+                                              r.y + radius + dy,
+                                              r.w - 2 * inset, 1},
+                            rgb, alpha);
+    }
+}
+
+void gfx_ring(struct gfx_surface *surface, int32_t cx, int32_t cy,
+              int32_t radius, int32_t thickness, uint32_t rgb,
+              uint32_t exclude) {
+    if (radius <= 0 || thickness <= 0) {
+        return;
+    }
+    int32_t inner = radius - thickness;
+    if (inner < 0) {
+        inner = 0;
+    }
+    for (int32_t dy = -radius; dy <= radius; dy++) {
+        for (int32_t dx = -radius; dx <= radius; dx++) {
+            if ((exclude & 1u) != 0 && dy < 0) {
+                continue;
+            }
+            if ((exclude & 4u) != 0 && dy > 0) {
+                continue;
+            }
+            if ((exclude & 2u) != 0 && dx > 0) {
+                continue;
+            }
+            if ((exclude & 8u) != 0 && dx < 0) {
+                continue;
+            }
+            int32_t d2 = dx * dx + dy * dy;
+            if (d2 > radius * radius || d2 < inner * inner) {
+                continue;
+            }
+            gfx_fill_rect(surface, (struct gfx_rect){cx + dx, cy + dy, 1, 1},
+                          rgb);
+        }
+    }
+}
+
 void gfx_line(struct gfx_surface *surface, int32_t x0, int32_t y0, int32_t x1,
               int32_t y1, int32_t thickness, uint32_t rgb) {
     int32_t dx = x1 > x0 ? x1 - x0 : x0 - x1;
@@ -396,4 +462,42 @@ int32_t gfx_text_width(const char *text, uint8_t scale) {
         }
     }
     return length * 8 * scale;
+}
+
+void gfx_text_tracked(struct gfx_surface *surface, int32_t x, int32_t y,
+                      const char *text, uint8_t scale, int32_t tracking,
+                      uint32_t fg) {
+    if (text == NULL || scale == 0) {
+        return;
+    }
+    int32_t cursor = x;
+    for (const char *ch = text; *ch != '\0'; ch++) {
+        const unsigned char *glyph = font8x8_basic[(unsigned char)*ch & 0x7F];
+        for (int32_t row = 0; row < 8; row++) {
+            for (int32_t column = 0; column < 8; column++) {
+                if ((glyph[row] >> column) & 1) {
+                    gfx_fill_rect(surface,
+                                   (struct gfx_rect){
+                                       cursor + column * scale,
+                                       y + row * scale, scale, scale},
+                                   fg);
+                }
+            }
+        }
+        cursor += 8 * scale + tracking;
+    }
+}
+
+int32_t gfx_text_width_tracked(const char *text, uint8_t scale,
+                               int32_t tracking) {
+    int32_t length = 0;
+    if (text != NULL) {
+        while (text[length] != '\0') {
+            length++;
+        }
+    }
+    if (length == 0) {
+        return 0;
+    }
+    return length * 8 * scale + (length - 1) * tracking;
 }

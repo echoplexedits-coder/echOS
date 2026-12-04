@@ -1,5 +1,5 @@
 /*
- * EchOS — the native GUI toolkit.
+ * EchOS — the native GUI toolkit: protocol client and the design system.
  *
  * The client half of the window protocol:
  *
@@ -18,38 +18,64 @@
  * carry the window the server routed them to; gx_poll() returns only the
  * events for the window it was asked about, so a program with two windows
  * cannot read the other one's keystrokes by accident.
+ *
+ * The widgets below are the "Modern Futuristic Dark" design system: every
+ * colour comes from <echos/design.h> through a `struct gx_theme`, every
+ * rectangle is drawn with one of the primitives in <echos/gfx.h>, and an
+ * icon is drawn from geometry rather than loaded from a file, so the whole
+ * session stays inside one visual language and one toolkit.
  */
 
 #include <echos/gui.h>
 #include <echos/unistd.h>
 #include <echos/errno.h>
 
+/* ---- themes -------------------------------------------------------------- */
+
 const struct gx_theme gx_dark = {
-    .back = 0x11161Eu,
-    .panel = 0x0E151Du,
-    .header = 0x1B2838u,
-    .text = 0xE6EDF3u,
-    .dim = 0x8C9AABu,
-    .accent = 0x4C8DFFu,
-    .button = 0x18222Eu,
-    .hot = 0x22344Au,
-    .border = 0x1B2634u,
-    .good = 0x3FA659u,
-    .bad = 0xD06A6Au,
+    .back = DS_BG_PRIMARY,
+    .panel = DS_BG_SECONDARY,
+    .header = DS_HEADER,
+    .text = DS_TEXT,
+    .dim = DS_TEXT_SECONDARY,
+    .accent = DS_ACCENT,
+    .button = DS_SURFACE,
+    .hot = 0x223650u,
+    .border = DS_BORDER,
+    .good = DS_SUCCESS,
+    .bad = DS_ERROR,
+    .surface = DS_SURFACE,
+    .window = DS_WINDOW,
+    .floating = DS_FLOATING,
+    .accent_bright = DS_ACCENT_BRIGHT,
+    .cyan = DS_CYAN,
+    .violet = DS_VIOLET,
+    .warn = DS_WARNING,
+    .shadow = 0x000000u,
+    .scrim = 0x000000u,
 };
 
 const struct gx_theme gx_light = {
-    .back = 0xF2F4F8u,
-    .panel = 0xE3E8EFu,
-    .header = 0xD5DCE6u,
-    .text = 0x1B2430u,
-    .dim = 0x5A6778u,
+    .back = 0xEDF1F7u,
+    .panel = 0xE3E9F1u,
+    .header = 0xEEF2F8u,
+    .text = 0x16202Eu,
+    .dim = 0x5F6D80u,
     .accent = 0x2C6FD6u,
-    .button = 0xE8ECF2u,
-    .hot = 0xD8E0EAu,
-    .border = 0xB8C2D0u,
-    .good = 0x2F8C4Au,
-    .bad = 0xB04A4Au,
+    .button = 0xE8EDF5u,
+    .hot = 0xDCE4EFu,
+    .border = 0xC7D1DEu,
+    .good = 0x1F8A55u,
+    .bad = 0xC03A4Eu,
+    .surface = 0xF7F9FCu,
+    .window = 0xFFFFFFu,
+    .floating = 0xFFFFFFu,
+    .accent_bright = 0x438EFFu,
+    .cyan = 0x0E8FA6u,
+    .violet = 0x5A4FD1u,
+    .warn = 0xB57914u,
+    .shadow = 0x000000u,
+    .scrim = 0x000000u,
 };
 
 static uint32_t gx_server;
@@ -85,6 +111,125 @@ static void copy_text(char *destination, uint32_t capacity,
         destination[index++] = '\0';
     }
 }
+
+static uint32_t length_of(const char *text) {
+    uint32_t length = 0;
+    while (text[length] != '\0') {
+        length++;
+    }
+    return length;
+}
+
+static int hex_digit(char ch) {
+    if (ch >= '0' && ch <= '9') {
+        return ch - '0';
+    }
+    if (ch >= 'a' && ch <= 'f') {
+        return ch - 'a' + 10;
+    }
+    if (ch >= 'A' && ch <= 'F') {
+        return ch - 'A' + 10;
+    }
+    return -1;
+}
+
+/* ---- preferences --------------------------------------------------------- */
+
+void gx_prefs_defaults(struct gx_prefs *prefs) {
+    prefs->light = false;
+    prefs->accent = DS_ACCENT;
+}
+
+int gx_prefs_load(struct gx_prefs *prefs) {
+    gx_prefs_defaults(prefs);
+    int file = open("/SETTINGS.CFG", O_RDONLY);
+    if (file < 0) {
+        errno = ENOENT;
+        return -1;
+    }
+    char buffer[256];
+    int read_bytes = (int)read(file, buffer, sizeof(buffer) - 1);
+    close(file);
+    if (read_bytes <= 0) {
+        return -1;
+    }
+    buffer[read_bytes] = '\0';
+    for (int index = 0; index + 6 <= read_bytes; index++) {
+        const char *text = "theme=";
+        bool match = true;
+        for (int at = 0; at < 6; at++) {
+            if (buffer[index + at] != text[at]) {
+                match = false;
+                break;
+            }
+        }
+        if (match && index + 11 <= read_bytes) {
+            const char *light = "light";
+            bool is_light = true;
+            for (int at = 0; at < 5; at++) {
+                if (buffer[index + 6 + at] != light[at]) {
+                    is_light = false;
+                    break;
+                }
+            }
+            prefs->light = is_light;
+        }
+    }
+    for (int index = 0; index + 7 <= read_bytes; index++) {
+        const char *text = "accent=";
+        bool match = true;
+        for (int at = 0; at < 7; at++) {
+            if (buffer[index + at] != text[at]) {
+                match = false;
+                break;
+            }
+        }
+        if (match && index + 13 <= read_bytes) {
+            uint32_t value = 0;
+            bool valid = true;
+            for (int at = 0; at < 6; at++) {
+                int digit = hex_digit(buffer[index + 7 + at]);
+                if (digit < 0) {
+                    valid = false;
+                    break;
+                }
+                value = (value << 4) | (uint32_t)digit;
+            }
+            if (valid && value != 0) {
+                prefs->accent = value;
+            }
+        }
+    }
+    return 0;
+}
+
+int gx_prefs_save(const struct gx_prefs *prefs) {
+    int file = open("/SETTINGS.CFG", O_WRONLY | O_CREAT | O_TRUNC);
+    if (file < 0) {
+        return -1;
+    }
+    static const char digits[] = "0123456789abcdef";
+    char text[32];
+    int at = 0;
+    const char *theme = prefs->light ? "theme=light\n" : "theme=dark\n";
+    while (theme[at] != '\0') {
+        text[at] = theme[at];
+        at++;
+    }
+    const char *accent = "accent=";
+    for (int index = 0; accent[index] != '\0'; index++) {
+        text[at++] = accent[index];
+    }
+    for (int shift = 20; shift >= 0; shift -= 4) {
+        text[at++] = digits[(prefs->accent >> shift) & 0xF];
+    }
+    text[at++] = '\n';
+    int written = (int)write(file, text, (size_t)at);
+    close(file);
+    return written == at ? 0 : -1;
+}
+
+/* ---- protocol ------------------------------------------------------------ */
 
 static void copy_message(struct echos_gfx_msg *message,
                          const struct echos_msg *raw) {
@@ -289,9 +434,11 @@ struct gx_window *gx_open(const char *title, int32_t width, int32_t height) {
     window->shm_bytes = reply.shm_bytes;
     window->width = width;
     window->height = height;
+    window->x = reply.x;
+    window->y = reply.y;
     copy_text(window->title, sizeof(window->title), title);
     gfx_wrap(&window->surface, base, width, height, width);
-    gfx_fill(&window->surface, gx_dark.back);
+    gfx_fill(&window->surface, gx_dark.window);
     return window;
 }
 
@@ -358,6 +505,8 @@ void gx_move(struct gx_window *window, int32_t x, int32_t y) {
     request.window = window->id;
     request.x = x;
     request.y = y;
+    window->x = x;
+    window->y = y;
     (void)send(&request);
 }
 
@@ -417,6 +566,26 @@ int gx_poll(struct gx_window *window, struct gx_event *event) {
     return 0;
 }
 
+int gx_background_poll(struct gx_event *event) {
+    if (event == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    drain();
+    for (uint32_t index = 0; index < inbox_count; index++) {
+        if (inbox[index].window != 0) {
+            continue;
+        }
+        *event = inbox[index].event;
+        for (uint32_t move = index + 1; move < inbox_count; move++) {
+            inbox[move - 1] = inbox[move];
+        }
+        inbox_count--;
+        return 1;
+    }
+    return 0;
+}
+
 int gx_wait(struct gx_window *window, struct gx_event *event,
             uint64_t timeout_ms) {
     uint64_t waited = 0;
@@ -433,6 +602,248 @@ int gx_wait(struct gx_window *window, struct gx_event *event,
     }
 }
 
+/* ---- the design system -------------------------------------------------- */
+
+void gx_round(struct gfx_surface *surface, struct gfx_rect r, int32_t radius,
+              uint32_t rgb) {
+    gfx_round_rect(surface, r, radius, rgb);
+}
+
+void gx_round_alpha(struct gfx_surface *surface, struct gfx_rect r,
+                    int32_t radius, uint32_t rgb, uint8_t alpha) {
+    gfx_round_rect_alpha(surface, r, radius, rgb, alpha);
+}
+
+void gx_shadow(struct gfx_surface *surface, struct gfx_rect r, int32_t radius,
+               int32_t spread, uint8_t alpha) {
+    for (int32_t layer = 0; layer < 3; layer++) {
+        int32_t grow = spread * (3 - layer) / 3;
+        uint8_t step = (uint8_t)((uint32_t)alpha * (uint32_t)(layer + 1) / 3u);
+        gfx_round_rect_alpha(surface,
+                             (struct gfx_rect){r.x - grow,
+                                               r.y - grow + DS_SHADOW_OFFSET,
+                                               r.w + 2 * grow, r.h + 2 * grow},
+                             radius + grow, 0x000000u, step);
+    }
+}
+
+void gx_round_outline(struct gfx_surface *surface, struct gfx_rect r,
+                      int32_t radius, uint32_t rgb) {
+    if (radius <= 0 || r.w <= 0 || r.h <= 0) {
+        gfx_outline(surface, r, 1, rgb);
+        return;
+    }
+    gfx_fill_rect(surface,
+                  (struct gfx_rect){r.x + radius, r.y,
+                                    r.w - 2 * radius > 0 ? r.w - 2 * radius : 1,
+                                    1},
+                  rgb);
+    gfx_fill_rect(surface,
+                  (struct gfx_rect){r.x + radius, r.y + r.h - 1,
+                                    r.w - 2 * radius > 0 ? r.w - 2 * radius : 1,
+                                    1},
+                  rgb);
+    for (int32_t dy = 0; dy < radius; dy++) {
+        int64_t d = (int64_t)radius * radius -
+                    (int64_t)(radius - dy) * (radius - dy);
+        if (d < 0) {
+            d = 0;
+        }
+        int32_t inset = radius - gfx_isqrt((uint64_t)d);
+        gfx_fill_rect(surface,
+                      (struct gfx_rect){r.x + inset, r.y + dy, 1, 1}, rgb);
+        gfx_fill_rect(surface,
+                      (struct gfx_rect){r.x + r.w - 1 - inset, r.y + dy, 1, 1},
+                      rgb);
+        gfx_fill_rect(surface,
+                      (struct gfx_rect){r.x + inset, r.y + r.h - 1 - dy, 1, 1},
+                      rgb);
+        gfx_fill_rect(surface,
+                      (struct gfx_rect){r.x + r.w - 1 - inset,
+                                        r.y + r.h - 1 - dy, 1, 1},
+                      rgb);
+    }
+}
+
+void gx_icon(struct gfx_surface *surface, int32_t x, int32_t y, int32_t size,
+             enum gx_icon_kind kind, uint32_t rgb) {
+    int32_t unit = size / 16;
+    if (unit < 1) {
+        unit = 1;
+    }
+    int32_t thin = unit;
+#define U(value) (x + (value) * unit)
+#define V(value) (y + (value) * unit)
+    switch (kind) {
+        case GX_ICON_APPS: {
+            int32_t box = 5 * unit;
+            int32_t radius = 2 * unit;
+            gfx_round_rect(surface, (struct gfx_rect){U(1), V(1), box, box},
+                           radius, rgb);
+            gfx_round_rect(surface, (struct gfx_rect){U(10), V(1), box, box},
+                           radius, rgb);
+            gfx_round_rect(surface, (struct gfx_rect){U(1), V(10), box, box},
+                           radius, rgb);
+            gfx_round_rect(surface, (struct gfx_rect){U(10), V(10), box, box},
+                           radius, rgb);
+            break;
+        }
+        case GX_ICON_FOLDER:
+            gfx_round_rect(surface, (struct gfx_rect){U(2), V(3), 6 * unit,
+                                                      4 * unit},
+                           unit, rgb);
+            gfx_round_rect(surface, (struct gfx_rect){U(1), V(6), 14 * unit,
+                                                      9 * unit},
+                           2 * unit, rgb);
+            break;
+        case GX_ICON_FILE:
+            gx_round_outline(surface,
+                             (struct gfx_rect){U(3), V(1), 10 * unit,
+                                               14 * unit},
+                             2 * unit, rgb);
+            gfx_fill_rect(surface, (struct gfx_rect){U(5), V(5), 6 * unit, unit},
+                          rgb);
+            gfx_fill_rect(surface, (struct gfx_rect){U(5), V(8), 4 * unit, unit},
+                          rgb);
+            break;
+        case GX_ICON_GEAR:
+            gfx_ring(surface, U(8), V(8), 6 * unit, 2 * unit, rgb, 0);
+            gfx_line(surface, U(8), V(1), U(8), V(4), thin, rgb);
+            gfx_line(surface, U(8), V(12), U(8), V(15), thin, rgb);
+            gfx_line(surface, U(1), V(8), U(4), V(8), thin, rgb);
+            gfx_line(surface, U(12), V(8), U(15), V(8), thin, rgb);
+            gfx_disc(surface, U(8), V(8), unit, rgb);
+            break;
+        case GX_ICON_ACTIVITY:
+            gfx_line(surface, U(1), V(11), U(5), V(7), thin, rgb);
+            gfx_line(surface, U(5), V(7), U(8), V(10), thin, rgb);
+            gfx_line(surface, U(8), V(10), U(12), V(3), thin, rgb);
+            gfx_line(surface, U(12), V(3), U(15), V(6), thin, rgb);
+            break;
+        case GX_ICON_TERMINAL:
+            gx_round_outline(surface,
+                             (struct gfx_rect){U(1), V(2), 14 * unit,
+                                               12 * unit},
+                             unit, rgb);
+            gfx_line(surface, U(4), V(6), U(7), V(8), thin, rgb);
+            gfx_line(surface, U(7), V(8), U(4), V(10), thin, rgb);
+            gfx_fill_rect(surface, (struct gfx_rect){U(9), V(10), 4 * unit, unit},
+                          rgb);
+            break;
+        case GX_ICON_SEARCH:
+            gfx_ring(surface, U(7), V(7), 5 * unit, unit, rgb, 0);
+            gfx_line(surface, U(10), V(10), U(14), V(14), thin, rgb);
+            break;
+        case GX_ICON_HOME:
+            gfx_line(surface, U(2), V(8), U(8), V(2), thin, rgb);
+            gfx_line(surface, U(8), V(2), U(14), V(8), thin, rgb);
+            gx_round_outline(surface,
+                             (struct gfx_rect){U(4), V(8), 8 * unit,
+                                               7 * unit},
+                             unit, rgb);
+            break;
+        case GX_ICON_DISK:
+            gx_round_outline(surface,
+                             (struct gfx_rect){U(1), V(4), 14 * unit,
+                                               9 * unit},
+                             3 * unit, rgb);
+            gfx_fill_rect(surface, (struct gfx_rect){U(4), V(10), 3 * unit, unit},
+                          rgb);
+            break;
+        case GX_ICON_NETWORK:
+            gfx_fill_rect(surface,
+                          (struct gfx_rect){U(3), V(10), 2 * unit, 4 * unit},
+                          rgb);
+            gfx_fill_rect(surface,
+                          (struct gfx_rect){U(7), V(7), 2 * unit, 7 * unit},
+                          rgb);
+            gfx_fill_rect(surface,
+                          (struct gfx_rect){U(11), V(3), 2 * unit, 11 * unit},
+                          rgb);
+            break;
+        case GX_ICON_POWER:
+            gfx_ring(surface, U(8), V(8), 6 * unit, 2 * unit, rgb, 1);
+            gfx_fill_rect(surface, (struct gfx_rect){U(7), V(2), 2 * unit,
+                                                     6 * unit},
+                          rgb);
+            break;
+        case GX_ICON_CHEVRON:
+            gfx_line(surface, U(6), V(3), U(11), V(8), thin, rgb);
+            gfx_line(surface, U(11), V(8), U(6), V(13), thin, rgb);
+            break;
+        case GX_ICON_CLOCK:
+            gfx_ring(surface, U(8), V(8), 6 * unit, unit, rgb, 0);
+            gfx_line(surface, U(8), V(8), U(8), V(4), thin, rgb);
+            gfx_line(surface, U(8), V(8), U(11), V(9), thin, rgb);
+            break;
+        case GX_ICON_LEAF:
+            gfx_disc(surface, U(8), V(8), 3 * unit, rgb);
+            gfx_ring(surface, U(8), V(8), 6 * unit, unit, rgb, 0);
+            break;
+        default:
+            break;
+    }
+#undef U
+#undef V
+}
+
+void gx_text_fit(struct gfx_surface *surface, int32_t x, int32_t y,
+                 int32_t width, const char *text, uint8_t scale,
+                 uint32_t rgb) {
+    int32_t full = gfx_text_width(text, scale);
+    if (full <= width) {
+        gfx_text(surface, x, y, text, scale, rgb);
+        return;
+    }
+    int32_t fits = width / (8 * (scale > 0 ? scale : 1));
+    if (fits <= 0) {
+        return;
+    }
+    char cut[96];
+    int32_t at = 0;
+    uint32_t length = length_of(text);
+    if ((uint32_t)fits < length) {
+        length = (uint32_t)fits;
+    }
+    for (uint32_t index = 0; index + 1 < length && at < 94; index++) {
+        cut[at++] = text[index];
+    }
+    cut[at++] = '.';
+    cut[at] = '\0';
+    gfx_text(surface, x, y, cut, scale, rgb);
+}
+
+void gx_card(struct gfx_surface *surface, struct gfx_rect r,
+             const struct gx_theme *theme) {
+    gx_shadow(surface, r, DS_RADIUS_CARD, 7, 84);
+    gx_round(surface, r, DS_RADIUS_CARD, theme->surface);
+    gx_round_outline(surface, r, DS_RADIUS_CARD, theme->border);
+}
+
+void gx_card_header(struct gfx_surface *surface, struct gfx_rect r,
+                    const char *title, const char *subtitle,
+                    const struct gx_theme *theme) {
+    gfx_text_tracked(surface, r.x + 18, r.y + 16, title, 1, 1, theme->text);
+    if (subtitle != NULL && subtitle[0] != '\0') {
+        int32_t width = gfx_text_width(subtitle, 1);
+        gfx_text(surface, r.x + r.w - width - 18, r.y + 16, subtitle, 1,
+                 theme->dim);
+    }
+    gfx_fill_rect(surface,
+                  (struct gfx_rect){r.x + 18, r.y + 34, r.w - 36, 1},
+                  theme->border);
+    gfx_fill_rect(surface, (struct gfx_rect){r.x + 18, r.y + 34, 34, 1},
+                  theme->accent);
+}
+
+void gx_status_dot(struct gfx_surface *surface, int32_t cx, int32_t cy,
+                   int32_t radius, uint32_t rgb) {
+    if (radius <= 0) {
+        return;
+    }
+    gfx_disc(surface, cx, cy, radius, rgb);
+}
+
 /* ---- widgets ------------------------------------------------------------ */
 
 bool gx_hit(struct gfx_rect r, int32_t x, int32_t y) {
@@ -441,8 +852,6 @@ bool gx_hit(struct gfx_rect r, int32_t x, int32_t y) {
 
 void gx_panel(struct gfx_surface *surface, struct gfx_rect r, uint32_t color) {
     gfx_fill_rect(surface, r, color);
-    gfx_fill_rect(surface, (struct gfx_rect){r.x, r.y + r.h - 1, r.w, 1},
-                  gfx_blend(color, 0xFFFFFFu, 28));
 }
 
 void gx_label(struct gfx_surface *surface, int32_t x, int32_t y,
@@ -459,42 +868,115 @@ void gx_label_right(struct gfx_surface *surface, struct gfx_rect r,
 
 void gx_heading(struct gfx_surface *surface, int32_t x, int32_t y,
                 const char *text, uint32_t color) {
-    gfx_text(surface, x, y, text, 2, color);
+    gfx_text_tracked(surface, x, y, text, 2, 1, color);
 }
 
 void gx_button(struct gfx_surface *surface, struct gfx_rect r,
                const char *label, bool hot, bool active,
                const struct gx_theme *theme) {
     uint32_t fill = active ? theme->accent : (hot ? theme->hot : theme->button);
-    gfx_round_rect(surface, r, 3, fill);
-    gfx_outline(surface, r, 1, theme->border);
+    gx_round(surface, r, DS_RADIUS_BUTTON, fill);
+    if (!active) {
+        gx_round_outline(surface, r, DS_RADIUS_BUTTON, theme->border);
+    }
     int32_t width = gfx_text_width(label, 1);
     gfx_text(surface, r.x + (r.w - width) / 2, r.y + (r.h - 8) / 2, label, 1,
              active ? 0xFFFFFFu : theme->text);
 }
 
+void gx_icon_button(struct gfx_surface *surface, struct gfx_rect r,
+                    enum gx_icon_kind kind, bool hot, bool active,
+                    const struct gx_theme *theme) {
+    if (active || hot) {
+        gx_round(surface, r, DS_RADIUS_BUTTON,
+                 active ? theme->accent : theme->hot);
+    }
+    int32_t size = r.h - 14;
+    if (size < 10) {
+        size = 10;
+    }
+    gx_icon(surface, r.x + (r.w - size) / 2, r.y + (r.h - size) / 2, size,
+            kind, active ? 0xFFFFFFu : theme->text);
+}
+
 void gx_row(struct gfx_surface *surface, struct gfx_rect r, const char *label,
             bool selected, bool hot, const struct gx_theme *theme) {
     if (selected) {
-        gfx_fill_rect(surface, r, gfx_blend(theme->accent, theme->back, 80));
+        gx_round(surface, r, 6, gfx_blend(theme->accent, theme->surface, 56));
     } else if (hot) {
-        gfx_fill_rect(surface, r, theme->hot);
+        gx_round(surface, r, 6, theme->hot);
     }
-    gfx_text(surface, r.x + 6, r.y + (r.h - 8) / 2, label, 1,
-             selected ? 0xFFFFFFu : theme->text);
+    gfx_text(surface, r.x + 10, r.y + (r.h - 8) / 2, label, 1,
+             selected ? theme->text : theme->text);
+}
+
+void gx_list_row(struct gfx_surface *surface, struct gfx_rect r,
+                 enum gx_icon_kind icon, const char *label, const char *tail,
+                 bool selected, bool hot, const struct gx_theme *theme) {
+    if (selected) {
+        gx_round(surface, r, 6, gfx_blend(theme->accent, theme->surface, 52));
+    } else if (hot) {
+        gx_round(surface, r, 6, theme->hot);
+    }
+    gx_icon(surface, r.x + 10, r.y + (r.h - 16) / 2, 16, icon,
+            selected ? theme->accent_bright : theme->dim);
+    gx_text_fit(surface, r.x + 34, r.y + (r.h - 8) / 2, r.w - 110, label, 1,
+                selected ? theme->text : theme->text);
+    if (tail != NULL && tail[0] != '\0') {
+        int32_t width = gfx_text_width(tail, 1);
+        gfx_text(surface, r.x + r.w - width - 12, r.y + (r.h - 8) / 2, tail, 1,
+                 theme->dim);
+    }
+}
+
+void gx_sidebar_item(struct gfx_surface *surface, struct gfx_rect r,
+                     enum gx_icon_kind icon, const char *label,
+                     bool selected, bool hot, const struct gx_theme *theme) {
+    if (selected) {
+        gx_round(surface, r, 7, gfx_blend(theme->accent, theme->surface, 60));
+        gfx_fill_rect(surface,
+                      (struct gfx_rect){r.x, r.y + 6, 2,
+                                        r.h - 12 > 0 ? r.h - 12 : 1},
+                      theme->accent);
+    } else if (hot) {
+        gx_round(surface, r, 7, theme->hot);
+    }
+    gx_icon(surface, r.x + 12, r.y + (r.h - 16) / 2, 16, icon,
+            selected ? theme->accent_bright : theme->dim);
+    gfx_text(surface, r.x + 38, r.y + (r.h - 8) / 2, label, 1,
+             selected ? theme->text : theme->dim);
 }
 
 void gx_checkbox(struct gfx_surface *surface, int32_t x, int32_t y,
                  bool checked, const char *label,
                  const struct gx_theme *theme) {
-    struct gfx_rect box = {x, y, 12, 12};
-    gfx_fill_rect(surface, box, theme->button);
-    gfx_outline(surface, box, 1, theme->border);
+    struct gfx_rect box = {x, y, 14, 14};
+    gx_round(surface, box, 4, checked ? theme->accent : theme->button);
+    gx_round_outline(surface, box, 4,
+                     checked ? theme->accent : theme->border);
     if (checked) {
-        gfx_fill_rect(surface, (struct gfx_rect){x + 3, y + 3, 6, 6},
+        gfx_fill_rect(surface, (struct gfx_rect){x + 5, y + 4, 2, 6},
+                      theme->accent);
+        gfx_fill_rect(surface, (struct gfx_rect){x + 4, y + 9, 4, 2},
+                      theme->accent);
+        gfx_fill_rect(surface, (struct gfx_rect){x + 8, y + 5, 3, 2},
                       theme->accent);
     }
-    gfx_text(surface, x + 18, y + 2, label, 1, theme->text);
+    gfx_text(surface, x + 22, y + 3, label, 1, theme->text);
+}
+
+void gx_toggle(struct gfx_surface *surface, struct gfx_rect r, bool on,
+               const char *label, const struct gx_theme *theme) {
+    struct gfx_rect track = {r.x, r.y, 38, 18};
+    gx_round(surface, track, 9, on ? theme->accent : theme->button);
+    if (!on) {
+        gx_round_outline(surface, track, 9, theme->border);
+    }
+    gfx_disc(surface, on ? track.x + 29 : track.x + 9, track.y + 9, 6,
+             0xFFFFFFu);
+    if (label != NULL && label[0] != '\0') {
+        gfx_text(surface, r.x + 48, r.y + 5, label, 1, theme->text);
+    }
 }
 
 void gx_progress(struct gfx_surface *surface, struct gfx_rect r,
@@ -502,50 +984,251 @@ void gx_progress(struct gfx_surface *surface, struct gfx_rect r,
     if (permille > 1000) {
         permille = 1000;
     }
-    gfx_fill_rect(surface, r, theme->button);
-    gfx_outline(surface, r, 1, theme->border);
+    gx_round(surface, r, r.h / 2, theme->button);
     int32_t filled = (r.w - 2) * (int32_t)permille / 1000;
-    if (filled > 0) {
-        gfx_fill_rect(surface,
-                       (struct gfx_rect){r.x + 1, r.y + 1, filled, r.h - 2},
-                       theme->accent);
+    if (filled >= 6) {
+        gx_round(surface, (struct gfx_rect){r.x + 1, r.y + 1, filled, r.h - 2},
+                 (r.h - 2) / 2, theme->accent);
     }
 }
 
 void gx_scrollbar(struct gfx_surface *surface, struct gfx_rect r,
                   uint32_t position, uint32_t visible, uint32_t total,
                   const struct gx_theme *theme) {
-    gfx_fill_rect(surface, r, theme->button);
+    gx_round(surface, r, r.w / 2, theme->button);
     if (total == 0 || visible >= total || r.h <= 0) {
         return;
     }
     uint32_t thumb = (uint32_t)r.h * visible / total;
-    if (thumb < 8) {
-        thumb = 8;
+    if (thumb < 10) {
+        thumb = 10;
     }
     int32_t slack = r.h - (int32_t)thumb;
     int32_t offset = slack * (int32_t)position / (int32_t)(total - visible);
-    gfx_fill_rect(surface,
-                   (struct gfx_rect){r.x + 2, r.y + offset, r.w - 4,
-                                     (int32_t)thumb},
-                   theme->accent);
+    gx_round(surface,
+             (struct gfx_rect){r.x, r.y + offset, r.w, (int32_t)thumb},
+             r.w / 2, theme->accent);
 }
 
 void gx_tab(struct gfx_surface *surface, struct gfx_rect r, const char *label,
             bool active, const struct gx_theme *theme) {
-    uint32_t fill = active ? theme->header : theme->panel;
-    gfx_fill_rect(surface, r, fill);
     if (active) {
+        gx_round(surface, r, 6, theme->surface);
         gfx_fill_rect(surface,
-                       (struct gfx_rect){r.x, r.y + r.h - 2, r.w, 2},
-                       theme->accent);
+                      (struct gfx_rect){r.x + 10, r.y + r.h - 2,
+                                        r.w - 20 > 0 ? r.w - 20 : 1, 2},
+                      theme->accent);
     }
     int32_t width = gfx_text_width(label, 1);
-    gfx_text(surface, r.x + (r.w - width) / 2, r.y + (r.h - 8) / 2, label, 1,
-             active ? theme->text : theme->dim);
+    gfx_text(surface, r.x + (r.w - width) / 2, r.y + (r.h - 8) / 2 - 1, label,
+             1, active ? theme->text : theme->dim);
+}
+
+void gx_tab_icon(struct gfx_surface *surface, struct gfx_rect r,
+                 enum gx_icon_kind icon, const char *label, bool active,
+                 const struct gx_theme *theme) {
+    gx_sidebar_item(surface, r, icon, label, active, false, theme);
 }
 
 void gx_separator(struct gfx_surface *surface, int32_t x, int32_t y,
                   int32_t width, const struct gx_theme *theme) {
     gfx_fill_rect(surface, (struct gfx_rect){x, y, width, 1}, theme->border);
+}
+
+void gx_search_field(struct gfx_surface *surface, struct gfx_rect r,
+                     const char *text, bool active,
+                     const struct gx_theme *theme) {
+    gx_round(surface, r, 8, theme->button);
+    gx_round_outline(surface, r, 8, active ? theme->accent : theme->border);
+    gx_icon(surface, r.x + 10, r.y + (r.h - 14) / 2, 14, GX_ICON_SEARCH,
+            active ? theme->accent : theme->dim);
+    int32_t room = r.w - 34 - 12;
+    if (text != NULL && text[0] != '\0') {
+        gx_text_fit(surface, r.x + 32, r.y + (r.h - 8) / 2, room, text, 1,
+                    theme->text);
+        int32_t width = gfx_text_width(text, 1);
+        if (active && width < room) {
+            gfx_fill_rect(surface,
+                          (struct gfx_rect){r.x + 32 + width + 1,
+                                            r.y + (r.h - 10) / 2, 1, 10},
+                          theme->accent);
+        }
+    } else {
+        gfx_text(surface, r.x + 32, r.y + (r.h - 8) / 2, "Search applications",
+                 1, theme->dim);
+    }
+}
+
+void gx_breadcrumb(struct gfx_surface *surface, struct gfx_rect r,
+                   const char *path, const struct gx_theme *theme) {
+    int32_t x = r.x;
+    int32_t room = r.w;
+    const char *start = path;
+    if (path[0] == '/') {
+        gfx_text(surface, x, r.y + (r.h - 8) / 2, "/", 1, theme->dim);
+        x += 8;
+        room -= 8;
+        start = path + 1;
+    }
+    while (*start != '\0' && room > 12) {
+        const char *end = start;
+        while (*end != '\0' && *end != '/') {
+            end++;
+        }
+        char part[32];
+        int32_t at = 0;
+        for (const char *ch = start; ch < end && at < 30; ch++) {
+            part[at++] = *ch;
+        }
+        part[at] = '\0';
+        int32_t width = gfx_text_width(part, 1);
+        if (width > room - 12) {
+            gfx_text(surface, x, r.y + (r.h - 8) / 2, "...", 1, theme->dim);
+            break;
+        }
+        gfx_text(surface, x, r.y + (r.h - 8) / 2, part, 1, theme->text);
+        x += width + 4;
+        if (*end == '/') {
+            gfx_text(surface, x + 2, r.y + (r.h - 8) / 2, "/", 1, theme->dim);
+            x += 8;
+        }
+        room = r.x + r.w - x;
+        start = *end == '/' ? end + 1 : end;
+    }
+}
+
+void gx_tooltip(struct gfx_surface *surface, int32_t x, int32_t y,
+                const char *text, const struct gx_theme *theme) {
+    int32_t width = gfx_text_width(text, 1) + 20;
+    struct gfx_rect r = {x - width / 2, y - 26, width, 20};
+    if (r.x < 4) {
+        r.x = 4;
+    }
+    if (r.x + r.w > surface->width - 4) {
+        r.x = surface->width - r.w - 4;
+    }
+    if (r.y < 4) {
+        r.y = y + 8;
+    }
+    gx_round(surface, r, 6, theme->floating);
+    gx_round_outline(surface, r, 6, theme->border);
+    int32_t text_width = gfx_text_width(text, 1);
+    gfx_text(surface, r.x + (r.w - text_width) / 2, r.y + 6, text, 1,
+             theme->text);
+}
+
+void gx_scrim(struct gfx_surface *surface, const struct gx_theme *theme) {
+    gfx_fill_rect_alpha(surface,
+                        (struct gfx_rect){0, 0, surface->width,
+                                          surface->height},
+                        theme->scrim, 140);
+}
+
+void gx_dialog(struct gfx_surface *surface, struct gfx_rect r, const char *title,
+               const char *line1, const char *line2,
+               const struct gx_theme *theme) {
+    gx_shadow(surface, r, 12, 10, 120);
+    gx_round(surface, r, 12, theme->surface);
+    gx_round_outline(surface, r, 12, theme->border);
+    gfx_text_tracked(surface, r.x + 22, r.y + 20, title, 1, 1, theme->text);
+    gfx_fill_rect(surface,
+                  (struct gfx_rect){r.x + 22, r.y + 38, r.w - 44, 1},
+                  theme->border);
+    if (line1 != NULL) {
+        gx_text_fit(surface, r.x + 22, r.y + 52, r.w - 44, line1, 1,
+                     theme->dim);
+    }
+    if (line2 != NULL) {
+        gx_text_fit(surface, r.x + 22, r.y + 68, r.w - 44, line2, 1,
+                     theme->dim);
+    }
+}
+
+void gx_dialog_button(struct gfx_surface *surface, struct gfx_rect r,
+                      const char *label, bool primary, bool hot,
+                      const struct gx_theme *theme) {
+    uint32_t fill = primary ? theme->accent
+                            : (hot ? theme->hot : theme->button);
+    gx_round(surface, r, DS_RADIUS_BUTTON, fill);
+    if (!primary) {
+        gx_round_outline(surface, r, DS_RADIUS_BUTTON, theme->border);
+    }
+    int32_t width = gfx_text_width(label, 1);
+    gfx_text(surface, r.x + (r.w - width) / 2, r.y + (r.h - 8) / 2, label, 1,
+             primary ? 0xFFFFFFu : theme->text);
+}
+
+void gx_stat_card(struct gfx_surface *surface, struct gfx_rect r,
+                  const char *label, const char *value, uint32_t accent,
+                  uint32_t permille, const struct gx_theme *theme) {
+    gx_card(surface, r, theme);
+    gfx_fill_rect(surface, (struct gfx_rect){r.x + 18, r.y + 18, 3, 14},
+                  accent);
+    gfx_text_tracked(surface, r.x + 30, r.y + 18, label, 1, 0, theme->dim);
+    gfx_text(surface, r.x + 18, r.y + 40, value, 2, theme->text);
+    if (permille <= 1000) {
+        struct gfx_rect bar = {r.x + 18, r.y + r.h - 26, r.w - 36, 6};
+        gx_progress(surface, bar, permille, theme);
+    }
+}
+
+void gx_sparkline(struct gfx_surface *surface, struct gfx_rect r,
+                  const uint32_t *values, uint32_t count, uint32_t maximum,
+                  uint32_t accent, const struct gx_theme *theme) {
+    if (count < 2 || r.w < 8 || r.h < 8) {
+        return;
+    }
+    if (maximum == 0) {
+        maximum = 1;
+    }
+    /* A hairline baseline, then the samples joined by one pixel lines:
+     * the plot is the real history the application collected. */
+    gfx_fill_rect(surface, (struct gfx_rect){r.x, r.y + r.h - 1, r.w, 1},
+                  theme->border);
+    int32_t previous_x = r.x;
+    int32_t previous_y = r.y + r.h - 1 -
+                         (int32_t)((uint64_t)values[0] * (uint64_t)(r.h - 4) /
+                                   (uint64_t)maximum);
+    for (uint32_t index = 1; index < count; index++) {
+        int32_t x = r.x + (int32_t)((uint64_t)index * (uint64_t)(r.w - 1) /
+                                    (uint64_t)(count - 1));
+        uint32_t value = values[index] > maximum ? maximum : values[index];
+        int32_t y = r.y + r.h - 1 -
+                    (int32_t)((uint64_t)value * (uint64_t)(r.h - 4) /
+                              (uint64_t)maximum);
+        if (previous_y < y) {
+            int32_t swap = previous_y;
+            previous_y = y;
+            y = swap;
+        }
+        gfx_line(surface, previous_x, previous_y, x, y, 1, accent);
+        gfx_line(surface, previous_x, y, x, previous_y, 1, accent);
+        previous_x = x;
+    }
+}
+
+void gx_notification(struct gfx_surface *surface, struct gfx_rect r,
+                     enum gx_icon_kind icon, const char *title,
+                     const char *body, const struct gx_theme *theme) {
+    gx_shadow(surface, r, DS_RADIUS_CARD, 8, 100);
+    gx_round(surface, r, DS_RADIUS_CARD, theme->floating);
+    gx_round_outline(surface, r, DS_RADIUS_CARD, theme->border);
+    gfx_fill_rect(surface, (struct gfx_rect){r.x + 1, r.y + 10, 3, r.h - 20},
+                  theme->accent);
+    gx_icon(surface, r.x + 18, r.y + (r.h - 20) / 2, 20, icon, theme->cyan);
+    gx_text_fit(surface, r.x + 48, r.y + 16, r.w - 62, title, 1, theme->text);
+    gx_text_fit(surface, r.x + 48, r.y + 34, r.w - 62, body, 1, theme->dim);
+}
+
+void gx_wallpaper_under(struct gx_window *window, int32_t screen_w,
+                        int32_t screen_h) {
+    if (window == NULL || !window->used) {
+        return;
+    }
+    /* The surface is filled with the wallpaper that lives at the window's
+     * own screen position, as the server reported it in CREATED: a
+     * floating panel's corners then show the pixels the server painted
+     * behind it. */
+    wallpaper_sample(&window->surface, window->x, window->y, screen_w,
+                     screen_h);
 }
