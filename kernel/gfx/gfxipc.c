@@ -633,6 +633,51 @@ static void detach_all(struct process *process) {
     }
 }
 
+/* A process unmapped a range itself. The pages are already gone, so only the
+ * attach record and the object's reference are left: without dropping them a
+ * long-lived client (the desktop shell, which opens a card per notification)
+ * would leak one of its GFX_ATTACH_MAX slots for every window it closes. */
+void gfxipc_shm_release(struct process *process, uint64_t address,
+                        uint64_t length) {
+    if (process == NULL || address == 0 || length == 0) {
+        return;
+    }
+    /* Callers unmap the byte count they asked for, which is not page
+     * rounded: round up so a whole shared mapping is recognised as covered. */
+    uint64_t rounded = (length + VMM_PAGE_SIZE - 1) & ~(uint64_t)(VMM_PAGE_SIZE - 1);
+    uint64_t end = address + rounded;
+    if (end < address) {
+        return;
+    }
+    uint64_t flags = irq_save_disable();
+    uint32_t index = process_pid(process) % PROCESS_MAX;
+    for (uint32_t i = 0; i < GFX_ATTACH_MAX; i++) {
+        struct gfx_attach *entry = &attaches[index][i];
+        if (!entry->used) {
+            continue;
+        }
+        uint64_t entry_end =
+            entry->address + (uint64_t)entry->pages * VMM_PAGE_SIZE;
+        if (entry->address < address || entry_end > end) {
+            continue;
+        }
+        struct gfx_shm *object = shm_find(entry->shm_id);
+        entry->used = false;
+        entry->shm_id = 0;
+        entry->address = 0;
+        entry->pages = 0;
+        if (object != NULL) {
+            if (object->attaches != 0) {
+                object->attaches--;
+            }
+            if (object->attaches == 0) {
+                shm_free(object);
+            }
+        }
+    }
+    irq_restore(flags);
+}
+
 void gfxipc_process_exit(struct process *process) {
     if (process == NULL) {
         return;

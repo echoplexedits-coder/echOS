@@ -781,7 +781,9 @@ static int64_t sys_mmap(struct process *process, uint64_t address,
 
 static int64_t sys_munmap(struct process *process, uint64_t address,
                           uint64_t length) {
-    return process_unmap(process, address, length);
+    int64_t result = process_unmap(process, address, length);
+    gfxipc_shm_release(process, address, length);
+    return result;
 }
 
 static int64_t sys_mprotect(struct process *process, uint64_t address,

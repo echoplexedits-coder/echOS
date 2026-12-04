@@ -73,6 +73,11 @@ int64_t gfxipc_shm_attach(struct process *process, uint32_t id,
 /* Free a kernel object that has no attachments (self-test and cleanup). */
 int64_t gfxipc_shm_destroy(uint32_t id);
 
+/* Drop the attach bookkeeping for a shared range the process unmapped
+ * itself, releasing the object once its last attachment is gone. */
+void gfxipc_shm_release(struct process *process, uint64_t address,
+                        uint64_t length);
+
 /* ---- messages ----------------------------------------------------------- */
 
 /* Copy `length` bytes into the queue of live process `pid`; the receiving side
