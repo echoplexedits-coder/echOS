@@ -103,6 +103,8 @@ static struct gfx_rect damages[DAMAGE_MAX];
 static uint32_t damage_count;
 static uint64_t frames;
 static uint64_t painted_pixels;
+static uint32_t last_region_count;
+static uint64_t worst_frame_pixels;
 
 #define MOD_CTRL  0x04u
 #define MOD_ALT   0x08u
@@ -564,39 +566,109 @@ static void cursor_erase(void) {
     cursor_saved = false;
 }
 
+/* Merge overlapping damage rectangles into a compact list so that the
+ * compositor repaints each disjoint region on its own instead of the whole
+ * bounding box between two small damages. Returns the number of regions. */
+static uint32_t merge_damages(struct gfx_rect *out) {
+    uint32_t n = damage_count;
+    if (n == 0) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        out[i] = damages[i];
+    }
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (uint32_t i = 0; i < n; i++) {
+            if (out[i].w <= 0 || out[i].h <= 0) {
+                continue;
+            }
+            for (uint32_t j = i + 1; j < n; j++) {
+                if (out[j].w <= 0 || out[j].h <= 0) {
+                    continue;
+                }
+                if (!gfx_rect_overlap(out[i], out[j])) {
+                    continue;
+                }
+                int32_t x0 = out[i].x < out[j].x ? out[i].x : out[j].x;
+                int32_t y0 = out[i].y < out[j].y ? out[i].y : out[j].y;
+                int32_t x1 = (out[i].x + out[i].w) > (out[j].x + out[j].w)
+                                 ? (out[i].x + out[i].w)
+                                 : (out[j].x + out[j].w);
+                int32_t y1 = (out[i].y + out[i].h) > (out[j].y + out[j].h)
+                                 ? (out[i].y + out[i].h)
+                                 : (out[j].y + out[j].h);
+                out[i].x = x0;
+                out[i].y = y0;
+                out[i].w = x1 - x0;
+                out[i].h = y1 - y0;
+                out[j].w = 0;
+                out[j].h = 0;
+                changed = true;
+            }
+        }
+    }
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (out[i].w > 0 && out[i].h > 0) {
+            out[m++] = out[i];
+        }
+    }
+    /* If merging left too many regions, fall back to a single bounding box. */
+    if (m > 8) {
+        struct gfx_rect box = out[0];
+        for (uint32_t i = 1; i < m; i++) {
+            int32_t x0 = box.x < out[i].x ? box.x : out[i].x;
+            int32_t y0 = box.y < out[i].y ? box.y : out[i].y;
+            int32_t x1 = (box.x + box.w) > (out[i].x + out[i].w)
+                             ? (box.x + box.w)
+                             : (out[i].x + out[i].w);
+            int32_t y1 = (box.y + box.h) > (out[i].y + out[i].h)
+                             ? (box.y + box.h)
+                             : (out[i].y + out[i].h);
+            box.x = x0;
+            box.y = y0;
+            box.w = x1 - x0;
+            box.h = y1 - y0;
+        }
+        out[0] = box;
+        m = 1;
+    }
+    return m;
+}
+
 static void render(void) {
     if (damage_count == 0) {
         return;
     }
     cursor_erase();
-    struct gfx_rect union_rect = damages[0];
-    for (uint32_t index = 1; index < damage_count; index++) {
-        struct gfx_rect r = damages[index];
-        int32_t right = r.x + r.w;
-        int32_t bottom = r.y + r.h;
-        if (r.x < union_rect.x) {
-            union_rect.w += union_rect.x - r.x;
-            union_rect.x = r.x;
-        }
-        if (r.y < union_rect.y) {
-            union_rect.h += union_rect.y - r.y;
-            union_rect.y = r.y;
-        }
-        if (right > union_rect.x + union_rect.w) {
-            union_rect.w = right - union_rect.x;
-        }
-        if (bottom > union_rect.y + union_rect.h) {
-            union_rect.h = bottom - union_rect.y;
-        }
+    struct gfx_rect merged[DAMAGE_MAX];
+    uint32_t merged_count = merge_damages(merged);
+    if (merged_count == 0) {
+        merged_count = 1;
+        merged[0] = (struct gfx_rect){0, 0, screen.width, screen.height};
     }
-    painted_pixels += (uint64_t)union_rect.w * (uint64_t)union_rect.h;
-    paint_rect(union_rect);
+    uint64_t frame_pixels = 0;
+    for (uint32_t index = 0; index < merged_count; index++) {
+        if (merged[index].w <= 0 || merged[index].h <= 0) {
+            continue;
+        }
+        frame_pixels += (uint64_t)merged[index].w * (uint64_t)merged[index].h;
+        paint_rect(merged[index]);
+    }
+    painted_pixels += frame_pixels;
+    last_region_count = merged_count;
+    if (frame_pixels > worst_frame_pixels) {
+        worst_frame_pixels = frame_pixels;
+    }
     damage_count = 0;
     frames++;
     cursor_draw();
     if ((frames % STATS_FRAMES) == 0) {
-        printf("GfxServer  : %llu frames, average damage %llu px, %u windows\n",
-               frames, painted_pixels / frames, order_count);
+        printf("GfxServer  : %llu frames, average damage %llu px, worst %llu px, %u regions, %u windows\n",
+               frames, painted_pixels / frames, worst_frame_pixels,
+               last_region_count, order_count);
     }
 }
 

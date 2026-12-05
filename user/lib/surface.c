@@ -19,25 +19,6 @@
 #include <echos/gfx.h>
 #include <echos/font8x8_basic.h>
 
-static bool inside(const struct gfx_surface *surface, int32_t x, int32_t y) {
-    if (x < 0 || y < 0 || x >= surface->width || y >= surface->height) {
-        return false;
-    }
-    if (surface->clipped && !gfx_rect_contains(surface->clip, x, y)) {
-        return false;
-    }
-    return true;
-}
-
-static void store(struct gfx_surface *surface, int32_t x, int32_t y,
-                  uint32_t rgb) {
-    if (!inside(surface, x, y)) {
-        return;
-    }
-    surface->pixels[(uint64_t)y * (uint64_t)surface->stride + (uint64_t)x] =
-        rgb;
-}
-
 void gfx_wrap(struct gfx_surface *surface, void *pixels, int32_t width,
               int32_t height, int32_t stride) {
     surface->pixels = pixels;
@@ -358,22 +339,55 @@ void gfx_blit_region(struct gfx_surface *dst, int32_t dx, int32_t dy,
                      const struct gfx_surface *src, int32_t sx, int32_t sy,
                      int32_t w, int32_t h) {
     if (dst == NULL || src == NULL || dst->pixels == NULL ||
-        src->pixels == NULL) {
+        src->pixels == NULL || w <= 0 || h <= 0) {
         return;
+    }
+    int32_t dst_x0 = 0, dst_y0 = 0;
+    int32_t dst_x1 = dst->width, dst_y1 = dst->height;
+    if (dst->clipped) {
+        dst_x0 = dst->clip.x;
+        dst_y0 = dst->clip.y;
+        dst_x1 = dst->clip.x + dst->clip.w;
+        dst_y1 = dst->clip.y + dst->clip.h;
+        if (dst_x0 < 0) dst_x0 = 0;
+        if (dst_y0 < 0) dst_y0 = 0;
+        if (dst_x1 > dst->width) dst_x1 = dst->width;
+        if (dst_y1 > dst->height) dst_y1 = dst->height;
     }
     for (int32_t y = 0; y < h; y++) {
         int32_t source_y = sy + y;
+        int32_t dest_y = dy + y;
         if (source_y < 0 || source_y >= src->height) {
             continue;
         }
-        for (int32_t x = 0; x < w; x++) {
-            int32_t source_x = sx + x;
-            if (source_x < 0 || source_x >= src->width) {
-                continue;
-            }
-            store(dst, dx + x, dy + y,
-                  src->pixels[(uint64_t)source_y * (uint64_t)src->stride +
-                              (uint64_t)source_x] & 0xFFFFFFu);
+        if (dest_y < dst_y0 || dest_y >= dst_y1) {
+            continue;
+        }
+        int32_t x_start = 0;
+        if (sx + x_start < 0) {
+            x_start = -sx;
+        }
+        if (dx + x_start < dst_x0) {
+            x_start = dst_x0 - dx;
+        }
+        int32_t x_end = w;
+        if (sx + x_end > src->width) {
+            x_end = src->width - sx;
+        }
+        if (dx + x_end > dst_x1) {
+            x_end = dst_x1 - dx;
+        }
+        if (x_end <= x_start) {
+            continue;
+        }
+        const uint32_t *src_row = src->pixels +
+                                  (uint64_t)source_y * (uint64_t)src->stride +
+                                  (uint64_t)(sx + x_start);
+        uint32_t *dst_row = dst->pixels +
+                            (uint64_t)dest_y * (uint64_t)dst->stride +
+                            (uint64_t)(dx + x_start);
+        for (int32_t i = 0; i < x_end - x_start; i++) {
+            dst_row[i] = src_row[i] & 0xFFFFFFu;
         }
     }
 }
@@ -389,68 +403,167 @@ void gfx_blit(struct gfx_surface *dst, int32_t x, int32_t y,
 void gfx_blit_alpha(struct gfx_surface *dst, int32_t x, int32_t y,
                     const struct gfx_surface *src, uint8_t alpha) {
     if (dst == NULL || src == NULL || dst->pixels == NULL ||
-        src->pixels == NULL || alpha == 0) {
+        src->pixels == NULL || alpha == 0 || src->width <= 0 ||
+        src->height <= 0) {
         return;
     }
+    int32_t dst_x0 = 0, dst_y0 = 0;
+    int32_t dst_x1 = dst->width, dst_y1 = dst->height;
+    if (dst->clipped) {
+        dst_x0 = dst->clip.x;
+        dst_y0 = dst->clip.y;
+        dst_x1 = dst->clip.x + dst->clip.w;
+        dst_y1 = dst->clip.y + dst->clip.h;
+        if (dst_x0 < 0) dst_x0 = 0;
+        if (dst_y0 < 0) dst_y0 = 0;
+        if (dst_x1 > dst->width) dst_x1 = dst->width;
+        if (dst_y1 > dst->height) dst_y1 = dst->height;
+    }
+    uint8_t a = alpha;
     for (int32_t sy = 0; sy < src->height; sy++) {
-        for (int32_t sx = 0; sx < src->width; sx++) {
-            uint32_t source =
-                src->pixels[(uint64_t)sy * (uint64_t)src->stride +
-                            (uint64_t)sx];
-            int32_t px = x + sx;
-            int32_t py = y + sy;
-            if (!inside(dst, px, py)) {
-                continue;
+        int32_t py = y + sy;
+        if (py < dst_y0 || py >= dst_y1) {
+            continue;
+        }
+        int32_t x_start = 0;
+        if (x + x_start < dst_x0) {
+            x_start = dst_x0 - x;
+        }
+        int32_t x_end = src->width;
+        if (x + x_end > dst_x1) {
+            x_end = dst_x1 - x;
+        }
+        if (x_end <= x_start) {
+            continue;
+        }
+        const uint32_t *src_row = src->pixels +
+                                  (uint64_t)sy * (uint64_t)src->stride;
+        uint32_t *dst_row = dst->pixels +
+                            (uint64_t)py * (uint64_t)dst->stride;
+        for (int32_t i = x_start; i < x_end; i++) {
+            int32_t px = x + i;
+            uint32_t source = src_row[i] & 0xFFFFFFu;
+            uint32_t dstpix = dst_row[px];
+            /* inline blend */
+            if (a == 0) {
+                /* nothing */
+            } else if (a >= 255) {
+                dst_row[px] = source;
+            } else {
+                uint32_t out = 0;
+                for (int shift = 16; shift >= 0; shift -= 8) {
+                    uint32_t s = (source >> shift) & 0xFFu;
+                    uint32_t d = (dstpix >> shift) & 0xFFu;
+                    uint32_t v = (s * a + d * (255u - a) + 127u) / 255u;
+                    out |= v << shift;
+                }
+                dst_row[px] = out & 0xFFFFFFu;
             }
-            uint32_t index =
-                (uint32_t)py * (uint32_t)dst->stride + (uint32_t)px;
-            dst->pixels[index] = gfx_blend(dst->pixels[index], source, alpha);
         }
     }
 }
 
 void gfx_text_bg(struct gfx_surface *surface, int32_t x, int32_t y,
                  const char *text, uint8_t scale, uint32_t fg, uint32_t bg) {
-    if (text == NULL || scale == 0) {
+    if (text == NULL || scale == 0 || surface == NULL ||
+        surface->pixels == NULL) {
         return;
     }
-    int32_t cursor = x;
+    int32_t cx = x;
+    int32_t bounds_x0 = 0, bounds_y0 = 0;
+    int32_t bounds_x1 = surface->width, bounds_y1 = surface->height;
+    if (surface->clipped) {
+        bounds_x0 = surface->clip.x;
+        bounds_y0 = surface->clip.y;
+        bounds_x1 = surface->clip.x + surface->clip.w;
+        bounds_y1 = surface->clip.y + surface->clip.h;
+        if (bounds_x0 < 0) bounds_x0 = 0;
+        if (bounds_y0 < 0) bounds_y0 = 0;
+        if (bounds_x1 > surface->width) bounds_x1 = surface->width;
+        if (bounds_y1 > surface->height) bounds_y1 = surface->height;
+    }
     for (const char *ch = text; *ch != '\0'; ch++) {
         const unsigned char *glyph = font8x8_basic[(unsigned char)*ch & 0x7F];
-        for (int32_t row = 0; row < 8; row++) {
-            for (int32_t column = 0; column < 8; column++) {
-                bool set = (glyph[row] >> column) & 1;
-                gfx_fill_rect(surface,
-                               (struct gfx_rect){cursor + column * scale,
-                                                 y + row * scale, scale,
-                                                 scale},
-                               set ? fg : bg);
+        int32_t gx0 = cx;
+        int32_t gy0 = y;
+        int32_t gx1 = cx + 8 * scale;
+        int32_t gy1 = y + 8 * scale;
+        int32_t ix0 = gx0 > bounds_x0 ? gx0 : bounds_x0;
+        int32_t iy0 = gy0 > bounds_y0 ? gy0 : bounds_y0;
+        int32_t ix1 = gx1 < bounds_x1 ? gx1 : bounds_x1;
+        int32_t iy1 = gy1 < bounds_y1 ? gy1 : bounds_y1;
+        if (ix1 > ix0 && iy1 > iy0) {
+            for (int32_t py = iy0; py < iy1; py++) {
+                int32_t grow = (py - y) / scale;
+                if (grow < 0 || grow > 7) {
+                    continue;
+                }
+                uint8_t rowbits = glyph[grow];
+                uint32_t *row = surface->pixels +
+                                (uint64_t)py * (uint64_t)surface->stride;
+                for (int32_t px = ix0; px < ix1; px++) {
+                    int32_t gcol = (px - cx) / scale;
+                    if (gcol < 0 || gcol > 7) {
+                        continue;
+                    }
+                    row[px] = (rowbits >> gcol) & 1 ? fg : bg;
+                }
             }
         }
-        cursor += 8 * scale;
+        cx += 8 * scale;
     }
 }
 
 void gfx_text(struct gfx_surface *surface, int32_t x, int32_t y,
               const char *text, uint8_t scale, uint32_t fg) {
-    if (text == NULL || scale == 0) {
+    if (text == NULL || scale == 0 || surface == NULL ||
+        surface->pixels == NULL) {
         return;
     }
-    int32_t cursor = x;
+    int32_t cx = x;
+    int32_t bounds_x0 = 0, bounds_y0 = 0;
+    int32_t bounds_x1 = surface->width, bounds_y1 = surface->height;
+    if (surface->clipped) {
+        bounds_x0 = surface->clip.x;
+        bounds_y0 = surface->clip.y;
+        bounds_x1 = surface->clip.x + surface->clip.w;
+        bounds_y1 = surface->clip.y + surface->clip.h;
+        if (bounds_x0 < 0) bounds_x0 = 0;
+        if (bounds_y0 < 0) bounds_y0 = 0;
+        if (bounds_x1 > surface->width) bounds_x1 = surface->width;
+        if (bounds_y1 > surface->height) bounds_y1 = surface->height;
+    }
     for (const char *ch = text; *ch != '\0'; ch++) {
         const unsigned char *glyph = font8x8_basic[(unsigned char)*ch & 0x7F];
-        for (int32_t row = 0; row < 8; row++) {
-            for (int32_t column = 0; column < 8; column++) {
-                if ((glyph[row] >> column) & 1) {
-                    gfx_fill_rect(surface,
-                                   (struct gfx_rect){
-                                       cursor + column * scale,
-                                       y + row * scale, scale, scale},
-                                   fg);
+        int32_t gx0 = cx;
+        int32_t gy0 = y;
+        int32_t gx1 = cx + 8 * scale;
+        int32_t gy1 = y + 8 * scale;
+        int32_t ix0 = gx0 > bounds_x0 ? gx0 : bounds_x0;
+        int32_t iy0 = gy0 > bounds_y0 ? gy0 : bounds_y0;
+        int32_t ix1 = gx1 < bounds_x1 ? gx1 : bounds_x1;
+        int32_t iy1 = gy1 < bounds_y1 ? gy1 : bounds_y1;
+        if (ix1 > ix0 && iy1 > iy0) {
+            for (int32_t py = iy0; py < iy1; py++) {
+                int32_t grow = (py - y) / scale;
+                if (grow < 0 || grow > 7) {
+                    continue;
+                }
+                uint8_t rowbits = glyph[grow];
+                uint32_t *row = surface->pixels +
+                                (uint64_t)py * (uint64_t)surface->stride;
+                for (int32_t px = ix0; px < ix1; px++) {
+                    int32_t gcol = (px - cx) / scale;
+                    if (gcol < 0 || gcol > 7) {
+                        continue;
+                    }
+                    if ((rowbits >> gcol) & 1) {
+                        row[px] = fg;
+                    }
                 }
             }
         }
-        cursor += 8 * scale;
+        cx += 8 * scale;
     }
 }
 
@@ -467,24 +580,54 @@ int32_t gfx_text_width(const char *text, uint8_t scale) {
 void gfx_text_tracked(struct gfx_surface *surface, int32_t x, int32_t y,
                       const char *text, uint8_t scale, int32_t tracking,
                       uint32_t fg) {
-    if (text == NULL || scale == 0) {
+    if (text == NULL || scale == 0 || surface == NULL ||
+        surface->pixels == NULL) {
         return;
     }
-    int32_t cursor = x;
+    int32_t cx = x;
+    int32_t bounds_x0 = 0, bounds_y0 = 0;
+    int32_t bounds_x1 = surface->width, bounds_y1 = surface->height;
+    if (surface->clipped) {
+        bounds_x0 = surface->clip.x;
+        bounds_y0 = surface->clip.y;
+        bounds_x1 = surface->clip.x + surface->clip.w;
+        bounds_y1 = surface->clip.y + surface->clip.h;
+        if (bounds_x0 < 0) bounds_x0 = 0;
+        if (bounds_y0 < 0) bounds_y0 = 0;
+        if (bounds_x1 > surface->width) bounds_x1 = surface->width;
+        if (bounds_y1 > surface->height) bounds_y1 = surface->height;
+    }
     for (const char *ch = text; *ch != '\0'; ch++) {
         const unsigned char *glyph = font8x8_basic[(unsigned char)*ch & 0x7F];
-        for (int32_t row = 0; row < 8; row++) {
-            for (int32_t column = 0; column < 8; column++) {
-                if ((glyph[row] >> column) & 1) {
-                    gfx_fill_rect(surface,
-                                   (struct gfx_rect){
-                                       cursor + column * scale,
-                                       y + row * scale, scale, scale},
-                                   fg);
+        int32_t gx0 = cx;
+        int32_t gy0 = y;
+        int32_t gx1 = cx + 8 * scale;
+        int32_t gy1 = y + 8 * scale;
+        int32_t ix0 = gx0 > bounds_x0 ? gx0 : bounds_x0;
+        int32_t iy0 = gy0 > bounds_y0 ? gy0 : bounds_y0;
+        int32_t ix1 = gx1 < bounds_x1 ? gx1 : bounds_x1;
+        int32_t iy1 = gy1 < bounds_y1 ? gy1 : bounds_y1;
+        if (ix1 > ix0 && iy1 > iy0) {
+            for (int32_t py = iy0; py < iy1; py++) {
+                int32_t grow = (py - y) / scale;
+                if (grow < 0 || grow > 7) {
+                    continue;
+                }
+                uint8_t rowbits = glyph[grow];
+                uint32_t *row = surface->pixels +
+                                (uint64_t)py * (uint64_t)surface->stride;
+                for (int32_t px = ix0; px < ix1; px++) {
+                    int32_t gcol = (px - cx) / scale;
+                    if (gcol < 0 || gcol > 7) {
+                        continue;
+                    }
+                    if ((rowbits >> gcol) & 1) {
+                        row[px] = fg;
+                    }
                 }
             }
         }
-        cursor += 8 * scale + tracking;
+        cx += 8 * scale + tracking;
     }
 }
 

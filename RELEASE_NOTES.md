@@ -73,3 +73,13 @@ Final release of the EchOS ring-3 desktop: Control Centre fixed, all six applica
 
 - Homepage, Features, About, Screenshots, Download, Install, Limitations pages.
 - Actual ISO hosted and downloadable (verified size + checksum).
+
+### Project AURORA update — December 5, 2026
+
+- Rendering performance: multi-rectangle damage tracking (disjoint regions painted independently instead of their bounding box).
+- Row-based text, blit and alpha primitives with a single clip computation per glyph/region.
+- Graphics diagnostics now report worst-frame pixels and region count.
+- make test-gfx: 33/33; make test-desktop: PASS; BIOS boot: PASS.
+- Fresh release ISO: dist/echos.iso, 5,529,600 bytes.
+- SHA-256: c76379d7b05ee1ddb9682f0da239fe6fe3cbbbd1a591b2bb15d90eca884e216b
+- Website redeployed with the new ISO (preview + production verified).

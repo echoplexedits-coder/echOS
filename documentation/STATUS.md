@@ -1,7 +1,7 @@
 # EchOS — development dashboard
 
-Last updated: 2026-12-03
-Version: 0.5 (Milestone 20: user-space graphics architecture)
+Last updated: 2026-12-05
+Version: 0.5.1 (Project AURORA: rendering and damage-tracking improvements)
 Current milestone: **20 — user-space graphics architecture** (the graphics
 server, the desktop shell and three GUI applications are ring 3 programs; the
 kernel keeps only shared-memory objects, message queues, the screen mapping
