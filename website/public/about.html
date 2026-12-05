@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>About EchOS</title>
+<link rel="icon" href="/images/logo.svg">
+<link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+<nav>
+  <div class="container nav-inner">
+    <a class="brand" href="/index.html"><img src="/images/logo.svg" alt="EchOS logo">EchOS</a>
+    <button class="nav-toggle" aria-label="Menu">Menu</button>
+    <div class="nav-links">
+      <a href="/index.html">Home</a>
+      <a href="/features.html">Features</a>
+      <a href="/about.html">About</a>
+      <a href="/screenshots.html">Screenshots</a>
+      <a href="/download.html">Download</a>
+      <a href="/install.html">Install</a>
+      <a href="/limitations.html">Limitations</a>
+    </div>
+  </div>
+</nav>
+<main class="container section">
+  <h2>About EchOS</h2>
+  <p class="lead">Architecture overview.</p>
+  <div class="grid grid-2">
+    <div class="glass card"><h3>Boot</h3><p>Limine bootloader, hybrid BIOS/UEFI, single kernel image.</p></div>
+    <div class="glass card"><h3>Kernel</h3><p>Freestanding C17 + assembly, own GDT/IDT, paging, scheduler, syscalls.</p></div>
+    <div class="glass card"><h3>Memory</h3><p>Physical frame allocator, VMM with page tables, kernel heap, COW fork.</p></div>
+    <div class="glass card"><h3>Processes</h3><p>Ring-3 ELF64 loader, fork/exec/wait, pipes, signals, job control.</p></div>
+    <div class="glass card"><h3>Filesystem</h3><p>VFS + FAT32 (read/write), AHCI block devices.</p></div>
+    <div class="glass card"><h3>Networking</h3><p>VirtIO-net, DHCP, ARP, ICMP, UDP, DNS, TCP client.</p></div>
+    <div class="glass card"><h3>Graphics</h3><p>Software compositor, surfaces, window manager, ring-3 desktop shell.</p></div>
+    <div class="glass card"><h3>Desktop</h3><p>Six native applications over a shared component library.</p></div>
+  </div>
+</main>
+<footer><div class="container">© 2026 EchOS project. MIT License.</div></footer>
+<script src="/js/main.js"></script>
+</body>
+</html>

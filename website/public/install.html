@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Install EchOS</title>
+<link rel="icon" href="/images/logo.svg">
+<link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+<nav>
+  <div class="container nav-inner">
+    <a class="brand" href="/index.html"><img src="/images/logo.svg" alt="EchOS logo">EchOS</a>
+    <button class="nav-toggle" aria-label="Menu">Menu</button>
+    <div class="nav-links">
+      <a href="/index.html">Home</a>
+      <a href="/features.html">Features</a>
+      <a href="/about.html">About</a>
+      <a href="/screenshots.html">Screenshots</a>
+      <a href="/download.html">Download</a>
+      <a href="/install.html">Install</a>
+      <a href="/limitations.html">Limitations</a>
+    </div>
+  </div>
+</nav>
+<main class="container section">
+  <h2>Installation guide</h2>
+  <p class="lead">How to get EchOS running.</p>
+  <ol>
+    <li><strong>Download the ISO</strong> from the <a href="/download.html">Download page</a>.</li>
+    <li><strong>Verify the checksum</strong>: <code>sha256sum echos.iso</code> should equal <code>4e0edd8dfdb738b9e74137966a60a8f24035336f94138114c9276a5d9c511b01</code>.</li>
+    <li><strong>Write to a USB drive</strong> with an imaging tool such as Rufus, balenaEtcher, or <code>dd if=echos.iso of=/dev/sdX bs=4M</code>.</li>
+    <li><strong>Boot from USB</strong> and select the EchOS entry (BIOS or UEFI).</li>
+    <li><strong>Start EchOS</strong> — the desktop loads automatically on the graphics entry.</li>
+  </ol>
+  <h3>Virtual machine vs. hardware</h3>
+  <p class="lead">Running the ISO in QEMU or another VM is the recommended first step. Booting on physical hardware is possible but not yet validated — see Limitations.</p>
+  <h3>BIOS vs. UEFI</h3>
+  <p class="lead">A single hybrid image boots on both. Choose the entry matching your firmware; if unsure, try UEFI first on modern machines.</p>
+</main>
+<footer><div class="container">© 2026 EchOS project. MIT License.</div></footer>
+<script src="/js/main.js"></script>
+</body>
+</html>

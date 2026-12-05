@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EchOS — An operating system built from the kernel up</title>
+<link rel="icon" href="/images/logo.svg">
+<link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+<nav>
+  <div class="container nav-inner">
+    <a class="brand" href="/index.html"><img src="/images/logo.svg" alt="EchOS logo">EchOS</a>
+    <button class="nav-toggle" aria-label="Menu">Menu</button>
+    <div class="nav-links">
+      <a href="/index.html">Home</a>
+      <a href="/features.html">Features</a>
+      <a href="/about.html">About</a>
+      <a href="/screenshots.html">Screenshots</a>
+      <a href="/download.html">Download</a>
+      <a href="/install.html">Install</a>
+      <a href="/limitations.html">Limitations</a>
+    </div>
+  </div>
+</nav>
+<main>
+  <section class="hero container anim-fade">
+    <span class="version">Release 0.1 · 2026-12-05</span>
+    <h1>EchOS</h1>
+    <p class="sub">An operating system built from the kernel up.</p>
+    <p class="sub" style="font-size:15px">A native x86-64 operating system with its own kernel, memory management, filesystem, networking stack and graphical desktop.</p>
+    <div class="cta-row">
+      <a class="btn btn-primary" href="/download.html">Download EchOS</a>
+      <a class="btn btn-secondary" href="/about.html">Learn More</a>
+    </div>
+    <img class="hero-shot" src="/screenshots/gfx-boot.png" alt="EchOS desktop screenshot">
+  </section>
+  <section class="section container">
+    <h2>What is EchOS?</h2>
+    <p class="lead">EchOS is an independent, general-purpose operating system for x86-64, written from scratch in freestanding C17 and x86-64 assembly. It boots directly on bare metal through Limine under both legacy BIOS and UEFI, from the same kernel image.</p>
+    <div class="grid grid-3">
+      <div class="glass card"><h3>Own kernel</h3><p>GDT, IDT, paging, scheduler, syscalls — no host OS underneath.</p></div>
+      <div class="glass card"><h3>Filesystem</h3><p>FAT32 over AHCI with a VFS and a writable storage path.</p></div>
+      <div class="glass card"><h3>Networking</h3><p>VirtIO-net, DHCP, ARP, ICMP, UDP, DNS and a TCP client.</p></div>
+      <div class="glass card"><h3>Graphics</h3><p>Software compositor, surfaces, window manager, ring-3 desktop.</p></div>
+      <div class="glass card"><h3>Native apps</h3><p>Files, Settings, Terminal, Calculator, Text Editor and more.</p></div>
+      <div class="glass card"><h3>Open source</h3><p>MIT licensed. Built in public.</p></div>
+    </div>
+  </section>
+</main>
+<footer><div class="container">© 2026 EchOS project. MIT License.</div></footer>
+<script src="/js/main.js"></script>
+</body>
+</html>

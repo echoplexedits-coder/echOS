@@ -56,8 +56,8 @@ Graphics and desktop status:
   vsync, page flipping, HiDPI, multiple displays or ring 3 window protocol.
 
 Release artifact:
-  dist/echos.iso   (5,474,304 bytes, built by `make release`)
-  SHA-256 in SHA256SUMS (e9d5562630ae71f8e141c9987c0a448898d2f4168bf2883f1555775ffef44209)
+  dist/echos.iso   (5,529,600 bytes, built by `make release`)
+  SHA-256 in SHA256SUMS (4e0edd8dfdb738b9e74137966a60a8f24035336f94138114c9276a5d9c511b01)
   `sha256sum -c SHA256SUMS` verifies it
 
 Git:

@@ -52,3 +52,24 @@ EchOS is an independent, general-purpose operating system for x86_64, written fr
 - Persistence: byte-exact across power cycle PASS
 - Signal tests: 8/9 pass (1 minor timing failure)
 - Process control tests: JOBTEST has 2 minor timing failures
+## Version 0.5 — Final Release Milestone (Desktop Completion)
+
+### Release Date: December 5, 2026
+
+### Overview
+
+Final release of the EchOS ring-3 desktop: Control Centre fixed, all six applications verified, fresh ISO and official download website published.
+
+### Highlights
+
+- Control Centre renders all content (root cause: fork COW downgraded shared window-surface pages; fixed via VMM_SHARED PTE bit).
+- `make test-gfx`: 33/33 checks pass.
+- Terminal, Calculator, Text Editor, Files, Settings, System Monitor verified; screenshots captured.
+- Fresh release ISO: dist/echos.iso, 5,529,600 bytes.
+- SHA-256: 4e0edd8dfdb738b9e74137966a60a8f24035336f94138114c9276a5d9c511b01
+- Official website: https://echos-jkp9pw.freebuff.site
+
+### Website
+
+- Homepage, Features, About, Screenshots, Download, Install, Limitations pages.
+- Actual ISO hosted and downloadable (verified size + checksum).

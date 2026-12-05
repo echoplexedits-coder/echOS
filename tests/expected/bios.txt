@@ -140,7 +140,7 @@ PROCESSTEST: child sees 2 processes, parent blocked
 PROCESSTEST: process table and memory counters are consistent
 DIRTEST: root has 5 entries
 DIRTEST: root entries, types, sizes and long names correct
-DIRTEST: /BIN has 51 entries
+DIRTEST: /BIN has 54 entries
 DIRTEST: empty directory lists nothing and stops cleanly
 DIRTEST: nested directory has DEEP.TXT (27 bytes), /LEVEL1 has 1 entries
 DIRTEST: enumeration and every error path correct

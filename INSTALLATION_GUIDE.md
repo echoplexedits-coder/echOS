@@ -86,3 +86,9 @@ If the system fails to boot:
 ### Filesystem errors
 - The FAT32 volume must be valid (BPB, FAT chains, directory entries)
 - Use `fsck.fat` to check/repair the test disk image
+## Official Release (v0.5)
+
+- ISO: https://echos-jkp9pw.freebuff.site/echos.iso
+- SHA-256: 4e0edd8dfdb738b9e74137966a60a8f24035336f94138114c9276a5d9c511b01
+- Size: 5,529,600 bytes
+- Boot modes: Legacy BIOS + UEFI
