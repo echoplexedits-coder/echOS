@@ -1,76 +1,99 @@
 /*
- * EchOS — Files (Design edition).
+ * EchOS — Files (Aurora edition).
  *
  * A real GUI application over the kernel's VFS through opendir()/readdir():
  * every row is a directory entry the filesystem really returned, and a path
- * that does not exist is reported as an error in the status line rather
- * than as an empty list that would look like an empty directory.
+ * that does not exist is reported as an error in the status line rather than
+ * as an empty list that would look like an empty directory.
  *
- *   sidebar     "Root" and the directories that really exist at "/", read
- *               with readdir() when the window opens
+ *   sidebar     Home, the root of the volume and every directory that really
+ *               exists at "/", read with readdir() when the window opens
  *   breadcrumb  the current path, segment by segment
- *   search      a real filter over the names in the current directory
- *   rows        folder and file icons, size, selection and hover
- *   preview     a text file opened and read through the VFS
+ *   list/grid   two real views of the same entries
+ *   search      a filter over the names in the current directory
+ *   preview     a text file opened and read through the VFS, plus size and
+ *               type for every entry
+ *   new folder  mkdir() with a name typed into a dialog
+ *   rename      rename() within the current directory
  *   delete      a confirmation dialog, then unlink(), then a reload
- *   context     right click on a row: open or delete
+ *   copy / move copy reads and writes the bytes; a cut pastes with rename()
+ *   context     right click on a row: open, rename, copy or delete
  *
- * Keys: Up/Down move, Enter opens, Backspace up, Delete removes, r
- * reloads, / focuses the search, Escape cancels, q quits.
+ * Keys: Up/Down/Left/Right move, Enter opens, Backspace up, Delete removes,
+ * n new folder, r rename, c copy, x cut, v paste, i info, g view, / search,
+ * Escape cancels, q quits (with no dialog open).
  */
 
 #include <echos/gui.h>
 #include <echos/unistd.h>
 #include <echos/errno.h>
 #include <echos/runtime.h>
-#include <echos/string.h>
 
-#define FILES_W      720
-#define FILES_H      500
-#define HEAD          56
-#define SIDEBAR_W    168
-#define FOOTER        26
-#define BREADCRUMB    30
-#define ROW           26
-#define PREVIEW_LINES  8
-#define PREVIEW_BYTES 512
+#define FILES_W      860
+#define FILES_H      540
+#define HEAD          58
+#define SIDEBAR_W    190
+#define CRUMB_H       36
+#define FOOTER        28
+#define ROW           28
+#define GRID_CELL     92
+#define INFO_W       230
 #define MAX_ENTRIES   64
-#define MAX_PLACES     8
-#define PATH_MAX_LEN  160
-#define SEARCH_MAX     20
+#define MAX_PLACES    10
+#define PATH_MAX_LEN 160
+#define SEARCH_MAX    20
+#define NAME_MAX_EDIT 40
+#define PREVIEW_LINES 14
+#define PREVIEW_BYTES 640
+#define COPY_CHUNK   512
 
 static const struct gx_theme *theme = &gx_dark;
 static struct gx_prefs prefs;
+
 static char current[PATH_MAX_LEN] = "/";
 static struct echos_dirent entries[MAX_ENTRIES];
 static int32_t entry_count;
 static int32_t selected;
 static int32_t scroll;
 static int32_t hot_row = -1;
-static char status[80];
+static char status[96];
 static bool status_bad;
 static char places[MAX_PLACES][ECHOS_DIRENT_NAME_MAX];
 static int32_t place_count;
 static int32_t hot_place = -1;
+static bool grid_view;
+static bool info_open;
+static bool search_focus;
 
-/* The search box: typing filters the rows, and `/` gives it focus. */
 static char search[SEARCH_MAX + 1];
 static int32_t search_length;
-static bool searching;
 
-/* The confirmation dialog and the in-window context menu. */
 static bool confirming;
 static int32_t confirm_entry;
+
 static bool menu_open;
 static int32_t menu_x;
 static int32_t menu_y;
 static int32_t menu_entry;
 
-/* A text preview: the file really read through the VFS. */
+static enum editing {
+    EDIT_NONE = 0,
+    EDIT_NEW_FOLDER,
+    EDIT_RENAME,
+} editing;
+static char edit_text[NAME_MAX_EDIT + 1];
+static int32_t edit_length;
+
 static bool preview_open;
 static char preview_name[ECHOS_DIRENT_NAME_MAX];
 static char preview_lines[PREVIEW_LINES][64];
 static int32_t preview_count;
+static uint64_t preview_size;
+
+static bool clipboard_has;
+static bool clipboard_cut;
+static char clipboard_path[PATH_MAX_LEN];
+static char clipboard_name[ECHOS_DIRENT_NAME_MAX];
 
 static void copy_text(char *destination, uint32_t capacity,
                       const char *source) {
@@ -90,81 +113,89 @@ static int32_t text_length(const char *text) {
     return length;
 }
 
-static void format_size(char *out, uint64_t bytes) {
+static void text_bold(struct gfx_surface *surface, int32_t x, int32_t y,
+                      const char *text, uint32_t rgb) {
+    gfx_text(surface, x, y, text, 1, rgb);
+    gfx_text(surface, x + 1, y, text, 1, rgb);
+}
+
+static void append(char *out, uint32_t capacity, const char *text) {
+    uint32_t at = (uint32_t)text_length(out);
+    for (uint32_t index = 0; text[index] != '\0' && at + 1 < capacity;
+         index++) {
+        out[at++] = text[index];
+    }
+    out[at] = '\0';
+}
+
+static void append_number(char *out, uint32_t capacity, uint64_t value) {
     char digits[24];
     int32_t at = 0;
-    if (bytes == 0) {
+    if (value == 0) {
         digits[at++] = '0';
     }
-    while (bytes != 0) {
-        digits[at++] = (char)('0' + (int)(bytes % 10));
-        bytes /= 10;
+    while (value != 0 && at < 22) {
+        digits[at++] = (char)('0' + value % 10);
+        value /= 10;
     }
-    int32_t length = 0;
-    while (at > 0 && length < 20) {
+    uint32_t length = (uint32_t)text_length(out);
+    while (at > 0 && length + 1 < capacity) {
         out[length++] = digits[--at];
-    }
-    const char *tail = " bytes";
-    for (int32_t index = 0; tail[index] != '\0'; index++) {
-        out[length++] = tail[index];
     }
     out[length] = '\0';
 }
 
-/* ---- the filesystem ----------------------------------------------------- */
-
-static void load_places(void) {
-    place_count = 0;
-    int directory = opendir("/");
-    if (directory < 0) {
-        return;
+static void format_size(char *out, uint32_t capacity, uint64_t bytes) {
+    out[0] = '\0';
+    if (bytes >= 1024 && bytes < 1024ULL * 1024ULL) {
+        append_number(out, capacity, bytes / 1024);
+        append(out, capacity, " KB");
+    } else if (bytes >= 1024ULL * 1024ULL) {
+        append_number(out, capacity, bytes / (1024ULL * 1024ULL));
+        append(out, capacity, " MB");
+    } else {
+        append_number(out, capacity, bytes);
+        append(out, capacity, " bytes");
     }
-    struct echos_dirent entry;
-    while (place_count < MAX_PLACES && readdir(directory, &entry) == 1) {
-        if (entry.type != ECHOS_DIRENT_DIRECTORY) {
-            continue;
-        }
-        copy_text(places[place_count], sizeof(places[0]), entry.name);
-        place_count++;
-    }
-    close(directory);
 }
 
-static void load(void) {
-    entry_count = 0;
-    selected = 0;
-    scroll = 0;
-    preview_open = false;
-    confirming = false;
-    menu_open = false;
-    status[0] = '\0';
-    status_bad = false;
+static void set_status(const char *text, bool bad) {
+    copy_text(status, sizeof(status), text);
+    status_bad = bad;
+    printf("Files      : %s\n", text);
+}
 
-    int directory = opendir(current);
-    if (directory < 0) {
-        copy_text(status, sizeof(status), "cannot open this directory");
-        status_bad = true;
-        return;
+static void join_path(char *out, uint32_t capacity, const char *directory,
+                      const char *name) {
+    out[0] = '\0';
+    append(out, capacity, directory);
+    if (text_length(directory) > 1) {
+        append(out, capacity, "/");
     }
-    struct echos_dirent entry;
-    while (entry_count < MAX_ENTRIES && readdir(directory, &entry) == 1) {
-        entries[entry_count++] = entry;
-    }
-    close(directory);
+    append(out, capacity, name);
+}
+
+static bool is_searching(void) {
+    return search_length > 0 || search_focus;
 }
 
 static bool matches(const struct echos_dirent *entry) {
     if (search_length == 0) {
         return true;
     }
-    for (int32_t start = 0; entry->name[start] != '\0'; start++) {
+    const char *text = entry->name;
+    for (int32_t at = 0; text[at] != '\0'; at++) {
         bool same = true;
         for (int32_t index = 0; index < search_length; index++) {
-            char left = entry->name[start + index];
+            char left = text[at + index];
+            if (left == '\0') {
+                same = false;
+                break;
+            }
             if (left >= 'A' && left <= 'Z') {
                 left = (char)(left - 'A' + 'a');
             }
-            if (left != search[index] || left == '\0') {
+            if (left != search[index]) {
                 same = false;
                 break;
             }
@@ -186,7 +217,7 @@ static int32_t visible_count(void) {
     return count;
 }
 
-static int32_t visible_entry(int32_t row) {
+static int32_t visible_at(int32_t row) {
     int32_t seen = 0;
     for (int32_t index = 0; index < entry_count; index++) {
         if (!matches(&entries[index])) {
@@ -200,88 +231,213 @@ static int32_t visible_entry(int32_t row) {
     return -1;
 }
 
-static void join(const char *name) {
-    int32_t length = text_length(current);
-    if (length == 1 && current[0] == '/') {
-        length = 0;
+
+/* ---- the filesystem ----------------------------------------------------- */
+
+static void load_places(void) {
+    place_count = 0;
+    copy_text(places[place_count++], ECHOS_DIRENT_NAME_MAX, "/");
+    int directory = opendir("/");
+    if (directory < 0) {
+        return;
     }
-    if (length + 1 < PATH_MAX_LEN) {
-        current[length++] = '/';
+    struct echos_dirent entry;
+    while (place_count < MAX_PLACES && readdir(directory, &entry) == 1) {
+        if (entry.type != ECHOS_DIRENT_DIRECTORY) {
+            continue;
+        }
+        copy_text(places[place_count++], ECHOS_DIRENT_NAME_MAX, entry.name);
     }
-    for (int32_t index = 0; name[index] != '\0' && length + 1 < PATH_MAX_LEN;
-         index++) {
-        current[length++] = name[index];
-    }
-    current[length] = '\0';
+    close(directory);
 }
 
-static void parent(void) {
-    int32_t length = text_length(current);
-    while (length > 1 && current[length - 1] == '/') {
-        length--;
+static void load_preview(int32_t entry);
+
+static void load_directory(const char *path) {
+    copy_text(current, sizeof(current), path);
+    entry_count = 0;
+    selected = 0;
+    scroll = 0;
+    preview_open = false;
+    confirm_entry = 0;
+
+    int directory = opendir(path);
+    if (directory < 0) {
+        char message[96];
+        message[0] = '\0';
+        append(message, sizeof(message), "cannot open ");
+        append(message, sizeof(message), path);
+        set_status(message, true);
+        return;
     }
+    struct echos_dirent entry;
+    while (entry_count < MAX_ENTRIES && readdir(directory, &entry) == 1) {
+        entries[entry_count++] = entry;
+    }
+    close(directory);
+
+    /* Directories first, then files, each in the order the filesystem
+     * returned them: the view does not invent an order the storage layer
+     * does not have. */
+    for (int32_t index = 0; index < entry_count; index++) {
+        if (entries[index].type != ECHOS_DIRENT_DIRECTORY) {
+            continue;
+        }
+        struct echos_dirent hold = entries[index];
+        int32_t move = index;
+        while (move > 0 &&
+               entries[move - 1].type != ECHOS_DIRENT_DIRECTORY) {
+            entries[move] = entries[move - 1];
+            move--;
+        }
+        entries[move] = hold;
+    }
+
+    char message[96];
+    message[0] = '\0';
+    append_number(message, sizeof(message), (uint64_t)entry_count);
+    append(message, sizeof(message), " items in ");
+    append(message, sizeof(message), path);
+    set_status(message, false);
+    if (entry_count > 0) {
+        load_preview(0);
+    }
+}
+
+static void go_up(void) {
+    if (current[0] == '/' && current[1] == '\0') {
+        return;
+    }
+    int32_t length = text_length(current);
     while (length > 1 && current[length - 1] != '/') {
         length--;
     }
-    while (length > 1 && current[length - 1] == '/') {
+    if (length > 1) {
         length--;
     }
-    current[length] = '\0';
-    if (current[0] == '\0') {
-        copy_text(current, sizeof(current), "/");
+    char parent[PATH_MAX_LEN];
+    int32_t at = 0;
+    while (at < length && at < PATH_MAX_LEN - 1) {
+        parent[at] = current[at];
+        at++;
+    }
+    parent[at] = '\0';
+    if (parent[0] == '\0') {
+        copy_text(parent, sizeof(parent), "/");
+    }
+    load_directory(parent);
+}
+
+static void open_selected(void) {
+    int32_t entry = visible_at(selected);
+    if (entry < 0) {
+        return;
+    }
+    char path[PATH_MAX_LEN];
+    join_path(path, sizeof(path), current, entries[entry].name);
+    if (entries[entry].type == ECHOS_DIRENT_DIRECTORY) {
+        load_directory(path);
+        search_length = 0;
+        search[0] = '\0';
+        return;
+    }
+    load_preview(entry);
+    info_open = true;
+    char message[96];
+    message[0] = '\0';
+    append(message, sizeof(message), "preview: ");
+    append(message, sizeof(message), entries[entry].name);
+    set_status(message, false);
+}
+
+static void load_preview(int32_t entry) {
+    preview_open = false;
+    preview_count = 0;
+    preview_size = 0;
+    if (entry < 0 || entry >= entry_count) {
+        return;
+    }
+    copy_text(preview_name, sizeof(preview_name), entries[entry].name);
+    preview_size = entries[entry].size;
+    if (entries[entry].type == ECHOS_DIRENT_DIRECTORY) {
+        return;
+    }
+    char path[PATH_MAX_LEN];
+    join_path(path, sizeof(path), current, entries[entry].name);
+    int file = open(path, O_RDONLY);
+    if (file < 0) {
+        return;
+    }
+    char buffer[PREVIEW_BYTES + 1];
+    int got = (int)read(file, buffer, PREVIEW_BYTES);
+    close(file);
+    if (got <= 0) {
+        return;
+    }
+    int32_t line = 0;
+    int32_t column = 0;
+    for (int32_t index = 0; index < got && line < PREVIEW_LINES; index++) {
+        char ch = buffer[index];
+        if (ch == '\r') {
+            continue;
+        }
+        if (ch == '\n') {
+            preview_lines[line][column] = '\0';
+            line++;
+            column = 0;
+            continue;
+        }
+        if (column < 62) {
+            preview_lines[line][column++] = (ch >= 32 && ch < 127) ? ch : '.';
+        }
+    }
+    if (column > 0 && line < PREVIEW_LINES) {
+        preview_lines[line][column] = '\0';
+        line++;
+    }
+    preview_count = line;
+    preview_open = line > 0;
+}
+
+static void create_folder(void) {
+    if (edit_length == 0) {
+        return;
+    }
+    char path[PATH_MAX_LEN];
+    join_path(path, sizeof(path), current, edit_text);
+    if (mkdir(path) != 0) {
+        set_status("mkdir failed: the name is not available", true);
+    } else {
+        char message[96];
+        message[0] = '\0';
+        append(message, sizeof(message), "created ");
+        append(message, sizeof(message), edit_text);
+        set_status(message, false);
+        load_directory(current);
     }
 }
 
-static void read_preview(const struct echos_dirent *entry) {
-    preview_count = 0;
-    preview_open = true;
-    copy_text(preview_name, sizeof(preview_name), entry->name);
-    char path[PATH_MAX_LEN];
-    int32_t length = text_length(current);
-    if (length == 1 && current[0] == '/') {
-        length = 0;
-    }
-    if (length + 1 < PATH_MAX_LEN) {
-        path[length++] = '/';
-    }
-    for (int32_t index = 0;
-         entry->name[index] != '\0' && length + 1 < PATH_MAX_LEN; index++) {
-        path[length++] = entry->name[index];
-    }
-    path[length] = '\0';
-
-    int file = open(path, O_RDONLY);
-    if (file < 0) {
-        copy_text(status, sizeof(status), "cannot open this file");
-        status_bad = true;
-        preview_open = false;
+static void rename_selected(void) {
+    int32_t entry = editing == EDIT_RENAME ? selected : visible_at(selected);
+    if (entry < 0 || entry >= entry_count) {
         return;
     }
-    char buffer[PREVIEW_BYTES];
-    int read_bytes = (int)read(file, buffer, sizeof(buffer) - 1);
-    close(file);
-    if (read_bytes <= 0) {
-        copy_text(status, sizeof(status), "this file is empty or unreadable");
-        preview_open = false;
+    if (edit_length == 0) {
         return;
     }
-    buffer[read_bytes] = '\0';
-    int32_t at = 0;
-    for (int32_t line = 0; line < PREVIEW_LINES; line++) {
-        int32_t column = 0;
-        while (at < read_bytes && buffer[at] != '\n' && column < 58) {
-            char ch = buffer[at++];
-            preview_lines[line][column++] =
-                (ch >= 32 && ch < 127) ? ch : '.';
-        }
-        preview_lines[line][column] = '\0';
-        preview_count++;
-        if (at >= read_bytes) {
-            break;
-        }
-        if (buffer[at] == '\n') {
-            at++;
-        }
+    char from[PATH_MAX_LEN];
+    char to[PATH_MAX_LEN];
+    join_path(from, sizeof(from), current, entries[entry].name);
+    join_path(to, sizeof(to), current, edit_text);
+    if (rename(from, to) != 0) {
+        set_status("rename failed: the name is not available", true);
+    } else {
+        char message[96];
+        message[0] = '\0';
+        append(message, sizeof(message), "renamed to ");
+        append(message, sizeof(message), edit_text);
+        set_status(message, false);
+        load_directory(current);
     }
 }
 
@@ -289,568 +445,773 @@ static void delete_selected(void) {
     if (confirm_entry < 0 || confirm_entry >= entry_count) {
         return;
     }
-    const struct echos_dirent *entry = &entries[confirm_entry];
     char path[PATH_MAX_LEN];
-    int32_t length = text_length(current);
-    if (length == 1 && current[0] == '/') {
-        length = 0;
-    }
-    if (length + 1 < PATH_MAX_LEN) {
-        path[length++] = '/';
-    }
-    for (int32_t index = 0;
-         entry->name[index] != '\0' && length + 1 < PATH_MAX_LEN; index++) {
-        path[length++] = entry->name[index];
-    }
-    path[length] = '\0';
-
-    int result = unlink(path);
-    char name_copy[ECHOS_DIRENT_NAME_MAX];
-    copy_text(name_copy, sizeof(name_copy), entry->name);
-    confirm_entry = -1;
-    confirming = false;
-    load();
-    if (result == 0) {
-        copy_text(status, sizeof(status), "deleted ");
-        int32_t at = text_length(status);
-        for (int32_t index = 0;
-             name_copy[index] != '\0' && at + 1 < (int32_t)sizeof(status);
-             index++) {
-            status[at++] = name_copy[index];
-        }
-        status[at] = '\0';
-        status_bad = false;
-        printf("Files      : deleted '%s' through the VFS\n", name_copy);
+    join_path(path, sizeof(path), current, entries[confirm_entry].name);
+    int result = entries[confirm_entry].type == ECHOS_DIRENT_DIRECTORY
+                     ? rmdir(path)
+                     : unlink(path);
+    char message[96];
+    message[0] = '\0';
+    if (result != 0) {
+        append(message, sizeof(message), "delete failed: ");
+        append(message, sizeof(message),
+               result == -ECHOS_ENOTEMPTY ? "directory is not empty"
+                                          : "the filesystem refused it");
+        set_status(message, true);
     } else {
-        copy_text(status, sizeof(status), "the VFS refused the delete");
-        status_bad = true;
-        printf("Files      : unlink failed with errno %d\n", errno);
+        append(message, sizeof(message), "deleted ");
+        append(message, sizeof(message), entries[confirm_entry].name);
+        set_status(message, false);
     }
+    confirming = false;
+    load_directory(current);
 }
 
-/* ---- geometry ----------------------------------------------------------- */
-
-static struct gfx_rect search_rect(void) {
-    return (struct gfx_rect){FILES_W - 250, 16, 232, 32};
-}
-
-static int32_t content_x(void) {
-    return SIDEBAR_W + 12;
-}
-
-static int32_t content_w(void) {
-    return FILES_W - SIDEBAR_W - 24;
-}
-
-static int32_t rows_top(void) {
-    return HEAD + BREADCRUMB + 8;
-}
-
-static int32_t rows_visible(void) {
-    int32_t visible = (FILES_H - rows_top() - FOOTER - 6) / ROW;
-    return visible < 1 ? 1 : visible;
-}
-
-static struct gfx_rect row_rect(int32_t row) {
-    return (struct gfx_rect){content_x(), rows_top() + row * ROW,
-                             content_w() - 14, ROW - 2};
-}
-
-static struct gfx_rect place_rect(int32_t index) {
-    return (struct gfx_rect){10, HEAD + 34 + index * 32, SIDEBAR_W - 20, 28};
-}
-
-static int32_t row_at(int32_t x, int32_t y) {
-    if (x < content_x() || y < rows_top()) {
-        return -1;
+static bool copy_file(const char *from, const char *to) {
+    int source = open(from, O_RDONLY);
+    if (source < 0) {
+        return false;
     }
-    int32_t row = (y - rows_top()) / ROW;
-    if (row < 0 || row >= rows_visible() || row >= visible_count()) {
-        return -1;
+    int target = open(to, O_WRONLY | O_CREAT | O_TRUNC);
+    if (target < 0) {
+        close(source);
+        return false;
     }
-    return row;
-}
-
-static int32_t place_at(int32_t x, int32_t y) {
-    if (x < 10 || x >= SIDEBAR_W - 10 || y < HEAD + 34) {
-        return -1;
+    char buffer[COPY_CHUNK];
+    bool ok = true;
+    for (;;) {
+        int got = (int)read(source, buffer, sizeof(buffer));
+        if (got < 0) {
+            ok = false;
+            break;
+        }
+        if (got == 0) {
+            break;
+        }
+        int at = 0;
+        while (at < got) {
+            int written = (int)write(target, buffer + at, (size_t)(got - at));
+            if (written <= 0) {
+                ok = false;
+                break;
+            }
+            at += written;
+        }
+        if (!ok) {
+            break;
+        }
     }
-    int32_t index = (y - HEAD - 34) / 32;
-    if (index < 0 || index >= place_count) {
-        return -1;
+    close(source);
+    close(target);
+    return ok;
+}
+
+static void copy_selected(void) {
+    int32_t entry = visible_at(selected);
+    if (entry < 0) {
+        return;
     }
-    return index;
+    join_path(clipboard_path, sizeof(clipboard_path), current,
+              entries[entry].name);
+    copy_text(clipboard_name, sizeof(clipboard_name), entries[entry].name);
+    clipboard_has = true;
+    clipboard_cut = false;
+    char message[96];
+    message[0] = '\0';
+    append(message, sizeof(message), "copied ");
+    append(message, sizeof(message), entries[entry].name);
+    set_status(message, false);
 }
 
-/* The dialog's two buttons, centred under the text. */
-static struct gfx_rect dialog_rect(void) {
-    return (struct gfx_rect){FILES_W / 2 - 180, FILES_H / 2 - 80, 360, 160};
-}
-
-static struct gfx_rect dialog_confirm(void) {
-    struct gfx_rect d = dialog_rect();
-    return (struct gfx_rect){d.x + d.w - 190, d.y + d.h - 46, 84, 30};
-}
-
-static struct gfx_rect dialog_cancel(void) {
-    struct gfx_rect d = dialog_rect();
-    return (struct gfx_rect){d.x + d.w - 98, d.y + d.h - 46, 84, 30};
-}
-
-/* The context menu and its two rows. */
-static struct gfx_rect menu_rect(void) {
-    return (struct gfx_rect){menu_x, menu_y, 132, 60};
-}
-
-static int32_t menu_row_at(int32_t x, int32_t y) {
-    struct gfx_rect menu = menu_rect();
-    if (!gfx_rect_contains(menu, x, y)) {
-        return -1;
+static void cut_selected(void) {
+    int32_t entry = visible_at(selected);
+    if (entry < 0) {
+        return;
     }
-    int32_t row = (y - menu.y - 6) / 24;
-    return row >= 0 && row < 2 ? row : -1;
+    join_path(clipboard_path, sizeof(clipboard_path), current,
+              entries[entry].name);
+    copy_text(clipboard_name, sizeof(clipboard_name), entries[entry].name);
+    clipboard_has = true;
+    clipboard_cut = true;
+    char message[96];
+    message[0] = '\0';
+    append(message, sizeof(message), "cut ");
+    append(message, sizeof(message), entries[entry].name);
+    set_status(message, false);
+}
+
+static void paste_clipboard(void) {
+    if (!clipboard_has) {
+        set_status("nothing to paste", true);
+        return;
+    }
+    char target[PATH_MAX_LEN];
+    join_path(target, sizeof(target), current, clipboard_name);
+    bool ok;
+    if (clipboard_cut) {
+        ok = rename(clipboard_path, target) == 0;
+    } else {
+        ok = copy_file(clipboard_path, target);
+    }
+    if (!ok) {
+        set_status(clipboard_cut ? "move failed" : "copy failed", true);
+        return;
+    }
+    char message[96];
+    message[0] = '\0';
+    append(message, sizeof(message), clipboard_cut ? "moved " : "copied ");
+    append(message, sizeof(message), clipboard_name);
+    append(message, sizeof(message), " here");
+    set_status(message, false);
+    clipboard_has = false;
+    load_directory(current);
 }
 
 /* ---- drawing ------------------------------------------------------------ */
 
-static void draw_rows(struct gfx_surface *surface, int32_t width) {
-    int32_t visible = rows_visible();
-    int32_t count = visible_count();
+static void draw_header(struct gfx_surface *surface, int32_t width) {
+    gfx_fill_rect(surface, (struct gfx_rect){0, 0, width, HEAD},
+                  theme->header);
+    gfx_fill_rect(surface, (struct gfx_rect){0, HEAD - 1, width, 1},
+                  theme->border);
+
+    gx_icon(surface, 20, 18, 22, GX_ICON_FOLDER, theme->accent_bright);
+    text_bold(surface, 50, 14, "Files", theme->text);
+    gfx_text(surface, 50, 30, current, 1, theme->dim);
+
+    /* Toolbar, from the right: search, info, view, up. */
+    int32_t right = width - 16;
+    struct gfx_rect search_rect = {right - 200, 14, 200, 30};
+    gx_search_field(surface, search_rect, search, search_focus, theme);
+    right -= 212;
+
+    struct gfx_rect info = {right - 32, 14, 32, 30};
+    gx_icon_button(surface, info, GX_ICON_INFO, false, info_open, theme);
+    right -= 40;
+
+    struct gfx_rect view = {right - 32, 14, 32, 30};
+    gx_icon_button(surface, view, grid_view ? GX_ICON_LIST : GX_ICON_GRID,
+                   false, false, theme);
+    right -= 40;
+
+    (void)right;
+}
+
+static void draw_sidebar(struct gfx_surface *surface, int32_t height) {
+    gfx_fill_rect(surface,
+                  (struct gfx_rect){0, HEAD, SIDEBAR_W, height - HEAD},
+                  gfx_blend(theme->surface, theme->window, 120));
+    gfx_fill_rect(surface,
+                  (struct gfx_rect){SIDEBAR_W - 1, HEAD, 1, height - HEAD},
+                  theme->border);
+
+    gfx_text_tracked(surface, 18, HEAD + 14, "LOCATIONS", 1, 2,
+                     theme->dim);
+    int32_t y = HEAD + 36;
+    for (int32_t index = 0; index < place_count; index++) {
+        struct gfx_rect row = {10, y, SIDEBAR_W - 20, 30};
+        bool selected = false;
+        if (places[index][0] == '/') {
+            selected = text_length(current) == 1 && current[0] == '/';
+            if (places[index][1] == '\0') {
+                /* The volume itself. */
+                gx_sidebar_item(surface, row, GX_ICON_DISK, "EchOS",
+                                selected, hot_place == index, theme);
+            } else {
+                selected = false;
+                gx_sidebar_item(surface, row, GX_ICON_HOME, "Root",
+                                selected, hot_place == index, theme);
+            }
+        } else {
+            selected = text_length(current) == text_length(places[index]) + 1 &&
+                       current[0] == '/' &&
+                       text_length(places[index]) > 0;
+            if (selected) {
+                for (int32_t at = 0; at < text_length(places[index]); at++) {
+                    if (current[at + 1] != places[index][at]) {
+                        selected = false;
+                        break;
+                    }
+                }
+            }
+            gx_sidebar_item(surface, row, GX_ICON_FOLDER, places[index],
+                            selected, hot_place == index, theme);
+        }
+        y += 34;
+    }
+
+    /* The storage note is a fact from the kernel, not a capacity bar. */
+    struct echos_meminfo memory;
+    if (meminfo(&memory) == 0) {
+        gfx_fill_rect(surface,
+                      (struct gfx_rect){14, height - FOOTER - 34,
+                                        SIDEBAR_W - 28, 1},
+                      theme->border);
+        gfx_text(surface, 18, height - FOOTER - 22, "RAM volume", 1,
+                 theme->dim);
+    }
+}
+
+static void draw_crumb(struct gfx_surface *surface, int32_t x, int32_t width) {
+    gfx_fill_rect(surface, (struct gfx_rect){x, HEAD, width, CRUMB_H},
+                  theme->window);
+    gx_breadcrumb(surface, (struct gfx_rect){x + 12, HEAD, width - 24,
+                                              CRUMB_H},
+                   current, theme);
+    gfx_fill_rect(surface, (struct gfx_rect){x, HEAD + CRUMB_H - 1, width, 1},
+                  theme->border);
+}
+
+static void draw_list(struct gfx_surface *surface, int32_t left, int32_t right,
+                      int32_t height) {
+    int32_t top = HEAD + CRUMB_H + 8;
+    int32_t row_h = ROW;
+    int32_t visible = (height - FOOTER - top) / row_h;
+    if (visible < 1) {
+        visible = 1;
+    }
+    int32_t rows = visible_count();
+    if (selected - scroll >= visible) {
+        scroll = selected - visible + 1;
+    }
     if (selected < scroll) {
         scroll = selected;
     }
-    if (selected >= scroll + visible) {
-        scroll = selected - visible + 1;
-    }
-    if (scroll < 0) {
-        scroll = 0;
+
+    int32_t y = top;
+    for (int32_t row = scroll; row < rows && y + row_h <= height - FOOTER;
+         row++) {
+        int32_t entry = visible_at(row);
+        if (entry < 0) {
+            continue;
+        }
+        struct gfx_rect area = {left + 8, y, right - left - 16, row_h - 2};
+        if (entry == selected) {
+            gx_round(surface, area, 7,
+                     gfx_blend(theme->accent, theme->window, 60));
+        } else if (row == hot_row) {
+            gx_round(surface, area, 7, theme->hot);
+        }
+        bool directory = entries[entry].type == ECHOS_DIRENT_DIRECTORY;
+        gx_icon(surface, area.x + 8, area.y + 6, 16,
+                directory ? GX_ICON_FOLDER : GX_ICON_FILE,
+                directory ? theme->accent_bright : theme->dim);
+        gfx_text(surface, area.x + 34, area.y + 9, entries[entry].name, 1,
+                 theme->text);
+        char size[24];
+        if (directory) {
+            copy_text(size, sizeof(size), "folder");
+        } else {
+            format_size(size, sizeof(size), entries[entry].size);
+        }
+        gfx_text(surface, area.x + area.w - gfx_text_width(size, 1) - 12,
+                 area.y + 9, size, 1, theme->dim);
+        y += row_h;
     }
 
-    char count_text[32];
-    int32_t at = 0;
-    if (count == 0) {
-        count_text[at++] = '0';
+    if (rows == 0) {
+        gfx_text(surface, left + 20, top + 16,
+                 is_searching() ? "No item matches the search"
+                                : "This folder is empty",
+                 1, theme->dim);
     }
-    int32_t digits = count;
-    char stack[12];
-    int32_t depth = 0;
-    while (digits != 0) {
-        stack[depth++] = (char)('0' + digits % 10);
-        digits /= 10;
-    }
-    while (depth > 0) {
-        count_text[at++] = stack[--depth];
-    }
-    const char *tail = " entries";
-    for (int32_t index = 0; tail[index] != '\0'; index++) {
-        count_text[at++] = tail[index];
-    }
-    count_text[at] = '\0';
-    gfx_text(surface, content_x(), HEAD + 12, count_text, 1, theme->dim);
+}
 
-    for (int32_t row = 0; row < visible; row++) {
-        int32_t slot = scroll + row;
-        int32_t index = visible_entry(slot);
-        if (index < 0) {
+static void draw_grid(struct gfx_surface *surface, int32_t left, int32_t right,
+                      int32_t height) {
+    int32_t top = HEAD + CRUMB_H + 14;
+    int32_t width = right - left - 24;
+    int32_t per_row = width / GRID_CELL;
+    if (per_row < 1) {
+        per_row = 1;
+    }
+    int32_t rows = visible_count();
+    for (int32_t row = 0; row < rows; row++) {
+        int32_t entry = visible_at(row);
+        if (entry < 0) {
+            continue;
+        }
+        int32_t cell_x = left + 12 + (row % per_row) * GRID_CELL;
+        int32_t cell_y = top + (row / per_row) * (GRID_CELL + 14);
+        if (cell_y + GRID_CELL > height - FOOTER) {
             break;
         }
-        const struct echos_dirent *entry = &entries[index];
-        bool directory = entry->type == ECHOS_DIRENT_DIRECTORY;
-        char size[32];
-        if (directory) {
-            copy_text(size, sizeof(size), "dir");
-        } else {
-            format_size(size, entry->size);
+        struct gfx_rect area = {cell_x, cell_y, GRID_CELL, GRID_CELL};
+        if (entry == selected) {
+            gx_round(surface, area, 10,
+                     gfx_blend(theme->accent, theme->window, 60));
+        } else if (row == hot_row) {
+            gx_round(surface, area, 10, theme->hot);
         }
-        bool is_selected = slot == selected;
-        gx_list_row(surface, row_rect(row),
-                    directory ? GX_ICON_FOLDER : GX_ICON_FILE, entry->name,
-                    size, is_selected, slot == hot_row, theme);
+        bool directory = entries[entry].type == ECHOS_DIRENT_DIRECTORY;
+        gx_icon(surface, cell_x + GRID_CELL / 2 - 20, cell_y + 16, 40,
+                directory ? GX_ICON_FOLDER : GX_ICON_FILE,
+                directory ? theme->accent_bright : theme->dim);
+        gx_text_fit(surface, cell_x + 4, cell_y + GRID_CELL - 18,
+                    GRID_CELL - 8, entries[entry].name, 1, theme->text);
     }
-
-    if (count == 0) {
-        const char *message = "no entries in this directory";
-        if (status_bad) {
-            message = status;
-        } else if (search_length != 0) {
-            message = "no entry matches the search";
-        }
-        gfx_text(surface, content_x() + 8, rows_top() + 16, message, 1,
-                 status_bad ? theme->bad : theme->dim);
-    }
-
-    if (count > visible) {
-        gx_scrollbar(surface,
-                     (struct gfx_rect){width - 12, rows_top(), 6,
-                                       rows_visible() * ROW - 6},
-                     (uint32_t)scroll, (uint32_t)visible, (uint32_t)count,
-                     theme);
+    if (rows == 0) {
+        gfx_text(surface, left + 20, top + 10,
+                 is_searching() ? "No item matches the search"
+                                : "This folder is empty",
+                 1, theme->dim);
     }
 }
 
-static void draw_preview(struct gfx_surface *surface, int32_t width) {
-    struct gfx_rect card = {content_x(), rows_top(), width - 12 - content_x(),
-                            FILES_H - rows_top() - FOOTER - 8};
-    gx_card(surface, card, theme);
-    gfx_text_tracked(surface, card.x + 18, card.y + 16, preview_name, 1, 1,
-                     theme->text);
-    gfx_fill_rect(surface,
-                  (struct gfx_rect){card.x + 18, card.y + 34, card.w - 36, 1},
+static void draw_info(struct gfx_surface *surface, int32_t left, int32_t top,
+                      int32_t height) {
+    gfx_fill_rect(surface, (struct gfx_rect){left, HEAD, INFO_W,
+                                             height - HEAD - FOOTER},
+                  gfx_blend(theme->surface, theme->window, 120));
+    gfx_fill_rect(surface, (struct gfx_rect){left, HEAD, 1,
+                                             height - HEAD - FOOTER},
                   theme->border);
-    for (int32_t line = 0; line < preview_count; line++) {
-        gfx_text(surface, card.x + 18, card.y + 48 + line * 14,
-                 preview_lines[line], 1, theme->dim);
+    int32_t x = left + 16;
+    int32_t width = INFO_W - 32;
+    int32_t entry = visible_at(selected);
+    if (entry < 0) {
+        gfx_text(surface, x, top + 8, "No selection", 1, theme->dim);
+        return;
     }
-    gfx_text(surface, card.x + 18, card.y + card.h - 22,
-             "Read through the VFS. Escape returns to the directory.", 1,
+    bool directory = entries[entry].type == ECHOS_DIRENT_DIRECTORY;
+    gx_icon(surface, x, top, 36,
+             directory ? GX_ICON_FOLDER : GX_ICON_FILE,
+             directory ? theme->accent_bright : theme->dim);
+    text_bold(surface, x, top + 44, entries[entry].name, theme->text);
+    char size[32];
+    format_size(size, sizeof(size), entries[entry].size);
+    gfx_text(surface, x, top + 62, directory ? "Folder" : "Document", 1,
              theme->dim);
-}
+    gfx_text(surface, x, top + 78, size, 1, theme->dim);
 
-static void draw_menu(struct gfx_surface *surface) {
-    struct gfx_rect menu = menu_rect();
-    gx_shadow(surface, menu, 8, 6, 100);
-    gx_round(surface, menu, 8, theme->floating);
-    gx_round_outline(surface, menu, 8, theme->border);
-    const char *labels[2] = {"Open", "Delete"};
-    for (int32_t row = 0; row < 2; row++) {
-        struct gfx_rect area = {menu.x + 4, menu.y + 6 + row * 24,
-                                menu.w - 8, 24};
-        gx_row(surface, area, labels[row],
-               row == menu_entry - 100, row == menu_entry - 100, theme);
-        gx_icon(surface, area.x + 6, area.y + 5, 14,
-                row == 0 ? GX_ICON_FILE : GX_ICON_DISK, theme->dim);
-        gfx_text(surface, area.x + 26, area.y + 8, labels[row], 1,
-                 theme->text);
-    }
-}
-
-static void draw(struct gx_window *window) {
-    struct gfx_surface *surface = &window->surface;
-    gfx_fill(surface, theme->window);
-
-    /* Header: the application name, a subtitle and the search field. */
-    gfx_fill_rect(surface, (struct gfx_rect){0, 0, window->width, HEAD},
-                  theme->header);
-    gx_icon(surface, 18, 14, 26, GX_ICON_FOLDER, theme->accent_bright);
-    gfx_text(surface, 54, 16, "Files", 2, theme->text);
-    gfx_text(surface, 54, 36, "the EchOS virtual filesystem", 1, theme->dim);
-    gx_search_field(surface, search_rect(), search, searching, theme);
-
-    /* Sidebar: the root and the directories that really exist there. */
-    gfx_fill_rect(surface, (struct gfx_rect){0, HEAD, SIDEBAR_W,
-                                            window->height - HEAD},
-                  theme->panel);
-    gfx_text_tracked(surface, 18, HEAD + 14, "PLACES", 1, 1, theme->dim);
-    struct gfx_rect root = place_rect(0);
-    gx_sidebar_item(surface, root, GX_ICON_DISK, "Root", hot_place == -1 &&
-                        strcmp(current, "/") == 0, false, theme);
-    for (int32_t index = 0; index < place_count && index < 5; index++) {
-        bool here = false;
-        int32_t length = text_length(current);
-        if (current[0] == '/' &&
-            (int32_t)text_length(places[index]) == length - 1) {
-            here = true;
-            for (int32_t at = 0; at < length - 1; at++) {
-                if (current[at + 1] != places[index][at]) {
-                    here = false;
-                    break;
-                }
-            }
-        }
-        gx_sidebar_item(surface, place_rect(index + 1), GX_ICON_FOLDER,
-                         places[index], here, hot_place == index, theme);
-    }
     gfx_fill_rect(surface,
-                  (struct gfx_rect){SIDEBAR_W, HEAD, 1, window->height - HEAD},
-                  theme->border);
+                  (struct gfx_rect){x, top + 102, width, 1}, theme->border);
 
-    /* Breadcrumb and the rows, or the preview that replaced them. */
-    gx_breadcrumb(surface,
-                  (struct gfx_rect){content_x(), HEAD + 6, content_w() - 4, 20},
-                  current, theme);
-    gfx_fill_rect(surface,
-                  (struct gfx_rect){content_x(), HEAD + BREADCRUMB,
-                                    content_w(), 1},
-                  theme->border);
     if (preview_open) {
-        draw_preview(surface, window->width);
-    } else {
-        draw_rows(surface, window->width);
-    }
-
-    /* Footer: the status and the keys. */
-    gfx_fill_rect(surface,
-                  (struct gfx_rect){0, window->height - FOOTER, window->width,
-                                    FOOTER},
-                  theme->panel);
-    gfx_fill_rect(surface,
-                  (struct gfx_rect){0, window->height - FOOTER, window->width,
-                                    1},
-                  theme->border);
-    if (status[0] != '\0') {
-        gx_text_fit(surface, 14, window->height - 19, window->width - 460,
-                     status, 1, status_bad ? theme->bad : theme->good);
-    } else if (selected >= 0 && selected < visible_count()) {
-        int32_t index = visible_entry(selected);
-        if (index >= 0) {
-            gx_text_fit(surface, 14, window->height - 19,
-                         window->width - 460, entries[index].name, 1,
+        gfx_text_tracked(surface, x, top + 112, "PREVIEW", 1, 2,
+                         theme->dim);
+        int32_t y = top + 132;
+        for (int32_t line = 0; line < preview_count; line++) {
+            gx_text_fit(surface, x, y, width, preview_lines[line], 1,
                          theme->text);
+            y += 13;
         }
+    } else if (directory) {
+        gfx_text(surface, x, top + 116,
+                 "Open to list this folder", 1, theme->dim);
+    } else {
+        gfx_text(surface, x, top + 116,
+                 "No text preview for this file", 1, theme->dim);
     }
-    gfx_text(surface, window->width - 344, window->height - 19,
-             "Enter open   Delete remove   r refresh   q quit", 1, theme->dim);
+    (void)preview_name;
+}
 
-    if (menu_open) {
-        draw_menu(surface);
-    }
-
+static void draw_dialogs(struct gfx_surface *surface, int32_t width,
+                         int32_t height) {
     if (confirming) {
         gx_scrim(surface, theme);
-        struct gfx_rect dialog = dialog_rect();
-        gx_dialog(surface, dialog, "DELETE THIS ENTRY","",
-                  "The VFS unlink() removes it for good. This cannot be undone.",
-                  theme);
+        struct gfx_rect card = {width / 2 - 190, height / 2 - 92, 380, 184};
+        char line[96];
+        line[0] = '\0';
+        append(line, sizeof(line), "This removes ");
         if (confirm_entry >= 0 && confirm_entry < entry_count) {
-            gx_text_fit(surface, dialog.x + 22, dialog.y + 70, dialog.w - 44,
-                         entries[confirm_entry].name, 1, theme->text);
+            append(line, sizeof(line), entries[confirm_entry].name);
         }
-        gx_dialog_button(surface, dialog_confirm(), "Delete", false, false,
-                         theme);
-        gfx_fill_rect(surface,
-                      (struct gfx_rect){dialog_confirm().x,
-                                        dialog_confirm().y,
-                                        dialog_confirm().w,
-                                        dialog_confirm().h},
-                      theme->bad);
-        gfx_text(surface, dialog_confirm().x + 18, dialog_confirm().y + 11,
-                 "Delete", 1, 0xFFFFFFu);
-        gx_dialog_button(surface, dialog_cancel(), "Cancel", false, false,
-                         theme);
+        gx_dialog(surface, card, "Delete permanently?", line,
+                  "The data is removed through the VFS and cannot be recovered.",
+                  theme);
+        gx_dialog_button(surface,
+                         (struct gfx_rect){card.x + card.w - 220,
+                                           card.y + card.h - 48, 96, 30},
+                         "Cancel", false, false, theme);
+        gx_dialog_button(surface,
+                         (struct gfx_rect){card.x + card.w - 112,
+                                           card.y + card.h - 48, 96, 30},
+                         "Delete", true, false, theme);
+        return;
     }
-    gx_present(window);
+    if (editing != EDIT_NONE) {
+        gx_scrim(surface, theme);
+        struct gfx_rect card = {width / 2 - 180, height / 2 - 74, 360, 148};
+        gx_dialog(surface, card,
+                  editing == EDIT_NEW_FOLDER ? "New folder" : "Rename item",
+                  "Type a name and press Enter.",
+                  "Escape cancels without changing the volume.", theme);
+        struct gfx_rect field = {card.x + 22, card.y + 84, card.w - 44, 30};
+        gx_search_field(surface, field, edit_text, true, theme);
+        return;
+    }
+    if (menu_open) {
+        struct gfx_rect menu = {menu_x, menu_y, 180, 4 * 26 + 8};
+        gx_shadow(surface, menu, DS_RADIUS_CARD, 8, 110);
+        gx_round(surface, menu, DS_RADIUS_CARD, theme->floating);
+        gx_round_outline(surface, menu, DS_RADIUS_CARD, theme->border);
+        static const char *items[] = {"Open", "Rename", "Copy", "Delete"};
+        for (int32_t index = 0; index < 4; index++) {
+            gx_menu_row(surface,
+                        (struct gfx_rect){menu.x + 4, menu.y + 4 + index * 26,
+                                          menu.w - 8, 25},
+                        items[index], "", true, false, theme);
+        }
+    }
 }
 
-/* ---- actions ------------------------------------------------------------ */
+/* The one window of the application, kept as a file-static so the drawing
+ * helpers do not need it passed through every call. */
+static struct gx_window *files_window;
 
-static void activate(int32_t row) {
-    int32_t index = visible_entry(row);
-    if (index < 0) {
-        return;
+static void redraw(void) {
+    struct gfx_surface *surface = &files_window->surface;
+    int32_t width = files_window->width;
+    int32_t height = files_window->height;
+    gfx_fill(surface, theme->window);
+
+    draw_header(surface, width);
+    draw_sidebar(surface, height);
+    int32_t left = SIDEBAR_W;
+    int32_t right = info_open ? width - INFO_W : width;
+    draw_crumb(surface, left, right - left);
+    if (grid_view) {
+        draw_grid(surface, left, right, height);
+    } else {
+        draw_list(surface, left, right, height);
     }
-    const struct echos_dirent *entry = &entries[index];
-    if (entry->type == ECHOS_DIRENT_DIRECTORY) {
-        join(entry->name);
-        load();
-        printf("Files      : opened directory '%s'\n", current);
-        return;
+    if (info_open) {
+        draw_info(surface, right, HEAD + CRUMB_H + 16, height);
     }
-    read_preview(entry);
-    if (preview_open) {
-        printf("Files      : previewed '%s'\n", entry->name);
-    }
+
+    /* The footer: the real result of the last operation. */
+    gfx_fill_rect(surface,
+                  (struct gfx_rect){0, height - FOOTER, width, FOOTER},
+                  theme->header);
+    gfx_fill_rect(surface, (struct gfx_rect){0, height - FOOTER, width, 1},
+                  theme->border);
+    gx_text_fit(surface, 16, height - 19, width - 260, status, 1,
+                 status_bad ? theme->bad : theme->dim);
+    char counts[32];
+    counts[0] = '\0';
+    append_number(counts, sizeof(counts), (uint64_t)visible_count());
+    append(counts, sizeof(counts), " shown");
+    gfx_text(surface, width - gfx_text_width(counts, 1) - 16, height - 19,
+             counts, 1, theme->dim);
+
+    draw_dialogs(surface, width, height);
+    gx_present(files_window);
 }
 
-static void ask_delete(int32_t row) {
-    int32_t index = visible_entry(row);
-    if (index < 0) {
-        return;
+/* ---- input -------------------------------------------------------------- */
+
+static void begin_edit(enum editing kind) {
+    editing = kind;
+    edit_length = 0;
+    edit_text[0] = '\0';
+    if (kind == EDIT_RENAME) {
+        int32_t entry = visible_at(selected);
+        if (entry >= 0) {
+            copy_text(edit_text, sizeof(edit_text), entries[entry].name);
+            edit_length = text_length(edit_text);
+        }
     }
-    if (entries[index].type == ECHOS_DIRENT_DIRECTORY) {
-        copy_text(status, sizeof(status), "the VFS cannot remove a directory");
-        status_bad = true;
-        return;
-    }
-    confirm_entry = index;
-    confirming = true;
-    menu_open = false;
-    printf("Files      : asking to delete '%s'\n", entries[index].name);
+    printf("Files      : %s dialog\n",
+           kind == EDIT_NEW_FOLDER ? "new folder" : "rename");
 }
 
-static void handle_event(struct gx_window *window, const struct gx_event *event) {
+static void handle_key(const struct gx_event *event) {
+    if (editing != EDIT_NONE) {
+        if (event->key == 0x01) {
+            editing = EDIT_NONE;
+            return;
+        }
+        if (event->key == 0x0E) {
+            if (edit_length > 0) {
+                edit_length--;
+                edit_text[edit_length] = '\0';
+            }
+            return;
+        }
+        if (event->key == 0x1C) {
+            enum editing kind = editing;
+            editing = EDIT_NONE;
+            if (kind == EDIT_NEW_FOLDER) {
+                create_folder();
+            } else {
+                rename_selected();
+            }
+            return;
+        }
+        char ch = (char)event->character;
+        if (ch >= 32 && ch < 127 && edit_length < NAME_MAX_EDIT) {
+            edit_text[edit_length++] = ch;
+            edit_text[edit_length] = '\0';
+        }
+        return;
+    }
+
     if (confirming) {
-        if (event->type == ECHOS_GFX_EV_BUTTON && event->pressed) {
-            if (gfx_rect_contains(dialog_confirm(), event->x, event->y)) {
-                delete_selected();
-                draw(window);
-                return;
-            }
-            if (gfx_rect_contains(dialog_cancel(), event->x, event->y)) {
-                confirming = false;
-                draw(window);
-                return;
-            }
-        }
-        if (event->type == ECHOS_GFX_EV_KEY && event->pressed) {
-            if (event->key == 0x01) {
-                confirming = false;
-                draw(window);
-            } else if (event->key == 0x1C) {
-                delete_selected();
-                draw(window);
-            }
+        if (event->key == 0x01) {
+            confirming = false;
+        } else if (event->key == 0x1C) {
+            delete_selected();
         }
         return;
     }
 
     if (menu_open) {
-        if (event->type == ECHOS_GFX_EV_BUTTON && event->pressed) {
-            int32_t row = menu_row_at(event->x, event->y);
+        if (event->key == 0x01) {
             menu_open = false;
-            if (row == 0) {
-                activate(selected);
-            } else if (row == 1) {
-                ask_delete(selected);
+        }
+        return;
+    }
+
+    switch (event->key) {
+        case 0x01: /* Escape */
+            if (search_focus || search_length > 0) {
+                search_focus = false;
+                search_length = 0;
+                search[0] = '\0';
+                selected = 0;
+            } else if (info_open) {
+                info_open = false;
+            } else {
+                return;
             }
-            draw(window);
-            return;
-        }
-        if (event->type == ECHOS_GFX_EV_KEY && event->pressed) {
-            menu_open = false;
-            draw(window);
-        }
-        return;
-    }
-
-    if (event->type == ECHOS_GFX_EV_MOVE) {
-        int32_t row = row_at(event->x, event->y);
-        int32_t place = place_at(event->x, event->y);
-        if (row != hot_row || place != hot_place) {
-            hot_row = row;
-            hot_place = place;
-            draw(window);
-        }
-        return;
-    }
-
-    if (event->type == ECHOS_GFX_EV_BUTTON && event->pressed) {
-        if (gfx_rect_contains(search_rect(), event->x, event->y)) {
-            searching = true;
-            draw(window);
-            return;
-        }
-        searching = false;
-        if (event->key == 2) {
-            int32_t row = row_at(event->x, event->y);
-            if (row >= 0) {
-                selected = row;
-                menu_entry = 100;
-                menu_rect();
-                menu_x = event->x;
-                menu_y = event->y;
-                if (menu_x + 132 > FILES_W) {
-                    menu_x = FILES_W - 136;
+            break;
+        case 0x48: /* Up */
+            if (selected > 0) {
+                selected--;
+                if (!grid_view) {
+                    load_preview(visible_at(selected));
                 }
-                if (menu_y + 60 > FILES_H) {
-                    menu_y = FILES_H - 64;
-                }
-                menu_open = true;
             }
-            draw(window);
-            return;
-        }
-        int32_t place = place_at(event->x, event->y);
-        if (place == -1 && event->x < SIDEBAR_W) {
-            copy_text(current, sizeof(current), "/");
-            load();
-            draw(window);
-            return;
-        }
-        if (place >= 0) {
-            copy_text(current, sizeof(current), "/");
-            join(places[place]);
-            load();
-            draw(window);
-            return;
-        }
-        int32_t row = row_at(event->x, event->y);
-        if (row >= 0) {
-            selected = row;
-            activate(row);
-            draw(window);
-        }
-        return;
+            break;
+        case 0x50: /* Down */
+            if (selected + 1 < visible_count()) {
+                selected++;
+                if (!grid_view) {
+                    load_preview(visible_at(selected));
+                }
+            }
+            break;
+        case 0x4B: /* Left */
+            if (grid_view && selected > 0) {
+                selected--;
+            }
+            break;
+        case 0x4D: /* Right */
+            if (grid_view && selected + 1 < visible_count()) {
+                selected++;
+            }
+            break;
+        case 0x1C: /* Enter */
+            open_selected();
+            break;
+        case 0x0E: /* Backspace */
+            go_up();
+            break;
+        case 0x53: /* Delete */
+            if (visible_at(selected) >= 0) {
+                confirm_entry = visible_at(selected);
+                confirming = true;
+            }
+            break;
+        default:
+            break;
     }
 
-    if (event->type != ECHOS_GFX_EV_KEY || !event->pressed) {
-        return;
+    char ch = (char)event->character;
+    if (ch >= 'A' && ch <= 'Z') {
+        ch = (char)(ch - 'A' + 'a');
     }
-    if (event->key == 0x01) {
-        if (preview_open) {
-            preview_open = false;
-            draw(window);
-        } else if (search_length != 0) {
-            search_length = 0;
-            search[0] = '\0';
-            selected = 0;
-            draw(window);
-        }
-        return;
-    }
-    if (event->key == 0x0E) {
-        if (search_length != 0 && searching) {
-            search[--search_length] = '\0';
-            selected = 0;
-        } else {
-            preview_open = false;
-            parent();
-            load();
-            draw(window);
-        }
-        return;
-    }
-    if (event->key == 0x53) {
-        ask_delete(selected);
-        draw(window);
-        return;
-    }
-    if (event->key == 0x48) {
-        if (selected > 0) {
-            selected--;
-            hot_row = selected;
-            draw(window);
-        }
-        return;
-    }
-    if (event->key == 0x50) {
-        if (selected + 1 < visible_count()) {
-            selected++;
-            hot_row = selected;
-            draw(window);
-        }
-        return;
-    }
-    if (event->key == 0x1C) {
-        if (preview_open) {
-            preview_open = false;
-        } else {
-            activate(selected);
-        }
-        draw(window);
-        return;
-    }
-    char character = (char)event->character;
-    if (character == '/') {
-        searching = true;
-        draw(window);
-        return;
-    }
-    if (character == 'r' && !searching) {
-        load();
-        printf("Files      : reloaded '%s'\n", current);
-        draw(window);
-        return;
-    }
-    if (searching && character >= 32 && character < 127 &&
-        search_length < SEARCH_MAX) {
-        char lower = character;
-        if (lower >= 'A' && lower <= 'Z') {
-            lower = (char)(lower - 'A' + 'a');
-        }
+    if (ch == 'q' && !search_focus) {
+        exit(0);
+    } else if (ch == 'n') {
+        begin_edit(EDIT_NEW_FOLDER);
+    } else if (ch == 'r') {
+        begin_edit(EDIT_RENAME);
+    } else if (ch == 'c') {
+        copy_selected();
+    } else if (ch == 'x') {
+        cut_selected();
+    } else if (ch == 'v') {
+        paste_clipboard();
+    } else if (ch == 'i') {
+        info_open = !info_open;
+    } else if (ch == 'g') {
+        grid_view = !grid_view;
+        printf("Files      : %s view\n", grid_view ? "grid" : "list");
+    } else if (ch == '/') {
+        search_focus = true;
+    } else if (ch == 0x7F && search_length > 0) {
+        search_length--;
+        search[search_length] = '\0';
+    } else if (search_focus && ch >= 32 && ch < 127 &&
+               search_length < SEARCH_MAX) {
+        char lower = ch;
         search[search_length++] = lower;
         search[search_length] = '\0';
         selected = 0;
-        draw(window);
+    }
+}
+
+static void handle_event(const struct gx_event *event) {
+    if (event->type == ECHOS_GFX_EV_KEY && event->pressed) {
+        handle_key(event);
+        redraw();
+        return;
+    }
+    if (event->type == ECHOS_GFX_EV_WHEEL) {
+        int32_t rows = visible_count();
+        if (event->pressed && scroll + 1 < rows) {
+            scroll++;
+        } else if (!event->pressed && scroll > 0) {
+            scroll--;
+        }
+        redraw();
+        return;
+    }
+    if (event->type == ECHOS_GFX_EV_MOVE) {
+        int32_t hot = -1;
+        if (event->x >= SIDEBAR_W && event->y >= HEAD + CRUMB_H &&
+            event->y < files_window->height - FOOTER && !grid_view) {
+            int32_t row = (event->y - (HEAD + CRUMB_H + 8)) / ROW + scroll;
+            if (row >= 0 && row < visible_count()) {
+                hot = row;
+            }
+        }
+        int32_t place = -1;
+        if (event->x < SIDEBAR_W && event->y >= HEAD + 30) {
+            int32_t index = (event->y - (HEAD + 36)) / 34;
+            if (index >= 0 && index < place_count) {
+                place = index;
+            }
+        }
+        if (hot != hot_row || place != hot_place) {
+            hot_row = hot;
+            hot_place = place;
+            redraw();
+        }
+        return;
+    }
+    if (event->type != ECHOS_GFX_EV_BUTTON || !event->pressed) {
+        return;
+    }
+
+    if (event->key == 2) {
+        int32_t entry = visible_at(selected);
+        if (event->x >= SIDEBAR_W && entry >= 0) {
+            menu_open = true;
+            menu_x = event->x;
+            menu_y = event->y;
+            menu_entry = selected;
+            redraw();
+        }
+        return;
+    }
+
+    if (confirming) {
+        int32_t width = files_window->width;
+        int32_t height = files_window->height;
+        struct gfx_rect cancel = {width / 2 + 190 - 220,
+                                  height / 2 - 92 + 136, 96, 30};
+        struct gfx_rect remove = {width / 2 + 190 - 112,
+                                  height / 2 - 92 + 136, 96, 30};
+        if (gx_hit(cancel, event->x, event->y)) {
+            confirming = false;
+        } else if (gx_hit(remove, event->x, event->y)) {
+            delete_selected();
+        }
+        redraw();
+        return;
+    }
+
+    if (menu_open) {
+        struct gfx_rect menu = {menu_x, menu_y, 180, 4 * 26 + 8};
+        if (gx_hit(menu, event->x, event->y)) {
+            int32_t index = (event->y - menu.y - 4) / 26;
+            selected = menu_entry;
+            menu_open = false;
+            if (index == 0) {
+                open_selected();
+            } else if (index == 1) {
+                begin_edit(EDIT_RENAME);
+            } else if (index == 2) {
+                copy_selected();
+            } else if (index == 3) {
+                confirm_entry = menu_entry;
+                confirming = true;
+            }
+        } else {
+            menu_open = false;
+        }
+        redraw();
+        return;
+    }
+
+    /* Toolbar. */
+    int32_t width = files_window->width;
+    int32_t right = width - 16;
+    struct gfx_rect search_rect = {right - 200, 14, 200, 30};
+    if (gx_hit(search_rect, event->x, event->y)) {
+        search_focus = true;
+        redraw();
+        return;
+    }
+    right -= 212;
+    struct gfx_rect info = {right - 32, 14, 32, 30};
+    if (gx_hit(info, event->x, event->y)) {
+        info_open = !info_open;
+        redraw();
+        return;
+    }
+    right -= 40;
+    struct gfx_rect view = {right - 32, 14, 32, 30};
+    if (gx_hit(view, event->x, event->y)) {
+        grid_view = !grid_view;
+        redraw();
+        return;
+    }
+
+    if (event->x < SIDEBAR_W && event->y >= HEAD + 30) {
+        int32_t index = (event->y - (HEAD + 36)) / 34;
+        if (index >= 0 && index < place_count) {
+            char path[PATH_MAX_LEN];
+            if (places[index][0] == '/' && places[index][1] == '\0') {
+                copy_text(path, sizeof(path), "/");
+            } else {
+                path[0] = '/';
+                copy_text(path + 1, sizeof(path) - 1, places[index]);
+            }
+            search_length = 0;
+            search[0] = '\0';
+            search_focus = false;
+            load_directory(path);
+            redraw();
+        }
+        return;
+    }
+
+    if (event->x >= SIDEBAR_W && event->y >= HEAD + CRUMB_H &&
+        event->y < files_window->height - FOOTER) {
+        if (grid_view) {
+            int32_t per_row = (width - SIDEBAR_W - 24) / GRID_CELL;
+            if (per_row < 1) {
+                per_row = 1;
+            }
+            int32_t column = (event->x - SIDEBAR_W - 12) / GRID_CELL;
+            int32_t row = (event->y - (HEAD + CRUMB_H + 14)) / (GRID_CELL + 14);
+            int32_t index = row * per_row + column;
+            if (index >= 0 && index < visible_count()) {
+                selected = index;
+                load_preview(visible_at(selected));
+            }
+        } else {
+            int32_t row = (event->y - (HEAD + CRUMB_H + 8)) / ROW + scroll;
+            if (row >= 0 && row < visible_count()) {
+                selected = row;
+                load_preview(visible_at(selected));
+            }
+        }
+        redraw();
     }
 }
 
@@ -858,44 +1219,37 @@ int main(int argc, char **argv, char **envp) {
     (void)argc;
     (void)argv;
     (void)envp;
+
     if (gx_connect() != 0) {
-        printf("Files      : no graphics server\n");
+        printf("Files      : no graphics server (%d)\n", errno);
         return 1;
     }
-    if (gx_prefs_load(&prefs) == 0 && prefs.light) {
+    (void)gx_prefs_load(&prefs);
+    if (prefs.light) {
         theme = &gx_light;
     }
-    struct gx_window *window = gx_open("Files", FILES_W, FILES_H);
-    if (window == NULL) {
-        printf("Files      : could not open a window (%d)\n", errno);
+
+    files_window = gx_open("Files", FILES_W, FILES_H);
+    if (files_window == NULL) {
+        printf("Files      : could not create its window (%d)\n", errno);
         return 1;
     }
-    gx_move(window, 150, 110);
+    printf("Files      : window %ux%u, VFS browsing in ring 3\n", FILES_W,
+           FILES_H);
+
     load_places();
-    load();
-    printf("Files      : window %u (pid %d), %d entries in '%s'\n", window->id,
-           getpid(), entry_count, current);
-    draw(window);
+    load_directory("/");
+    redraw();
 
     for (;;) {
         struct gx_event event;
-        int waited = gx_wait(window, &event, 200);
-        if (waited < 0) {
-            break;
+        while (gx_poll(files_window, &event) > 0) {
+            if (event.type == ECHOS_GFX_EV_CLOSE) {
+                gx_close(files_window);
+                return 0;
+            }
+            handle_event(&event);
         }
-        if (waited == 0) {
-            continue;
-        }
-        if (event.type == ECHOS_GFX_EV_CLOSE) {
-            printf("Files      : close requested, exiting\n");
-            break;
-        }
-        if (event.type == ECHOS_GFX_EV_KEY && event.pressed &&
-            (event.character == 'q' && !searching && !confirming)) {
-            break;
-        }
-        handle_event(window, &event);
+        sleep_ms(6);
     }
-    gx_close(window);
-    return 0;
 }

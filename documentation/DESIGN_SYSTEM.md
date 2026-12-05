@@ -8,6 +8,53 @@ Everything here is implemented in C in `user/include/echos/design.h`,
 `user/lib/gui.c`; there is no stylesheet, no theme file format and no runtime
 theme engine beyond the two palettes.
 
+## The 2026 redesign: "Aurora Glass"
+
+The desktop was rebuilt around a Sequoia-inspired language while staying an
+original EchOS identity. The tokens in `user/include/echos/design.h` are the
+single source of truth:
+
+- **Colour** — deep navy/graphite wallpaper (`DS_BG_TOP`/`DS_BG_BOTTOM`),
+  translucent glass (`DS_GLASS`, `DS_FLOATING`, `DS_GLASS_EDGE`) blended over
+  the wallpaper itself, one accent (`DS_ACCENT`) with cyan and violet
+  alternates, and semantic good/warn/danger roles.
+- **Shape** — `DS_RADIUS_PANEL` (20) for floating panels, `DS_RADIUS_CARD` (12)
+  for cards and controls, `DS_CONTROL_SIZE` (12) traffic lights inset 18 px and
+  spaced 20 px on a 32 px title bar.
+- **Space** — `DS_SPACE_*` steps of 4, 8, 12, 16, 20, 24 and 32 px; the menu bar
+  is 30 px, the dock 72 px tall with 48 px icons and 58 px hover icons.
+- **Type** — `DS_TYPE_*` sizes (caption 10, small 11, body 12, title 13,
+  heading 16) drawn with the toolkit's bitmap face.
+- **Motion** — `DS_ANIM_FRAMES` steps for panel reveals; every animation is
+  advanced from the shell's event loop, never from a blocking sleep.
+- **Depth** — `DS_SHADOW_*` spread/offset tokens; a shadow is only drawn when
+  the surface carries a margin for it, so a panel never shows dark notches in
+  its rounded corners.
+
+### Shell anatomy
+
+The graphics server stacks three bands: application windows at the bottom, the
+menu bar and dock above them (chrome, never focused), and the shell's launcher,
+menus, Control Centre, notifications and tooltips above chrome. Panels are real
+windows with real surfaces, so a menu is a window, not a painted overlay, and
+the dock is a real window with hit testing and hover state.
+
+Components added to the toolkit: `gx_glass` (translucent pane with a highlight
+and hairline border), `gx_segment` (two-state control), `gx_menu_row`,
+`gx_app_icon` (the five application marks plus Files, Settings, Monitor,
+Terminal, Calculator, Editor), `gx_open_chrome`, `gx_active_poll` and
+`gx_window_action` (menu-bar actions routed to the focused application).
+
+### Known limitation
+
+The Control Centre panel background (glass, border, shadow) composites, but its
+content — header, network tile, appearance segments, accent swatches, display
+and system read-outs — does not currently reach the screen. `make test-gfx`
+reports this honestly as `FAIL Control Centre draws its content`; everything
+else in the session passes. The panel's controls are wired to real subsystems
+(network state, `/SETTINGS.CFG` appearance and accent, RAM, uptime), so the
+remaining work is in the drawing path, not the behaviour.
+
 ## Colour tokens
 
 | Token | Value | Used for |

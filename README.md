@@ -32,7 +32,7 @@ it at runtime.
 | 15 / 16 | Writable storage (AHCI write path, FAT32 mutation, shell `>`/`>>`) and storage reliability (atomic append, failure-safe truncation, mount validation, LBA28/48) | implemented; the storage suites were not re-run in the session that added Milestone 19 |
 | 18 | Signals, TTY, process groups, sessions and shell job control | implemented; its suites were not re-run in the session that added Milestone 19 |
 | 19 | Graphics engine, window manager and desktop shell: surfaces, rasterisers, alpha blending, bitmap text, a software compositor (z-order, focus, decorations, damage, partial present), a panel with launcher and live counters, three applications and a save-under cursor | implemented and **tested in QEMU (BIOS)**: 72 pixel-exact boot checks on both firmwares, plus `make test-desktop`, which injects real mouse/keyboard input and compares real 1280x800 screendumps |
-| 20 | User-space graphics architecture and the EchOS design system: the graphics server, the desktop shell and three GUI applications run in ring 3, drawn on a dark futuristic design system (design tokens, a deterministic wallpaper, a floating dock, rounded panels with blended corners, a component library and a 14-icon set); the kernel keeps only shared-memory objects, bounded message queues, one screen mapping and drained PS/2 input | implemented and **tested in QEMU (BIOS)**: `make test-gfx` boots entry 7, injects real mouse/keyboard input, compares real 1280x800 screendumps and asserts the serial log (search filter, three applications, close box, force quit, accent persistence and kernel cleanup); the exception suite passes. The UEFI graphics session is **not verified** |
+| 20 | User-space graphics architecture and the EchOS design system (redesigned 2026, "Aurora Glass"): a 30 px menu bar with dropdown menus and a Control Centre entry, a floating glass dock with hover, tooltips and running indicators, a launcher, six applications (Files, Settings, System Monitor, Terminal, Calculator, Text Editor) on one component library, translucent panels and a three-band window stack; the graphics server, the desktop shell and six GUI applications run in ring 3, the kernel keeps only shared-memory objects, bounded message queues and one screen mapping | implemented; **tested in QEMU (BIOS)** with `make test-gfx`: 32 of 33 checks pass (boot geometry, menu bar dropdown, launcher, Files and Settings launches, dock glass, zoom/restore/minimise, shell survival); the Control Centre content check fails — the panel glass draws but its rows do not. The UEFI graphics session and the memory-leak sweep were not run for this redesign |
 
 | 10 | multiprocessor scheduling and USB are still not started |
 
@@ -219,6 +219,22 @@ pixels the test describes.
 ![The launcher with the search field and the application rows](documentation/screenshots/gfx-launcher.png)
 
 ![The Files window with its sidebar and a real VFS listing](documentation/screenshots/gfx-files.png)
+
+The 2026 redesign adds the menu bar, the floating dock with tooltips and
+running indicators, the Control Centre entry, a six-page Settings window and
+the Terminal, Calculator and Editor applications. These frames come from the
+`make test-gfx` session:
+
+![The menu bar and the File dropdown](documentation/screenshots/gfx-menu.png)
+
+![The floating dock and the launcher panel](documentation/screenshots/gfx-launcher.png)
+
+![Files with the redesigned sidebar, toolbar and list](documentation/screenshots/gfx-files.png)
+
+![A minimised Files window and the running indicator in the dock](documentation/screenshots/gfx-minimised.png)
+
+The frames below this point are from the earlier, pre-redesign shell.
+
 
 ![The System Monitor with stat cards, a sparkline and the process table](documentation/screenshots/gfx-app.png)
 

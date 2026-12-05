@@ -26,7 +26,7 @@ struct echos_input_event;
 
 #define GFX_SHM_MAX       32u   /* live shared memory objects                  */
 #define GFX_SHM_PAGES_MAX 1024u /* 4 MiB per object                           */
-#define GFX_ATTACH_MAX    8u    /* objects one process may map at once         */
+#define GFX_ATTACH_MAX    32u   /* objects one process may map at once         */
 #define GFX_QUEUE_SLOTS   16u   /* messages a process may have pending         */
 
 /* The framebuffer is mapped far below the mmap window, at a fixed address

@@ -1,5 +1,36 @@
 # Testing the graphics session
 
+## The redesigned session (2026)
+
+`scripts/test-gfx.sh` was rewritten for the new shell. It boots entry 7, drives
+the desktop with real pointer input and checks both the serial log and the
+pixels of every screendump:
+
+1. boot — the graphics server and shell start; the menu bar is 1280x30; the
+   dock is a floating panel with six tiles; the dock glass is measurably
+   lighter than the wallpaper behind it; the wallpaper is drawn at both edges.
+2. menu bar — clicking *File* opens a real dropdown window; the menu panel has
+   visible pixels below the title.
+3. dock — the logo opens the launcher above the dock; the panel draws.
+4. launching — the Files tile forks `FILES.ELF`, which creates its own window.
+5. Control Centre — the panel opens; its glass is brighter than the desktop
+   underneath; its content is checked separately (currently failing, see
+   `documentation/DESIGN_SYSTEM.md`).
+6. Settings — launches from the dock and reports its six pages.
+7. decorations — zoom, restore and minimise each reach the window manager,
+   confirmed by the server's own log lines.
+
+The harness positions the pointer with a closed loop: the guest sees a relative,
+accelerated PS/2 mouse, so every move is walked in short steps and the graphics
+server's middle-button position report (`GfxServer : pointer (x,y)`) is read
+back from the serial log before the click is sent. Screendumps are repeated
+until two frames agree, so a capture never lands halfway through a composition.
+
+A run takes about two minutes and leaves `build/serial-gfx.log` and
+`build/gfx/frame-*.ppm` behind; the images used in the README are converted
+from those frames.
+
+
 `scripts/test-gfx.sh` boots the ISO in QEMU on the graphics entry
 (`echos.gfx=1`) and then drives the session through QEMU's **monitor**
 protocol with real injected input and real screendumps. It is a Makefile

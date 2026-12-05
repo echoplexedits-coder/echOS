@@ -646,6 +646,8 @@ struct echos_msg {
 #define ECHOS_GFX_PING      11 /* client -> server: are you there?       */
 #define ECHOS_GFX_ACTIVATE  12 /* desktop -> server: raise pid x's window */
 #define ECHOS_GFX_VISIBLE   13 /* client -> server: show or hide in flags */
+#define ECHOS_GFX_ACTIVE    14 /* server -> desktop: the focused app changed  */
+#define ECHOS_GFX_ACTION    15 /* desktop -> server: minimise/zoom/close app  */
 
 /* Event kinds in an ECHOS_GFX_EVENT message (field `flags`). */
 #define ECHOS_GFX_EV_KEY     1

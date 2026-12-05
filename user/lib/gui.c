@@ -29,6 +29,9 @@
 #include <echos/gui.h>
 #include <echos/unistd.h>
 #include <echos/errno.h>
+#include <echos/runtime.h>
+
+static bool shadow_room(const struct gfx_surface *surface, struct gfx_rect r);
 
 /* ---- themes -------------------------------------------------------------- */
 
@@ -53,6 +56,9 @@ const struct gx_theme gx_dark = {
     .warn = DS_WARNING,
     .shadow = 0x000000u,
     .scrim = 0x000000u,
+    .glass = DS_GLASS,
+    .glass_edge = DS_GLASS_EDGE,
+    .mint = DS_MINT,
 };
 
 const struct gx_theme gx_light = {
@@ -76,9 +82,13 @@ const struct gx_theme gx_light = {
     .warn = 0xB57914u,
     .shadow = 0x000000u,
     .scrim = 0x000000u,
+    .glass = 0xDDE4EEu,
+    .glass_edge = 0xFFFFFFu,
+    .mint = 0x198A60u,
 };
 
 static uint32_t gx_server;
+static uint32_t gx_open_chrome_flag;
 static int32_t screen_width;
 static int32_t screen_height;
 static struct gx_window windows[GX_MAX_WINDOWS];
@@ -90,6 +100,11 @@ struct inbox_event {
 
 static struct inbox_event inbox[GX_INBOX];
 static uint32_t inbox_count;
+
+/* The most recent focus report from the server (ECHOS_GFX_ACTIVE). */
+static bool active_pending;
+static uint32_t active_pid;
+static char active_title[48];
 
 static void zero(void *data, uint64_t length) {
     uint8_t *bytes = data;
@@ -249,12 +264,29 @@ int gx_server_pid(void) {
     return (int)gx_server;
 }
 
+/*
+ * The kernel's queue is bounded: a burst of requests (a window being drawn
+ * step by step, an animation, a drag) can find it momentarily full. A full
+ * queue is backpressure, not an error, so a request is retried for a short,
+ * bounded time instead of being dropped -- losing the last PRESENT of a
+ * window is what leaves a half-drawn panel on the screen.
+ */
 static int send(struct echos_gfx_msg *message) {
     if (gx_server == 0) {
         errno = ENOENT;
         return -1;
     }
-    return msg_send((int)gx_server, message, sizeof(*message)) < 0 ? -1 : 0;
+    for (int attempt = 0; attempt < 40; attempt++) {
+        if (msg_send((int)gx_server, message, sizeof(*message)) >= 0) {
+            return 0;
+        }
+        if (errno != EAGAIN) {
+            return -1;
+        }
+        sleep_ms(1);
+    }
+    errno = EAGAIN;
+    return -1;
 }
 
 static void queue_event(const struct echos_gfx_msg *message) {
@@ -287,6 +319,10 @@ static void drain(void) {
         copy_message(&message, &raw);
         if (message.type == ECHOS_GFX_EVENT) {
             queue_event(&message);
+        } else if (message.type == ECHOS_GFX_ACTIVE) {
+            active_pid = message.window;
+            copy_text(active_title, sizeof(active_title), message.title);
+            active_pending = true;
         }
     }
 }
@@ -309,6 +345,10 @@ static int receive(struct echos_gfx_msg *message, uint32_t tries,
             }
             if (message->type == ECHOS_GFX_EVENT) {
                 queue_event(message);
+            } else if (message->type == ECHOS_GFX_ACTIVE) {
+                active_pid = message->window;
+                copy_text(active_title, sizeof(active_title), message->title);
+                active_pending = true;
             }
         }
         if (attempt + 1 < tries) {
@@ -400,6 +440,7 @@ struct gx_window *gx_open(const char *title, int32_t width, int32_t height) {
     request.type = ECHOS_GFX_CREATE;
     request.width = width;
     request.height = height;
+    request.flags = gx_open_chrome_flag;
     copy_text(request.title, sizeof(request.title), title);
     if (send(&request) < 0) {
         return NULL;
@@ -407,6 +448,7 @@ struct gx_window *gx_open(const char *title, int32_t width, int32_t height) {
 
     struct echos_gfx_msg reply;
     if (receive(&reply, 400, ECHOS_GFX_CREATED) != 1) {
+        printf("gui        : no CREATED for '%s' (%d)\n", title, errno);
         if (errno == 0) {
             errno = ETIMEDOUT;
         }
@@ -424,6 +466,8 @@ struct gx_window *gx_open(const char *title, int32_t width, int32_t height) {
 
     void *base = NULL;
     if (shm_attach((int)reply.shm_id, &base) != 0 || base == NULL) {
+        printf("gui        : attach of shm %u failed (%d)\n", reply.shm_id,
+               errno);
         return NULL;
     }
 
@@ -439,6 +483,14 @@ struct gx_window *gx_open(const char *title, int32_t width, int32_t height) {
     copy_text(window->title, sizeof(window->title), title);
     gfx_wrap(&window->surface, base, width, height, width);
     gfx_fill(&window->surface, gx_dark.window);
+    return window;
+}
+
+struct gx_window *gx_open_chrome(const char *title, int32_t width,
+                                 int32_t height) {
+    gx_open_chrome_flag = 1;
+    struct gx_window *window = gx_open(title, width, height);
+    gx_open_chrome_flag = 0;
     return window;
 }
 
@@ -543,6 +595,30 @@ void gx_show(struct gx_window *window, bool visible) {
     request.type = ECHOS_GFX_VISIBLE;
     request.window = window->id;
     request.flags = visible ? 1u : 0u;
+    (void)send(&request);
+}
+
+int gx_active_poll(uint32_t *pid, char *title, uint32_t capacity) {
+    drain();
+    if (!active_pending) {
+        return 0;
+    }
+    active_pending = false;
+    if (pid != NULL) {
+        *pid = active_pid;
+    }
+    if (title != NULL && capacity > 0) {
+        copy_text(title, capacity, active_title);
+    }
+    return 1;
+}
+
+void gx_window_action(uint32_t pid, uint32_t action) {
+    struct echos_gfx_msg request;
+    zero(&request, sizeof(request));
+    request.type = ECHOS_GFX_ACTION;
+    request.window = pid;
+    request.flags = action;
     (void)send(&request);
 }
 
@@ -779,6 +855,141 @@ void gx_icon(struct gfx_surface *surface, int32_t x, int32_t y, int32_t size,
         case GX_ICON_LEAF:
             gfx_disc(surface, U(8), V(8), 3 * unit, rgb);
             gfx_ring(surface, U(8), V(8), 6 * unit, unit, rgb, 0);
+            break;
+        case GX_ICON_WIFI:
+            /* Three quarter arcs opening upwards, plus the dot. */
+            gfx_ring(surface, U(8), V(12), 8 * unit, unit, rgb, 2 | 4 | 8);
+            gfx_ring(surface, U(8), V(12), 5 * unit, unit, rgb, 2 | 4 | 8);
+            gfx_ring(surface, U(8), V(12), 2 * unit, unit, rgb, 2 | 4 | 8);
+            gfx_disc(surface, U(8), V(13), unit + 1, rgb);
+            break;
+        case GX_ICON_SLIDERS:
+            gfx_fill_rect(surface,
+                          (struct gfx_rect){U(2), V(5), 12 * unit, unit}, rgb);
+            gfx_fill_rect(surface,
+                          (struct gfx_rect){U(2), V(11), 12 * unit, unit}, rgb);
+            gfx_disc(surface, U(5), V(5) + unit / 2, 2 * unit, rgb);
+            gfx_disc(surface, U(11), V(11) + unit / 2, 2 * unit, rgb);
+            break;
+        case GX_ICON_PLUS:
+            gfx_fill_rect(surface,
+                          (struct gfx_rect){U(7), V(3), 2 * unit, 10 * unit},
+                          rgb);
+            gfx_fill_rect(surface,
+                          (struct gfx_rect){U(3), V(7), 10 * unit, 2 * unit},
+                          rgb);
+            break;
+        case GX_ICON_TRASH:
+            gfx_fill_rect(surface,
+                          (struct gfx_rect){U(3), V(4), 10 * unit, unit}, rgb);
+            gfx_fill_rect(surface,
+                          (struct gfx_rect){U(6), V(2), 4 * unit, unit}, rgb);
+            gx_round_outline(surface,
+                             (struct gfx_rect){U(4), V(5), 8 * unit,
+                                               10 * unit},
+                             2 * unit, rgb);
+            gfx_fill_rect(surface,
+                          (struct gfx_rect){U(7), V(8), unit, 4 * unit}, rgb);
+            gfx_fill_rect(surface,
+                          (struct gfx_rect){U(10), V(8), unit, 4 * unit}, rgb);
+            break;
+        case GX_ICON_BACK:
+            gfx_line(surface, U(10), V(3), U(5), V(8), thin, rgb);
+            gfx_line(surface, U(5), V(8), U(10), V(13), thin, rgb);
+            break;
+        case GX_ICON_GRID:
+            for (int32_t gy = 0; gy < 2; gy++) {
+                for (int32_t gx = 0; gx < 2; gx++) {
+                    gfx_round_rect(surface,
+                                   (struct gfx_rect){U(2 + gx * 8),
+                                                     V(2 + gy * 8),
+                                                     6 * unit, 6 * unit},
+                                   unit, rgb);
+                }
+            }
+            break;
+        case GX_ICON_LIST:
+            for (int32_t row = 0; row < 3; row++) {
+                gfx_fill_rect(surface,
+                              (struct gfx_rect){U(2), V(3 + row * 5),
+                                                2 * unit, 2 * unit},
+                              rgb);
+                gfx_fill_rect(surface,
+                              (struct gfx_rect){U(6), V(4 + row * 5),
+                                                8 * unit, unit},
+                              rgb);
+            }
+            break;
+        case GX_ICON_INFO:
+            gfx_ring(surface, U(8), V(8), 6 * unit, unit, rgb, 0);
+            gfx_fill_rect(surface,
+                          (struct gfx_rect){U(8) - unit / 2, V(4), unit,
+                                            unit * 2},
+                          rgb);
+            gfx_fill_rect(surface,
+                          (struct gfx_rect){U(8) - unit / 2, V(8), unit,
+                                            unit * 4},
+                          rgb);
+            break;
+        case GX_ICON_CALC:
+            gx_round_outline(surface,
+                             (struct gfx_rect){U(3), V(1), 10 * unit,
+                                               14 * unit},
+                             2 * unit, rgb);
+            gfx_fill_rect(surface,
+                          (struct gfx_rect){U(4), V(3), 8 * unit, 3 * unit},
+                          rgb);
+            for (int32_t row = 0; row < 3; row++) {
+                for (int32_t column = 0; column < 3; column++) {
+                    gfx_fill_rect(surface,
+                                  (struct gfx_rect){U(5 + column * 3),
+                                                    V(8 + row * 2),
+                                                    2 * unit, unit},
+                                  rgb);
+                }
+            }
+            break;
+        case GX_ICON_EDITOR:
+            gx_round_outline(surface,
+                             (struct gfx_rect){U(2), V(1), 11 * unit,
+                                               14 * unit},
+                             2 * unit, rgb);
+            gfx_fill_rect(surface,
+                          (struct gfx_rect){U(4), V(5), 6 * unit, unit}, rgb);
+            gfx_fill_rect(surface,
+                          (struct gfx_rect){U(4), V(8), 7 * unit, unit}, rgb);
+            gfx_fill_rect(surface,
+                          (struct gfx_rect){U(4), V(11), 4 * unit, unit}, rgb);
+            break;
+        case GX_ICON_BRIGHTNESS:
+            gfx_disc(surface, U(8), V(8), 3 * unit, rgb);
+            for (int32_t ray = 0; ray < 8; ray++) {
+                int32_t rx = 0;
+                int32_t ry = 0;
+                if (ray == 0) { rx = 0; ry = -6; }
+                if (ray == 1) { rx = 4; ry = -4; }
+                if (ray == 2) { rx = 6; ry = 0; }
+                if (ray == 3) { rx = 4; ry = 4; }
+                if (ray == 4) { rx = 0; ry = 6; }
+                if (ray == 5) { rx = -4; ry = 4; }
+                if (ray == 6) { rx = -6; ry = 0; }
+                if (ray == 7) { rx = -4; ry = -4; }
+                int32_t inner = 4;
+                int32_t outer = 6;
+                int32_t scale = unit * 16 / 16;
+                gfx_line(surface, U(8) + rx * inner * scale / 16,
+                         V(8) + ry * inner * scale / 16,
+                         U(8) + rx * outer * scale / 16,
+                         V(8) + ry * outer * scale / 16, thin, rgb);
+            }
+            break;
+        case GX_ICON_VOLUME:
+            gfx_fill_rect(surface,
+                          (struct gfx_rect){U(2), V(6), 3 * unit, 4 * unit},
+                          rgb);
+            gfx_line(surface, U(5), V(7), U(9), V(3), 3 * unit, rgb);
+            gfx_line(surface, U(5), V(9), U(9), V(13), 3 * unit, rgb);
+            gfx_ring(surface, U(8), V(8), 6 * unit, unit, rgb, 1 | 4 | 8);
             break;
         default:
             break;
@@ -1210,7 +1421,9 @@ void gx_sparkline(struct gfx_surface *surface, struct gfx_rect r,
 void gx_notification(struct gfx_surface *surface, struct gfx_rect r,
                      enum gx_icon_kind icon, const char *title,
                      const char *body, const struct gx_theme *theme) {
-    gx_shadow(surface, r, DS_RADIUS_CARD, 8, 100);
+    if (shadow_room(surface, r)) {
+        gx_shadow(surface, r, DS_RADIUS_CARD, 8, 100);
+    }
     gx_round(surface, r, DS_RADIUS_CARD, theme->floating);
     gx_round_outline(surface, r, DS_RADIUS_CARD, theme->border);
     gfx_fill_rect(surface, (struct gfx_rect){r.x + 1, r.y + 10, 3, r.h - 20},
@@ -1231,4 +1444,130 @@ void gx_wallpaper_under(struct gx_window *window, int32_t screen_w,
      * behind it. */
     wallpaper_sample(&window->surface, window->x, window->y, screen_w,
                      screen_h);
+}
+
+/*
+ * A shadow needs room to fall. A panel that fills its whole window has none:
+ * the shadow layers would be cut into square patches at the window's corners,
+ * which is what a dark notch in a rounded corner looks like. Only draw it when
+ * the surface carries a margin around the pane.
+ */
+static bool shadow_room(const struct gfx_surface *surface, struct gfx_rect r) {
+    int32_t margin = 12;
+    return r.x >= margin && r.y >= margin &&
+           r.x + r.w + margin <= surface->width &&
+           r.y + r.h + margin + DS_SHADOW_OFFSET <= surface->height;
+}
+
+void gx_glass(struct gfx_surface *surface, struct gfx_rect r, int32_t radius,
+              uint8_t alpha, const struct gx_theme *theme) {
+    if (shadow_room(surface, r)) {
+        gx_shadow(surface, r, radius, 10, 120);
+    }
+    gfx_round_rect_alpha(surface, r, radius, theme->glass, alpha);
+    gfx_round_rect_alpha(surface, r, radius, theme->floating,
+                         (uint8_t)(alpha / 3));
+
+    /* The top edge catches the light: one blended highlight across the
+     * straight part of the top border, shorter than the pane so it reads as
+     * a reflection rather than a second border. */
+    int32_t inset = radius + 10;
+    if (r.w > 2 * inset) {
+        gfx_fill_rect_alpha(surface,
+                            (struct gfx_rect){r.x + inset, r.y + 1,
+                                              r.w - 2 * inset, 1},
+                            theme->glass_edge, 120);
+    }
+    gx_round_outline(surface, r, radius,
+                     gfx_blend(theme->glass_edge, theme->border, 130));
+}
+
+void gx_app_icon(struct gfx_surface *surface, int32_t x, int32_t y,
+                 int32_t size, enum gx_icon_kind kind) {
+    if (size < 8) {
+        return;
+    }
+    uint32_t top = DS_ACCENT;
+    uint32_t bottom = DS_ACCENT_DEEP;
+    uint32_t glyph = 0xFFFFFFu;
+    switch (kind) {
+        case GX_ICON_FOLDER:
+            top = 0x62C8E8u;
+            bottom = 0x2E7FC8u;
+            break;
+        case GX_ICON_GEAR:
+            top = 0x8D93A8u;
+            bottom = 0x4A5268u;
+            break;
+        case GX_ICON_ACTIVITY:
+            top = 0x5EE0B2u;
+            bottom = 0x1E8E76u;
+            break;
+        case GX_ICON_TERMINAL:
+            top = 0x2B3648u;
+            bottom = 0x121A26u;
+            glyph = 0x6BE3A8u;
+            break;
+        case GX_ICON_CALC:
+            top = 0xF2B36Au;
+            bottom = 0xD27B2Cu;
+            break;
+        case GX_ICON_EDITOR:
+            top = 0x7E8CFFu;
+            bottom = 0x4249C8u;
+            break;
+        case GX_ICON_LEAF:
+            top = 0x7FC4FFu;
+            bottom = 0x2F6BD6u;
+            break;
+        default:
+            break;
+    }
+
+    struct gfx_rect tile = {x, y, size, size};
+    int32_t radius = size / 4;
+    gfx_round_rect(surface, tile, radius, bottom);
+    for (int32_t row = 0; row < size * 6 / 10; row++) {
+        int32_t inset = row < radius ? radius - gfx_isqrt((uint64_t)((int64_t)radius * radius - (int64_t)(radius - row) * (radius - row))) : 0;
+        gfx_fill_rect(surface,
+                      (struct gfx_rect){x + inset, y + row,
+                                        size - 2 * inset, 1},
+                      gfx_blend(top, bottom, (uint32_t)row * 255u / (uint32_t)(size * 6 / 10)));
+    }
+    /* A quiet specular sheen across the top third. */
+    gfx_fill_rect_alpha(surface,
+                        (struct gfx_rect){x + radius / 2, y + 2,
+                                          size - radius, size / 5},
+                        0xFFFFFFu, 26);
+    int32_t glyph_size = size * 52 / 100;
+    gx_icon(surface, x + (size - glyph_size) / 2,
+            y + (size - glyph_size) / 2, glyph_size, kind, glyph);
+}
+
+void gx_menu_row(struct gfx_surface *surface, struct gfx_rect r,
+                 const char *label, const char *shortcut, bool enabled,
+                 bool hot, const struct gx_theme *theme) {
+    if (enabled && hot) {
+        gx_round(surface, r, 6, theme->accent);
+    }
+    uint32_t colour = !enabled ? theme->dim : (hot ? 0xFFFFFFu : theme->text);
+    gfx_text(surface, r.x + 12, r.y + (r.h - 8) / 2, label, 1, colour);
+    if (shortcut != NULL && shortcut[0] != '\0') {
+        int32_t width = gfx_text_width(shortcut, 1);
+        gfx_text(surface, r.x + r.w - width - 12, r.y + (r.h - 8) / 2,
+                 shortcut, 1, hot && enabled ? 0xE9F1FFu : theme->dim);
+    }
+}
+
+void gx_segment(struct gfx_surface *surface, struct gfx_rect r,
+                const char *label, bool active, bool hot,
+                const struct gx_theme *theme) {
+    uint32_t fill = active ? theme->accent : (hot ? theme->hot : theme->button);
+    gx_round(surface, r, 7, fill);
+    if (!active) {
+        gx_round_outline(surface, r, 7, theme->border);
+    }
+    int32_t width = gfx_text_width(label, 1);
+    gfx_text(surface, r.x + (r.w - width) / 2, r.y + (r.h - 8) / 2, label, 1,
+             active ? 0xFFFFFFu : theme->text);
 }

@@ -26,7 +26,7 @@
 #include <echos/design.h>
 #include <echos/wallpaper.h>
 
-#define GX_MAX_WINDOWS 8
+#define GX_MAX_WINDOWS 10
 #define GX_TITLE_MAX   48
 #define GX_INBOX       16
 
@@ -84,6 +84,10 @@ struct gx_theme {
     uint32_t warn;
     uint32_t shadow;
     uint32_t scrim;
+    /* Glass and the supporting mint hue. */
+    uint32_t glass;
+    uint32_t glass_edge;
+    uint32_t mint;
 };
 
 extern const struct gx_theme gx_dark;
@@ -121,6 +125,14 @@ int32_t gx_screen_height(void);
 /* Open a window of `width` x `height` client pixels, or NULL with errno. */
 struct gx_window *gx_open(const char *title, int32_t width, int32_t height);
 
+/*
+ * Open a chrome window: a bar of the desktop itself (the menu bar, the
+ * dock). The server keeps chrome above application windows, never focuses
+ * it for the keyboard and never lets an application cover it.
+ */
+struct gx_window *gx_open_chrome(const char *title, int32_t width,
+                                 int32_t height);
+
 void gx_close(struct gx_window *window);
 
 /* Tell the server the buffer changed (a full present; the server composes it
@@ -138,6 +150,22 @@ void gx_show(struct gx_window *window, bool visible);
 
 /* One queued event for `window`: 1, 0 when none is waiting (-1 on error). */
 int gx_poll(struct gx_window *window, struct gx_event *event);
+
+/*
+ * The desktop shell's view of the focused application: the server reports
+ * every focus change as the owning process and the window title, so the menu
+ * bar can name the active application and send it a window action. Returns
+ * 1 and fills both when something changed, 0 when nothing is waiting.
+ */
+int gx_active_poll(uint32_t *pid, char *title, uint32_t capacity);
+
+/* Ask the server to minimise, zoom or close the focused application's
+ * window. Only the desktop shell may send it, and the server validates
+ * that (`action` is one of ECHOS_GFX_WA_*). */
+#define ECHOS_GFX_WA_MINIMISE 1u
+#define ECHOS_GFX_WA_ZOOM     2u
+#define ECHOS_GFX_WA_CLOSE    3u
+void gx_window_action(uint32_t pid, uint32_t action);
 
 /* An event the server reported for the desktop background (a click that hit
  * no window at all). Only the desktop shell receives these. */
@@ -177,6 +205,18 @@ enum gx_icon_kind {
     GX_ICON_CHEVRON,
     GX_ICON_CLOCK,
     GX_ICON_LEAF,
+    GX_ICON_WIFI,
+    GX_ICON_SLIDERS,
+    GX_ICON_PLUS,
+    GX_ICON_TRASH,
+    GX_ICON_BACK,
+    GX_ICON_GRID,
+    GX_ICON_LIST,
+    GX_ICON_INFO,
+    GX_ICON_CALC,
+    GX_ICON_EDITOR,
+    GX_ICON_BRIGHTNESS,
+    GX_ICON_VOLUME,
 };
 void gx_icon(struct gfx_surface *surface, int32_t x, int32_t y, int32_t size,
              enum gx_icon_kind kind, uint32_t rgb);
@@ -185,6 +225,37 @@ void gx_icon(struct gfx_surface *surface, int32_t x, int32_t y, int32_t size,
 void gx_text_fit(struct gfx_surface *surface, int32_t x, int32_t y,
                  int32_t width, const char *text, uint8_t scale,
                  uint32_t rgb);
+
+/*
+ * A pane of glass: a soft shadow, a translucent rounded tint that lets the
+ * wallpaper through, a one pixel highlight along the top edge and a hairline
+ * border. This is the one surface a floating panel is built from, so the
+ * dock, the menu, the launcher and the Control Centre cannot disagree about
+ * what glass looks like.
+ */
+void gx_glass(struct gfx_surface *surface, struct gfx_rect r, int32_t radius,
+              uint8_t alpha, const struct gx_theme *theme);
+
+/*
+ * The EchOS application icon: a rounded tile with a two-tone body and the
+ * app's geometric glyph, drawn inside `size` x `size` pixels. Every icon in
+ * the session is this one component, so the dock and the launcher share the
+ * exact pixels.
+ */
+void gx_app_icon(struct gfx_surface *surface, int32_t x, int32_t y,
+                 int32_t size, enum gx_icon_kind kind);
+
+/* One row of a menu: a label, an optional shortcut, an enabled state and
+ * the hot highlight. A row that cannot act is drawn dim, never silently
+ * ignored. */
+void gx_menu_row(struct gfx_surface *surface, struct gfx_rect r,
+                 const char *label, const char *shortcut, bool enabled,
+                 bool hot, const struct gx_theme *theme);
+
+/* A segment of a segmented control (Light / Dark, List / Grid). */
+void gx_segment(struct gfx_surface *surface, struct gfx_rect r,
+                const char *label, bool active, bool hot,
+                const struct gx_theme *theme);
 
 /* A card: soft shadow, rounded surface, a hairline border, and a header
  * strip with a title and an optional subtitle. */

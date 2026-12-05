@@ -96,7 +96,10 @@ sources="user/bin/hello.c \
          user/bin/desktop.c \
          user/bin/monitor.c \
          user/bin/files.c \
-         user/bin/settings.c"
+         user/bin/settings.c \
+         user/bin/calculator.c \
+         user/bin/editor.c \
+         user/bin/terminal.c"
 
 # The runtime and the GUI library are linked into every program: the
 # graphics server and the applications share one surface rasteriser and one
