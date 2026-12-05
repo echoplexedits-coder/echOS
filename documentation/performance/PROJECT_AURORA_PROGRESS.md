@@ -95,3 +95,22 @@ session ends. Do not mark an incomplete phase as complete.
 
 ### Git
 - Commit pending for AURORA II changes.
+
+## Project AURORA III — checkpoint
+
+### Completed
+- Phase Zero audit (AUDIT_AURORA_III.md).
+- Phase One: high-res timing via clock_gettime (TSC, nanoseconds) in GFXSERVER; PIT fallback documented.
+- Phase Seven (partial): native multi-window stress app (stresstest.c), 2/4/8 windows, text/alpha-heavy, periodic redraw, clean teardown.
+- Phase Ten: UEFI graphical session not validated; blocking limitation documented (TCG ~430s > 300s command limit; BIOS path passes identical code).
+- Phase Eleven: make test-gfx 33/33, make test-desktop PASS.
+- Phase Twelve: fresh ISO, SHA-256, website redeployed (preview + production verified), commit 37146b3, pushed to main and freebuff branch.
+
+### Not completed
+- Occlusion engine (Phase Four): not implemented; transparency makes naive occlusion unsafe.
+- Font anti-aliasing (Phase Three sub-item): not added.
+- Hardware vsync / double buffering: not available; documented.
+- Damage-tracking deterministic tests beyond existing suite: not added.
+- Application responsiveness instrumentation (Phase Eight): not measured.
+- Memory lifecycle repeated-cycle testing (Phase Nine): not run.
+- Per-application CPU profiling: not available in user space.
