@@ -45,15 +45,27 @@ and hairline border), `gx_segment` (two-state control), `gx_menu_row`,
 Terminal, Calculator, Editor), `gx_open_chrome`, `gx_active_poll` and
 `gx_window_action` (menu-bar actions routed to the focused application).
 
-### Known limitation
+### Shared surfaces and `fork`
 
-The Control Centre panel background (glass, border, shadow) composites, but its
-content — header, network tile, appearance segments, accent swatches, display
-and system read-outs — does not currently reach the screen. `make test-gfx`
-reports this honestly as `FAIL Control Centre draws its content`; everything
-else in the session passes. The panel's controls are wired to real subsystems
-(network state, `/SETTINGS.CFG` appearance and accent, RAM, uptime), so the
-remaining work is in the drawing path, not the behaviour.
+Every window's pixels live in a shared-memory object that the client writes and
+the graphics server reads. That invariant has one hard requirement: a mapping
+created by `shm_attach` must stay *the same frames* in every process that maps
+it, for the whole life of the window.
+
+`fork` broke it. The copy-on-write clone took every writable page in the parent
+— including the window surfaces — and made it read-only in both spaces, so the
+first store after a fork gave that process a private copy. Losses were quiet and
+selective: a window drawn before the fork kept working, while anything the shell
+drew afterwards (the Control Centre, the menu-bar clock) never reached the
+compositor, which kept showing the surface's creation-time fill. The panel
+looked like glass with no content.
+
+Shared surfaces are now mapped with `VMM_SHARED` (`kernel/include/echos/vmm.h`)
+and `vmm_space_clone_cow` keeps those pages writable and shared in the child
+instead of copying them; a fork therefore cannot detach a client from its own
+window. The shell's panels are also composed off screen and copied into the
+shared surface in one pass, so a composition that lands mid-draw sees either the
+previous frame or the next one, never a half-painted panel.
 
 ## Colour tokens
 

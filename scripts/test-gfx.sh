@@ -334,9 +334,19 @@ cc = find(r"control centre at \((\d+),(\d+)\) (\d+)x(\d+)")
 check("Control Centre button is on the menu bar", cc is not None)
 if cc:
     cx, cy, cw, ch = (int(v) for v in cc.groups())
-    check("Control Centre opens",
-          click_until(cx + cw // 2, cy + ch // 2, r"control centre opened"))
+    # One click only: a second click on the same button closes the panel again,
+    # so the open state is confirmed from the pixels instead of by retrying.
+    click(cx + cw // 2, cy + ch // 2)
+    check("Control Centre opens", await_log(r"control centre opened", 4.0))
     cc_frame = screendump("frame-control-centre.ppm")
+    header = find(r"control centre opened at \((\d+),(\d+)")
+    if header:
+        hx, hy = int(header.group(1)), int(header.group(2))
+        for _ in range(6):
+            if bright_pixels(cc_frame, hx + 16, hy + 12, 240, 40) > 40:
+                break
+            time.sleep(0.4)
+            cc_frame = screendump("frame-control-centre.ppm")
     panel = find(r"control centre opened at \((\d+),(\d+)\) (\d+)x(\d+)")
     if panel:
         px, py = int(panel.group(1)), int(panel.group(2))

@@ -13,9 +13,9 @@ pixels of every screendump:
    visible pixels below the title.
 3. dock — the logo opens the launcher above the dock; the panel draws.
 4. launching — the Files tile forks `FILES.ELF`, which creates its own window.
-5. Control Centre — the panel opens; its glass is brighter than the desktop
-   underneath; its content is checked separately (currently failing, see
-   `documentation/DESIGN_SYSTEM.md`).
+5. Control Centre — the panel opens, its glass is brighter than the desktop
+   underneath, and its header row draws visible content over that glass
+   (a bright-pixel count in the header band, not a log line).
 6. Settings — launches from the dock and reports its six pages.
 7. decorations — zoom, restore and minimise each reach the window manager,
    confirmed by the server's own log lines.

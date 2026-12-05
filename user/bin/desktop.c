@@ -199,6 +199,7 @@ static bool control_open;
 static int32_t launcher_hot;
 static int32_t launcher_reveal;
 static int32_t control_reveal;
+static int32_t control_settle;
 static int32_t dock_hot;
 static int32_t menu_hot;
 static enum menu_kind menu_open;
@@ -818,12 +819,35 @@ static void close_launcher(void) {
 /* ---- drawing: the Control Centre ---------------------------------------- */
 
 static void draw_control(void) {
-    struct gfx_surface *surface = &control->surface;
+    /*
+     * The panel is composed off screen and copied into the shared surface in
+     * one pass. The compositor reads that surface whenever it likes, so
+     * drawing into it directly let a frame be composed halfway through a
+     * draw: a panel made of glass with no content. A private canvas means the
+     * server only ever sees a finished panel.
+     */
+    static uint32_t canvas_pixels[CC_W * CC_H];
+    static struct gfx_surface canvas;
     int32_t width = control->width;
     int32_t height = control->height;
+    if (width > CC_W) {
+        width = CC_W;
+    }
+    if (height > CC_H) {
+        height = CC_H;
+    }
 
+    canvas = control->surface;
+    canvas.pixels = canvas_pixels;
+    canvas.width = width;
+    canvas.height = height;
+    canvas.stride = width;
+    canvas.clipped = false;
+    canvas.clip = (struct gfx_rect){0, 0, width, height};
+    struct gfx_surface *surface = &canvas;
 
-    gx_wallpaper_under(control, gx_screen_width(), gx_screen_height());
+    wallpaper_sample(surface, control->x, control->y, gx_screen_width(),
+                     gx_screen_height());
     uint32_t reveal = (uint32_t)control_reveal * 255u / DS_ANIM_FRAMES;
     if (reveal > 255) {
         reveal = 255;
@@ -937,15 +961,25 @@ static void draw_control(void) {
                   (struct gfx_rect){16, 428, width - 32, 1},
                   gfx_blend(theme->border, theme->glass, 100));
     gx_icon(surface, 18, 438, 14, GX_ICON_VOLUME, DS_TEXT_MUTED);
-    gfx_text(surface, 40, 441, "Sound: no audio driver", 1, DS_TEXT_MUTED);
+    gfx_text(surface, 40, 441, "Audio: no driver", 1, DS_TEXT_MUTED);
     gx_icon(surface, 190, 438, 14, GX_ICON_BRIGHTNESS, DS_TEXT_MUTED);
-    gfx_text(surface, 212, 441, "Brightness: no backlight", 1, DS_TEXT_MUTED);
+    gfx_text(surface, 212, 441, "Brightness: none", 1, DS_TEXT_MUTED);
+
+    for (int32_t row = 0; row < height; row++) {
+        uint32_t *target = control->surface.pixels +
+                           (uint64_t)row * (uint64_t)control->surface.stride;
+        const uint32_t *source = canvas_pixels + (uint64_t)row * (uint64_t)width;
+        for (int32_t column = 0; column < width; column++) {
+            target[column] = source[column];
+        }
+    }
     gx_present(control);
 }
 
 static void open_control(void) {
     control_open = true;
     control_reveal = 0;
+    control_settle = 0;
     gx_show(control, true);
     gx_raise(control);
     printf("Desktop    : control centre opened at (%d,%d) %dx%d\n",
@@ -1731,6 +1765,13 @@ int main(int argc, char **argv, char **envp) {
         if (control_open && control_reveal < DS_ANIM_FRAMES) {
             control_reveal++;
             draw_control();
+        } else if (control_open && control_settle < 2) {
+            /* The compositor reads the surface while the shell draws it: the
+             * last frame of the reveal can be composed halfway through. Two
+             * presents of the finished, untouched surface make the final
+             * composition complete before the panel is left alone. */
+            control_settle++;
+            gx_present(control);
         }
 
         if (toast_deadline != 0 && getticks() >= toast_deadline) {

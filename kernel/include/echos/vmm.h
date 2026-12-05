@@ -41,6 +41,17 @@
 #define VMM_FOREIGN          (1ULL << 10)
 
 /*
+ * Shared memory a second process also maps (graphics surfaces). Bit 11 is
+ * software only, like VMM_COW.
+ *
+ * A leaf carrying VMM_SHARED is never turned copy-on-write by fork: the
+ * frames are the surface, so a private copy after a fork would silently
+ * detach the writer from the compositor that reads the same frames. Fork
+ * keeps the mapping writable and shared in both spaces instead.
+ */
+#define VMM_SHARED           (1ULL << 11)
+
+/*
  * Device MMIO window: 512 MiB of uncached mappings, still empty at boot.
  * The window must not reach the top of the address space: base + size is
  * used as a bound and a window ending at 2^64 would compare against zero.

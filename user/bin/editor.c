@@ -110,13 +110,34 @@ static bool load_file(void) {
         set_status(message, false);
         return false;
     }
-    int got = (int)read(file, text, MAX_TEXT);
-    close(file);
-    if (got < 0) {
-        set_status("read failed", true);
-        return false;
+    /* A single read call carries at most a few kilobytes, so a file longer
+     * than that arrives in pieces: keep asking until it ends or the buffer
+     * is full. */
+    int total = 0;
+    for (;;) {
+        int want = MAX_TEXT - total;
+        if (want > 4096) {
+            want = 4096; /* one read call carries at most a page */
+        }
+        if (want <= 0) {
+            break;
+        }
+        int got = (int)read(file, text + total, want);
+        if (got < 0) {
+            close(file);
+            set_status("read failed", true);
+            return false;
+        }
+        if (got == 0) {
+            break;
+        }
+        total += got;
     }
-    length = got;
+    close(file);
+    if (total > MAX_TEXT - 1) {
+        total = MAX_TEXT - 1;
+    }
+    length = total;
     text[length] = '\0';
     char message[96];
     message[0] = '\0';

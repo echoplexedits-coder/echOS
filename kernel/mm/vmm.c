@@ -124,7 +124,7 @@ static uint64_t leaf_flags(uint64_t flags) {
     }
     return (flags & (VMM_WRITABLE | VMM_USER | VMM_WRITE_THROUGH |
                      VMM_CACHE_DISABLE | VMM_NO_EXECUTE | VMM_COW |
-                     VMM_FOREIGN)) |
+                     VMM_FOREIGN | VMM_SHARED)) |
            VMM_PRESENT;
 }
 
@@ -928,7 +928,7 @@ bool vmm_space_clone_cow(uint64_t dst, uint64_t src) {
                                               VMM_WRITE_THROUGH |
                                               VMM_CACHE_DISABLE |
                                               VMM_NO_EXECUTE | VMM_COW |
-                                              VMM_FOREIGN);
+                                              VMM_FOREIGN | VMM_SHARED);
                     uint64_t frame = entry & ENTRY_ADDRESS_MASK;
 
                     if ((flags & VMM_FOREIGN) != 0) {
@@ -936,6 +936,24 @@ bool vmm_space_clone_cow(uint64_t dst, uint64_t src) {
                          * permissions in both spaces, never retained or
                          * COW-protected, because it has no frame owner. */
                         if (!vmm_space_map_page(dst, virtual, frame, flags)) {
+                            return false;
+                        }
+                        continue;
+                    }
+
+                    if ((flags & VMM_SHARED) != 0) {
+                        /*
+                         * A shared surface: the child maps the same frames
+                         * and both sides stay writable. Making it copy-on-write
+                         * would give one side a private copy, and the pixels it
+                         * drew after the fork would never reach the process
+                         * that reads the surface.
+                         */
+                        if (!pmm_frame_retain(frame)) {
+                            return false;
+                        }
+                        if (!vmm_space_map_page(dst, virtual, frame, flags)) {
+                            pmm_free_frame(frame);
                             return false;
                         }
                         continue;

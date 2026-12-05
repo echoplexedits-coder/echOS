@@ -68,15 +68,22 @@ struct gfx_queue {
 
 struct gfx_attach {
     bool used;
+    uint32_t pid; /* the process that owns this mapping */
     uint32_t shm_id;
-    uint64_t address;
     uint32_t pages;
-    uint32_t pad;
+    uint64_t address;
 };
 
 static struct gfx_shm shms[GFX_SHM_MAX];
 static struct gfx_queue queues[PROCESS_MAX];
-static struct gfx_attach attaches[PROCESS_MAX][GFX_ATTACH_MAX];
+/*
+ * One flat table, keyed by the exact pid rather than by a hash of it: two
+ * processes whose pids differ by a multiple of PROCESS_MAX used to share a
+ * row, and the second one to attach an object was handed the first one's
+ * virtual address. The desktop shell then painted into its own memory while
+ * the compositor kept showing the surface's creation-time fill.
+ */
+static struct gfx_attach attaches[(uint32_t)PROCESS_MAX * GFX_ATTACH_MAX];
 static uint32_t shm_next_id = 1;
 static uint32_t gfx_server;
 static uint32_t last_buttons; /* the button state of the previous packet */
@@ -311,10 +318,22 @@ int64_t gfxipc_shm_create(struct process *owner, const char *name,
 }
 
 static struct gfx_attach *attach_free_slot(struct process *process) {
-    uint32_t index = process_pid(process) % PROCESS_MAX;
-    for (uint32_t i = 0; i < GFX_ATTACH_MAX; i++) {
-        if (!attaches[index][i].used) {
-            return &attaches[index][i];
+    uint32_t pid = process_pid(process);
+    uint32_t owned = 0;
+    for (uint32_t i = 0; i < (uint32_t)PROCESS_MAX * GFX_ATTACH_MAX; i++) {
+        if (!attaches[i].used) {
+            continue;
+        }
+        if (attaches[i].pid == pid) {
+            owned++;
+        }
+    }
+    if (owned >= GFX_ATTACH_MAX) {
+        return NULL;
+    }
+    for (uint32_t i = 0; i < (uint32_t)PROCESS_MAX * GFX_ATTACH_MAX; i++) {
+        if (!attaches[i].used) {
+            return &attaches[i];
         }
     }
     return NULL;
@@ -331,10 +350,10 @@ int64_t gfxipc_shm_attach(struct process *process, uint32_t id,
         irq_restore(flags);
         return -ECHOS_ENOENT;
     }
-    for (uint32_t i = 0; i < GFX_ATTACH_MAX; i++) {
-        struct gfx_attach *existing =
-            &attaches[process_pid(process) % PROCESS_MAX][i];
-        if (existing->used && existing->shm_id == id) {
+    for (uint32_t i = 0; i < (uint32_t)PROCESS_MAX * GFX_ATTACH_MAX; i++) {
+        struct gfx_attach *existing = &attaches[i];
+        if (existing->used && existing->pid == process_pid(process) &&
+            existing->shm_id == id) {
             /* Attaching twice must not double the frames. */
             *address = existing->address;
             irq_restore(flags);
@@ -351,7 +370,8 @@ int64_t gfxipc_shm_attach(struct process *process, uint32_t id,
     uint64_t length = (uint64_t)object->pages * VMM_PAGE_SIZE;
     int64_t mapped = process_map_frames(process, 0, object->frames,
                                          object->pages,
-                                         VMM_USER | VMM_WRITABLE, &location);
+                                         VMM_USER | VMM_WRITABLE | VMM_SHARED,
+                                         &location);
     if (mapped < 0) {
         irq_restore(flags);
         return mapped;
@@ -371,6 +391,7 @@ int64_t gfxipc_shm_attach(struct process *process, uint32_t id,
     }
 
     slot->used = true;
+    slot->pid = process_pid(process);
     slot->shm_id = id;
     slot->address = location;
     slot->pages = object->pages;
@@ -596,10 +617,9 @@ int64_t gfxipc_input_poll(struct echos_input_event *out) {
 
 static void detach_all(struct process *process) {
     uint32_t pid = process_pid(process);
-    uint32_t index = pid % PROCESS_MAX;
-    for (uint32_t i = 0; i < GFX_ATTACH_MAX; i++) {
-        struct gfx_attach *entry = &attaches[index][i];
-        if (!entry->used) {
+    for (uint32_t i = 0; i < (uint32_t)PROCESS_MAX * GFX_ATTACH_MAX; i++) {
+        struct gfx_attach *entry = &attaches[i];
+        if (!entry->used || entry->pid != pid) {
             continue;
         }
         uint64_t length = (uint64_t)entry->pages * VMM_PAGE_SIZE;
@@ -610,6 +630,7 @@ static void detach_all(struct process *process) {
 
         struct gfx_shm *object = shm_find(entry->shm_id);
         entry->used = false;
+        entry->pid = 0;
         entry->shm_id = 0;
         entry->address = 0;
         entry->pages = 0;
@@ -650,10 +671,10 @@ void gfxipc_shm_release(struct process *process, uint64_t address,
         return;
     }
     uint64_t flags = irq_save_disable();
-    uint32_t index = process_pid(process) % PROCESS_MAX;
-    for (uint32_t i = 0; i < GFX_ATTACH_MAX; i++) {
-        struct gfx_attach *entry = &attaches[index][i];
-        if (!entry->used) {
+    uint32_t pid = process_pid(process);
+    for (uint32_t i = 0; i < (uint32_t)PROCESS_MAX * GFX_ATTACH_MAX; i++) {
+        struct gfx_attach *entry = &attaches[i];
+        if (!entry->used || entry->pid != pid) {
             continue;
         }
         uint64_t entry_end =
@@ -663,6 +684,7 @@ void gfxipc_shm_release(struct process *process, uint64_t address,
         }
         struct gfx_shm *object = shm_find(entry->shm_id);
         entry->used = false;
+        entry->pid = 0;
         entry->shm_id = 0;
         entry->address = 0;
         entry->pages = 0;

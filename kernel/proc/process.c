@@ -1453,7 +1453,8 @@ int64_t process_map_frames(struct process *process, uint64_t hint,
         return -ECHOS_ENOMEM;
     }
 
-    uint64_t flags = VMM_USER | (prot & VMM_WRITABLE) | VMM_NO_EXECUTE;
+    uint64_t flags = VMM_USER | (prot & (VMM_WRITABLE | VMM_SHARED)) |
+                     VMM_NO_EXECUTE;
     uint64_t mapped = 0;
     for (uint64_t index = 0; index < page_count; index++) {
         if (!vmm_space_map_page(process->space, start + index * page,
