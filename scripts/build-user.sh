@@ -95,6 +95,7 @@ sources="user/bin/hello.c \
          user/bin/gfxserver.c \
          user/bin/desktop.c \
          user/bin/monitor.c \
+         user/bin/stresstest.c \
          user/bin/files.c \
          user/bin/settings.c \
          user/bin/calculator.c \

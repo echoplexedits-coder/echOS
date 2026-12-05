@@ -57,7 +57,7 @@ Graphics and desktop status:
 
 Release artifact:
   dist/echos.iso   (5,529,600 bytes, built by `make release`)
-  SHA-256 in SHA256SUMS (6ca443b42e8749036d51ba674d13b6e34ca806a3ccaa74979fee7b6417d3e779)
+  SHA-256 in SHA256SUMS (6b9c4582b3ed5dcb2348c559a5733596e2732fd6e0f97211a39531de24fa92b7)
   `sha256sum -c SHA256SUMS` verifies it
 
 Git:

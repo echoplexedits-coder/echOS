@@ -106,15 +106,16 @@ static uint64_t painted_pixels;
 static uint32_t last_region_count;
 static uint64_t worst_frame_pixels;
 /* Composition timing, in PIT ticks (1 tick = 10 ms at 100 Hz). */
-static uint64_t comp_ticks_last;
-static uint64_t comp_ticks_min = (uint64_t)-1;
-static uint64_t comp_ticks_max;
-static uint64_t comp_ticks_sum;
+static int64_t comp_ns_last;
+static int64_t comp_ns_min = -1;
+static int64_t comp_ns_max;
+static int64_t comp_ns_sum;
 static uint64_t comp_frames;
-static uint64_t frame_interval_last;
-static uint64_t frame_interval_min = (uint64_t)-1;
-static uint64_t frame_interval_max;
-static uint64_t last_render_tick;
+static int64_t frame_interval_ns_last;
+static int64_t frame_interval_ns_min = -1;
+static int64_t frame_interval_ns_max;
+static struct echos_timespec last_render_time;
+static bool have_last_render_time;
 
 #define MOD_CTRL  0x04u
 #define MOD_ALT   0x08u
@@ -652,18 +653,25 @@ static void render(void) {
     if (damage_count == 0) {
         return;
     }
-    uint64_t t0 = getticks();
-    if (last_render_tick != 0 && t0 >= last_render_tick) {
-        uint64_t interval = t0 - last_render_tick;
-        if (interval < frame_interval_min) {
-            frame_interval_min = interval;
+    struct echos_timespec t0;
+    clock_gettime(ECHOS_CLOCK_MONOTONIC, &t0);
+    int64_t t0ns = t0.seconds * 1000000000LL + t0.nanoseconds;
+    if (have_last_render_time) {
+        int64_t lastns = last_render_time.seconds * 1000000000LL +
+                         last_render_time.nanoseconds;
+        int64_t interval = t0ns - lastns;
+        if (interval >= 0) {
+            if (frame_interval_ns_min < 0 || interval < frame_interval_ns_min) {
+                frame_interval_ns_min = interval;
+            }
+            if (interval > frame_interval_ns_max) {
+                frame_interval_ns_max = interval;
+            }
+            frame_interval_ns_last = interval;
         }
-        if (interval > frame_interval_max) {
-            frame_interval_max = interval;
-        }
-        frame_interval_last = interval;
     }
-    last_render_tick = t0;
+    last_render_time = t0;
+    have_last_render_time = true;
     cursor_erase();
     struct gfx_rect merged[DAMAGE_MAX];
     uint32_t merged_count = merge_damages(merged);
@@ -684,25 +692,35 @@ static void render(void) {
     if (frame_pixels > worst_frame_pixels) {
         worst_frame_pixels = frame_pixels;
     }
-    uint64_t t1 = getticks();
-    comp_ticks_last = (t1 >= t0) ? (t1 - t0) : 0;
-    if (comp_ticks_last < comp_ticks_min) {
-        comp_ticks_min = comp_ticks_last;
+    struct echos_timespec t1;
+    clock_gettime(ECHOS_CLOCK_MONOTONIC, &t1);
+    int64_t t1ns = t1.seconds * 1000000000LL + t1.nanoseconds;
+    comp_ns_last = t1ns - t0ns;
+    if (comp_ns_last < 0) {
+        comp_ns_last = 0;
     }
-    if (comp_ticks_last > comp_ticks_max) {
-        comp_ticks_max = comp_ticks_last;
+    if (comp_ns_min < 0 || comp_ns_last < comp_ns_min) {
+        comp_ns_min = comp_ns_last;
     }
-    comp_ticks_sum += comp_ticks_last;
+    if (comp_ns_last > comp_ns_max) {
+        comp_ns_max = comp_ns_last;
+    }
+    comp_ns_sum += comp_ns_last;
     comp_frames++;
     damage_count = 0;
     frames++;
     cursor_draw();
     if ((frames % STATS_FRAMES) == 0) {
-        printf("GfxServer  : %llu frames, avg damage %llu px, worst %llu px, regions %u, windows %u | comp %llu/%llu/%llu ticks, interval %llu/%llu/%llu ticks\n",
-               frames, painted_pixels / frames, worst_frame_pixels,
+        printf("GfxServer  : %llu frames, avg damage %llu px, worst %llu px, regions %u, windows %u | comp %lld/%lld/%lld ns, interval %lld/%lld/%lld ns\n",
+               (unsigned long long)frames,
+               (unsigned long long)(painted_pixels / frames),
+               (unsigned long long)worst_frame_pixels,
                last_region_count, order_count,
-               comp_ticks_min, comp_ticks_last, comp_ticks_max,
-               frame_interval_min, frame_interval_last, frame_interval_max);
+               (long long)comp_ns_min, (long long)comp_ns_last,
+               (long long)comp_ns_max,
+               (long long)frame_interval_ns_min,
+               (long long)frame_interval_ns_last,
+               (long long)frame_interval_ns_max);
     }
 }
 
