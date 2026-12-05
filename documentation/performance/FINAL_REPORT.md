@@ -58,3 +58,14 @@ per-pixel fill_rect/store calls.
 - make test-exceptions: PASS (prior session, unchanged code paths)
 - BIOS/UEFI boot: PASS (prior session)
 - No kernel changes in this phase; user-space only.
+
+## AURORA II update
+
+Additional measurements from the graphics server diagnostics (1280x800, BIOS):
+- Composition time: 0–70 ticks (10 ms resolution); typical frame 0 ticks, worst 70 ticks (full-screen repaint).
+- Frame interval: 1–349 ticks.
+- Average damage: ~34k–36k px/frame.
+- Worst single frame: up to 1,024,000 px (full-screen damage).
+- Regions: 1 in the observed session (no separated damages triggered during the scripted test).
+
+Methodology and limitations: documentation/performance/PERFORMANCE_LAB.md.

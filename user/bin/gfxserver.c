@@ -59,7 +59,7 @@
 
 /* The stat pieces: every pixel count is a real rectangle the compositor
  * repainted, not a guess. */
-#define STATS_FRAMES   512
+#define STATS_FRAMES   128
 
 struct server_window {
     bool used;
@@ -105,6 +105,16 @@ static uint64_t frames;
 static uint64_t painted_pixels;
 static uint32_t last_region_count;
 static uint64_t worst_frame_pixels;
+/* Composition timing, in PIT ticks (1 tick = 10 ms at 100 Hz). */
+static uint64_t comp_ticks_last;
+static uint64_t comp_ticks_min = (uint64_t)-1;
+static uint64_t comp_ticks_max;
+static uint64_t comp_ticks_sum;
+static uint64_t comp_frames;
+static uint64_t frame_interval_last;
+static uint64_t frame_interval_min = (uint64_t)-1;
+static uint64_t frame_interval_max;
+static uint64_t last_render_tick;
 
 #define MOD_CTRL  0x04u
 #define MOD_ALT   0x08u
@@ -642,6 +652,18 @@ static void render(void) {
     if (damage_count == 0) {
         return;
     }
+    uint64_t t0 = getticks();
+    if (last_render_tick != 0 && t0 >= last_render_tick) {
+        uint64_t interval = t0 - last_render_tick;
+        if (interval < frame_interval_min) {
+            frame_interval_min = interval;
+        }
+        if (interval > frame_interval_max) {
+            frame_interval_max = interval;
+        }
+        frame_interval_last = interval;
+    }
+    last_render_tick = t0;
     cursor_erase();
     struct gfx_rect merged[DAMAGE_MAX];
     uint32_t merged_count = merge_damages(merged);
@@ -662,13 +684,25 @@ static void render(void) {
     if (frame_pixels > worst_frame_pixels) {
         worst_frame_pixels = frame_pixels;
     }
+    uint64_t t1 = getticks();
+    comp_ticks_last = (t1 >= t0) ? (t1 - t0) : 0;
+    if (comp_ticks_last < comp_ticks_min) {
+        comp_ticks_min = comp_ticks_last;
+    }
+    if (comp_ticks_last > comp_ticks_max) {
+        comp_ticks_max = comp_ticks_last;
+    }
+    comp_ticks_sum += comp_ticks_last;
+    comp_frames++;
     damage_count = 0;
     frames++;
     cursor_draw();
     if ((frames % STATS_FRAMES) == 0) {
-        printf("GfxServer  : %llu frames, average damage %llu px, worst %llu px, %u regions, %u windows\n",
+        printf("GfxServer  : %llu frames, avg damage %llu px, worst %llu px, regions %u, windows %u | comp %llu/%llu/%llu ticks, interval %llu/%llu/%llu ticks\n",
                frames, painted_pixels / frames, worst_frame_pixels,
-               last_region_count, order_count);
+               last_region_count, order_count,
+               comp_ticks_min, comp_ticks_last, comp_ticks_max,
+               frame_interval_min, frame_interval_last, frame_interval_max);
     }
 }
 

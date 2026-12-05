@@ -74,3 +74,24 @@ session ends. Do not mark an incomplete phase as complete.
 ## Git
 - Branch: freebuff/dffd06c3af4d943b3878429a
 - Last commit before this work: 0337dea
+
+## Project AURORA II — additional work
+
+### Completed this session
+- Verified AURORA I optimisations via make test-gfx (33/33) and make test-desktop (PASS).
+- Added composition timing and frame-interval tracking to GFXSERVER diagnostics (PIT ticks, 10 ms resolution).
+- Lowered STATS_FRAMES to 128 so diagnostics print during a test session.
+- Created PERFORMANCE_LAB.md with methodology and observed numbers.
+- Updated FINAL_REPORT.md with AURORA II measurements.
+
+### Not completed / honest limitations
+- Occlusion/visibility engine: not implemented (transparency makes full occlusion unsafe; would need region splitting). Documented.
+- Font anti-aliasing: not added (would change visual output; needs visual regression tests first).
+- Animation engine: not added.
+- Multi-window stress app: not added (risk to build; documented as future).
+- UEFI graphical session: not run to completion (environment time limit); BIOS boot PASS.
+- Hardware vsync/double buffering: not available; documented.
+- Scheduler/IPC/memory not numerically profiled beyond PMM free frames.
+
+### Git
+- Commit pending for AURORA II changes.
