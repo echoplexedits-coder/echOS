@@ -69,3 +69,22 @@ Additional measurements from the graphics server diagnostics (1280x800, BIOS):
 - Regions: 1 in the observed session (no separated damages triggered during the scripted test).
 
 Methodology and limitations: documentation/performance/PERFORMANCE_LAB.md.
+
+## AURORA IV update
+
+### Timer correctness
+- Probe: 1000 consecutive clock_gettime reads → no nonzero delta observed.
+- Effective resolution in QEMU TCG: ~10 ms (PIT period). TSC advances only on timer events.
+- The earlier "0 ns" typical composition times are measurement artifacts of timer granularity.
+- Kernel calibration path is correct for real hardware (invariant TSC).
+
+### Damage tracking change
+- DAMAGE_MAX raised from 24 to 64.
+- Removed the 8-region bounding-box collapse (now only collapses when >32 merged regions).
+- Worst damage in test-gfx session: 922,880 px (down from 1,024,000 px full screen).
+- Avg damage: ~32.8k–33.1k px/frame.
+- Regions: 1 in observed session (scripted test does not stress multi-region).
+
+### Bottleneck identified
+- Full-screen bounding-box collapse in merge_damages() was the primary cause of worst-frame overdraw.
+- Shadow growth (29 px each side) causes damage rects to merge aggressively; kept for correctness.

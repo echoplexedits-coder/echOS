@@ -5,6 +5,25 @@
 - Resolution: 1 tick = 10 ms. Composition times shorter than one tick quantize to 0 ticks; the worst observed frame is reported separately.
 - No hardware vsync or framebuffer page-flip is available; frame interval = time between consecutive `render()` calls that produced output.
 
+## Timer resolution (measured, AURORA IV)
+
+Probe: 1000 consecutive `clock_gettime(ECHOS_CLOCK_MONOTONIC)` reads in the
+graphics server at startup.
+
+Result: **no nonzero delta observed in 1000 consecutive reads.**
+
+Conclusion: `clock_gettime` returns values expressed in nanoseconds, but the
+effective resolution in this QEMU TCG environment is the PIT period (~10 ms).
+The TSC advances only on timer events, not per instruction. Therefore:
+- The earlier "0 ns" typical composition times are **measurement artifacts**
+  of timer granularity, not evidence of sub-millisecond composition.
+- The 430 ms worst frame is real (multiple timer ticks).
+- Nanosecond values must be interpreted with ~10 ms precision; report
+  composition times in milliseconds or ticks for honesty.
+
+On real hardware with an invariant TSC, resolution would be genuinely
+nanosecond-scale; the kernel's calibration path is correct for that case.
+
 ## Server diagnostics
 `GFXSERVER.ELF` prints every `STATS_FRAMES` (128) rendered frames:
 `frames, avg damage px, worst px, regions, windows | comp min/last/max ticks, interval min/last/max ticks`

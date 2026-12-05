@@ -45,7 +45,7 @@
 #define MIN_CLIENT_H   24
 #define CURSOR_W       12
 #define CURSOR_H       18
-#define DAMAGE_MAX     24
+#define DAMAGE_MAX     64
 #define CONTROL_BOX    DS_CONTROL_SIZE
 #define CONTROL_RADIUS  4
 #define CONTROL_STEP   DS_CONTROL_GAP
@@ -626,8 +626,10 @@ static uint32_t merge_damages(struct gfx_rect *out) {
             out[m++] = out[i];
         }
     }
-    /* If merging left too many regions, fall back to a single bounding box. */
-    if (m > 8) {
+    /* Keep disjoint regions separate to avoid full-screen bounding-box repaints.
+     * Only collapse to a single box if the region count exceeds DAMAGE_MAX/2,
+     * which indicates pathological damage accumulation. */
+    if (m > (DAMAGE_MAX / 2)) {
         struct gfx_rect box = out[0];
         for (uint32_t i = 1; i < m; i++) {
             int32_t x0 = box.x < out[i].x ? box.x : out[i].x;
@@ -1585,6 +1587,31 @@ static bool start(void) {
 
     printf("GfxServer  : screen %dx%d, %u bits per pixel\n", screen.width,
            screen.height, display.bpp);
+    /* One-time timer resolution probe: 1000 consecutive reads. */
+    {
+        int64_t min_delta = -1;
+        struct echos_timespec prev, cur;
+        clock_gettime(ECHOS_CLOCK_MONOTONIC, &prev);
+        for (int i = 0; i < 1000; i++) {
+            clock_gettime(ECHOS_CLOCK_MONOTONIC, &cur);
+            int64_t d = (cur.seconds - prev.seconds) * 1000000000LL +
+                        (cur.nanoseconds - prev.nanoseconds);
+            if (d > 0 && (min_delta < 0 || d < min_delta)) {
+                min_delta = d;
+            }
+            prev = cur;
+        }
+        if (min_delta < 0) {
+            printf("GfxServer  : timer resolution probe: no nonzero delta in 1000 "
+                   "consecutive reads (effective resolution coarser than a "
+                   "single call; TSC advances only on timer events in this "
+                   "environment)\n");
+        } else {
+            printf("GfxServer  : timer resolution probe: min nonzero delta = %lld ns "
+                   "(1000 samples)\n",
+                   (long long)min_delta);
+        }
+    }
     printf("GfxServer  : ready, compositing in ring 3\n");
     return true;
 }
