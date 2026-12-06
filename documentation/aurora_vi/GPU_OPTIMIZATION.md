@@ -1,15 +1,29 @@
-# GPU_OPTIMIZATION — PROJECT AURORA VI
+# GPU_OPTIMIZATION — PROJECT AURORA VI (Phases 1-4)
 
-## Status: Phase 2 complete; Phases 3-5 in progress
+## Phase 1 — Investigation (aggregate)
 
-- Phase 1: Instrumentation of composition/transfer/flush/completion not yet
-  split into separate timers; GfxServer reports aggregate comp time only.
-- Phase 2: Damage-aware transfers implemented (bounding box of merged damage;
-  idle frames skip present). See GPU_BENCHMARKS.md.
-- Phase 3: Resource lifecycle hardening (reuse, bounds, reset recovery) partially:
-  single resource reused; no explicit destroy/recreate test yet.
-- Phase 4: Async completion not yet implemented; polling remains.
-- Phase 5: No GPU-side 2D ops beyond transfer/flush/scanout; composition CPU.
+GfxServer reports comp time (min/last/max ns) and frame interval. Kernel now
+tracks per-present transfer ticks, flush ticks, complete ticks (ms) via
+`gpu_get_stats()`. Per-stage split (composition vs transfer vs flush vs wait)
+is partially available (transfer+flush+complete in kernel; composition in
+userspace).
+
+## Phase 2 — Damage-aware transfers
+
+Implemented: bounding box of merged damage; idle frames skip present. See
+GPU_BENCHMARKS.md.
+
+## Phase 3 — Resource lifecycle
+
+Implemented: destroy (RESOURCE_UNREF), recreate with new id, bounds clipping,
+overflow-safe offset, ownership tracking, stats. See
+GPU_RESOURCE_LIFECYCLE.md.
+
+## Phase 4 — Async completion
+
+Implemented: fence tracking, `gpu_wait_fence` with timeout + reset fallback,
+`gpu_poll_completions` (ISR acknowledge + used-ring drain). Synchronous present
+remains default for correctness. Timeout disables backend (software fallback).
 
 ## Measured result
 

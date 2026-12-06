@@ -5,8 +5,10 @@
 ### Completed
 
 - Phase 0: INITIAL_AUDIT.md
-- Phase 1: GPU perf investigation (aggregate; per-stage timers pending)
+- Phase 1: GPU perf investigation (aggregate + per-present kernel timers)
 - Phase 2: Damage-aware GPU transfers (implemented and tested)
+- Phase 3: Resource lifecycle (destroy/recreate, bounds, ownership, stats)
+- Phase 4: Async completion helpers (fence tracking, timeout, reset fallback)
 
 ### Remaining
 
