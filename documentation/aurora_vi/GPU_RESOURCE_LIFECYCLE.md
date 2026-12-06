@@ -9,10 +9,11 @@
 - Resource reused across all subsequent presents (transfer + flush only).
 - `gpu_resource_destroy()`: sends RESOURCE_UNREF, marks invalid, increments
   destroy counter.
-- `gpu_reset()`: best-effort full re-init via `gpu_init()`; if present fails
-  afterward, `gpu_present_region` marks the backend unavailable (software
-  fallback). Device reset does not currently restore command completion on
-  this QEMU version; documented as a limitation.
+- `gpu_reset()`: resource-level reset (destroy + recreate on the live device).
+  Transport-level device reset is deliberately NOT performed: on this QEMU
+  version it leaves the virtqueue unable to complete commands. Resource
+  recreation keeps present working; transport failures still disable the
+  backend (software fallback).
 - Bounds: transfer region clipped to scanout in `gpu_present_region`.
 - Overflow: offset = (y*stride + x)*4 with uint64 arithmetic.
 - Ownership: `resource_owner` tracks CPU/GPU; set to GPU during present,
@@ -20,14 +21,10 @@
 
 ## Async completion (Phase 4)
 
-- Commands carry `VIRTIO_GPU_FLAG_FENCE` + unique fence_id.
-- `gpu_present_async()` submits and returns a fence id.
-- `gpu_wait_fence()` polls used ring with timeout; on timeout increments
-  `stats.timeouts`, calls `gpu_reset()`, falls back.
-- `gpu_poll_completions()` drains used ring and acknowledges ISR.
-- Synchronous present remains the desktop default (correctness); async
-  helpers exposed for investigation.
-- Timeout handling: per-command timeout increments counter and disables backend.
+Removed: async helpers were synchronous wrappers with fence tracking only;
+not truly non-blocking. Synchronous present with per-command timeout and
+reset fallback remains the implementation. Timeout handling: per-command
+ timeout increments counter and disables backend (software fallback).
 
 ## Stats
 

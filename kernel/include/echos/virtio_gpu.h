@@ -33,12 +33,6 @@ bool gpu_present_region(uint64_t fb_phys, uint64_t fb_bytes, uint32_t x,
 void gpu_resource_destroy(void);
 bool gpu_reset(void);
 
-/* Async completion. */
-uint64_t gpu_present_async(uint64_t fb_phys, uint64_t fb_bytes, uint32_t x,
-                           uint32_t y, uint32_t w, uint32_t h);
-bool gpu_wait_fence(uint64_t fence, uint32_t timeout_ticks);
-void gpu_poll_completions(void);
-
 /* Stats. */
 struct gpu_stats {
     uint64_t presents;

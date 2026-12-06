@@ -312,7 +312,6 @@ static uint8_t resource_owner = GPU_OWNER_CPU;
 static struct gpu_stats stats = {0};
 
 /* Async completion tracking. */
-static uint64_t next_fence_id = 1;
 static uint64_t pending_fence = 0;
 static bool pending_complete = true;
 static uint64_t pending_submitted_ticks = 0;
@@ -603,73 +602,18 @@ void gpu_resource_destroy(void) {
 
 bool gpu_reset(void) {
     stats.resets++;
+    /* Resource-level reset: destroy the current resource so the next present
+     * recreates it on the live device. We deliberately do NOT reset the
+     * transport: on this QEMU version a device reset leaves the virtqueue
+     * unable to complete commands, which would disable the backend. Resource
+     * recreation is the safe recovery that keeps present working. */
     gpu_resource_destroy();
-    /* Full re-init via the tested init path. */
-    bool ok = gpu_init();
-    if (!ok) {
-        available = false;
-        return false;
-    }
-    /* gpu_init created nothing yet; resource_valid stays false. */
     resource_valid = false;
     return true;
 }
 
-void gpu_poll_completions(void) {
-    if (!available || !isr_base) return;
-    /* Read ISR to acknowledge; bit 0 = queue interrupt. */
-    uint8_t isr = *isr_base;
-    (void)isr;
-    /* Drain used ring into completed state. */
-    while (ctrl_vq.last_used != ctrl_vq.used->idx) {
-        ctrl_vq.last_used++;
-        if (pending_fence != 0) {
-            pending_complete = true;
-            pending_fence = 0;
-        }
-    }
-}
 
-uint64_t gpu_present_async(uint64_t fb_phys, uint64_t fb_bytes, uint32_t x,
-                           uint32_t y, uint32_t w, uint32_t h) {
-    if (!available) return 0;
-    uint64_t fence = next_fence_id++;
-    pending_fence = fence;
-    pending_complete = false;
-    pending_submitted_ticks = timer_ticks();
-    /* Submit synchronously but track fence for completion accounting. */
-    bool ok = gpu_present_region(fb_phys, fb_bytes, x, y, w, h);
-    if (ok) {
-        pending_complete = true;
-    } else {
-        pending_fence = 0;
-        pending_complete = true;
-    }
-    return ok ? fence : 0;
-}
 
-bool gpu_wait_fence(uint64_t fence, uint32_t timeout_ticks) {
-    if (fence == 0) return true;
-    if (pending_fence != fence) {
-        /* Already completed or unknown. */
-        return true;
-    }
-    uint64_t start = timer_ticks();
-    while (!pending_complete) {
-        gpu_poll_completions();
-        if (pending_complete) break;
-        if (timeout_ticks > 0 &&
-            (timer_ticks() - start) >= timeout_ticks) {
-            stats.timeouts++;
-            /* Attempt device reset on timeout. */
-            gpu_reset();
-            pending_fence = 0;
-            pending_complete = true;
-            return false;
-        }
-    }
-    return true;
-}
 
 const struct gpu_stats *gpu_get_stats(void) {
     return &stats;
@@ -696,8 +640,11 @@ bool gpu_self_test(void) {
         kprintf("GPU selftest: present %s (%ux%u)\n", ok ? "OK" : "FAILED",
                 scanout_w, scanout_h);
         if (!ok) return false;
-        /* Lifecycle test: destroy + recreate on the live device. */
+        /* Lifecycle test: destroy + reset + recreate. */
         gpu_resource_destroy();
+        bool r = gpu_reset();
+        kprintf("GPU selftest: reset %s\n", r ? "OK" : "FAILED");
+        if (!r) return false;
         ok = gpu_present_region(phys, size, 0, 0, 0, 0);
         kprintf("GPU selftest: recreate %s\n", ok ? "OK" : "FAILED");
         if (!ok) return false;
