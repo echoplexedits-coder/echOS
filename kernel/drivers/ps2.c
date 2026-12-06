@@ -19,6 +19,7 @@
 
 #include <echos/ps2.h>
 #include <echos/console_input.h>
+#include <echos/gfxipc.h>
 #include <echos/io.h>
 #include <echos/pic.h>
 #include <echos/pit.h>
@@ -386,6 +387,9 @@ void ps2_keyboard_byte(uint8_t byte) {
         .tick = timer_ticks(),
     };
     key_push(&event);
+    /* A graphics server asleep in SYS_INPUTWAIT is woken here, on the tick the
+     * key arrived, so it never has to poll for one. */
+    gfxipc_input_notify();
 
     /*
      * Feed the console input path. This is the only work IRQ1 does for user
@@ -455,6 +459,7 @@ static void mouse_decode_packet(void) {
         .tick = timer_ticks(),
     };
     mouse_push(&event);
+    gfxipc_input_notify();
 
     if (trace) {
         kprintf("Input trace : mouse dx=%d dy=%d buttons=0x%x wheel=%d\n",

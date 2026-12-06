@@ -79,6 +79,15 @@ void scheduler_block_current(uint64_t wake_tick);
  */
 void scheduler_block(uint64_t channel);
 
+/*
+ * Block the current thread until another thread wakes it on `channel` or the
+ * timer reaches `wake_tick`, whichever comes first. The caller has already
+ * checked the condition it is waiting for in the same interrupt-disabled
+ * region. A deadline the timer reaches first is not distinguishable from a
+ * wakeup to this function: the caller re-checks its condition either way.
+ */
+void scheduler_block_timeout(uint64_t channel, uint64_t wake_tick);
+
 /* Move every thread blocked on `channel` back to the ready queue. */
 uint64_t scheduler_wake_all(uint64_t channel);
 

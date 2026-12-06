@@ -100,6 +100,7 @@
 #define SYS_SCREENINFO  61 /* screeninfo(&info)        - 0 or -errno          */
 #define SYS_SCREENMAP   62 /* screenmap()              - 0 or -errno          */
 #define SYS_INPUTPOLL   63 /* inputpoll(&event)        - 1, 0 or -errno        */
-#define SYS_SYSCALL_COUNT 64
+#define SYS_INPUTWAIT   64 /* inputwait(&event, ticks)- 1, 0 or -errno        */
+#define SYS_SYSCALL_COUNT 65
 
 #endif /* ECHOS_SYSCALL_NUMBERS_H */

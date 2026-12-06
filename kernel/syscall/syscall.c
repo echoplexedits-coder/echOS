@@ -1878,6 +1878,31 @@ void syscall_dispatch(struct interrupt_frame *frame) {
             break;
         }
 
+        case SYS_INPUTWAIT: {
+            if (!user_range(space, frame->rdi, sizeof(struct echos_input_event))) {
+                result = -ECHOS_EFAULT;
+                break;
+            }
+            uint64_t timeout = frame->rsi;
+            if (timeout > SYS_SLEEP_MAX) {
+                result = -ECHOS_EINVAL;
+                syscall_rejects++;
+                break;
+            }
+            struct echos_input_event event;
+            int64_t waited = gfxipc_input_wait(&event, timeout);
+            if (waited != 1) {
+                /* 0: the deadline passed or a message is queued for this
+                 * process; negative is -errno (a signal ended the wait). */
+                result = waited;
+                break;
+            }
+            result = copy_to_user(space, frame->rdi, &event, sizeof(event))
+                         ? 1
+                         : -ECHOS_EFAULT;
+            break;
+        }
+
         case SYS_SHMCREATE: {
             uint64_t length = frame->rsi;
             char name[ECHOS_SHM_NAME_MAX];

@@ -98,8 +98,10 @@ force quit from the desktop is what exercises that path.
 
 ## Input routing
 
-The server polls `SYS_INPUTPOLL` every iteration (`ping`), so a key or click
-arrives within a few milliseconds:
+The server blocks in `SYS_INPUTWAIT` between iterations: the PS/2 driver wakes
+it the moment it queues an event, and client messages wake the same channel,
+so it does not poll for input on a timer. `SYS_INPUTPOLL` then drains whatever
+is already queued (a burst of mouse packets is handled in one pass):
 
 - **key**: modifier scan codes update `modifiers` (shift, control, alt); other
   scan codes become `ECHOS_GFX_EV_KEY` with the modifier state, delivered to
@@ -130,7 +132,7 @@ Only the server may call `SYS_SCREENMAP`, and only once. The mapping is a
   (`console_detach_framebuffer()`), so kernel logging can never overwrite a
   composited frame;
 - after the mapping, the server's keyboard input comes only from
-  `SYS_INPUTPOLL`, which drains the kernel queue in order.
+  `SYS_INPUTWAIT`/`SYS_INPUTPOLL`, which drain the kernel queue in order.
 
 ## What the server does not do
 

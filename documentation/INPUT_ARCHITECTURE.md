@@ -7,6 +7,8 @@ separate kernel mechanism:
 PS/2 controller  IRQ 1 / IRQ 12 -> the kernel's serial and keyboard driver
 kernel queue      a bounded ring of `struct echos_input_event` (64 entries)
 client poll       SYS_INPUTPOLL: nonblocking, returns 0 when empty
+client wait       SYS_INPUTWAIT: sleeps on the input channel until an event
+                  (or one of the caller's messages) arrives
 graphics server   pointer position, focus, modifier state: routing
 application       gx_poll()/gx_wait(): keys, clicks, wheel, close, focus
 ```
@@ -43,9 +45,22 @@ drained in order by `SYS_INPUTPOLL`, so the server observes the same order
 the hardware delivered. No IRQ handler calls a user-space function, and a
 key that arrives while the server is drawing waits in the queue.
 
+A consumer that would otherwise poll can sleep instead: `SYS_INPUTWAIT` parks
+the calling thread on one scheduler wait channel, and the driver calls
+`scheduler_wake_all()` on that channel as soon as it queues an event (message
+delivery wakes the same channel, so a server can block on "input or work" in
+one call). The thread is moved to the ready queue and, because the interrupt
+controller has already been acknowledged, the scheduler switches to it on the
+way out of the IRQ. The poll and the block happen in one interrupt-disabled
+region, so an event queued after the poll always finds a waiter: no lost
+wakeups, and no busy-wait when the queue is empty. `SYS_INPUTWAIT` also takes
+a tick timeout, which is what lets the graphics server keep a periodic
+housekeeping cadence without polling for input.
+
 ## The graphics server
 
-The server polls the queue on every iteration and owns:
+The server sleeps on `SYS_INPUTWAIT` between iterations -- woken by the driver
+when it queues an event, or by a message from a client -- and owns:
 
 - the **pointer**: `cursor_x`, `cursor_y`, clamped to the screen. `mouse_move`
   from the QEMU monitor is delivered as **relative** deltas by the emulated

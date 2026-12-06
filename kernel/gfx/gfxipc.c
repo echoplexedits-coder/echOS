@@ -39,6 +39,9 @@
 #include <echos/irq.h>
 #include <echos/kprintf.h>
 #include <echos/abi.h>
+#include <echos/pit.h>
+#include <echos/scheduler.h>
+#include <echos/signal.h>
 
 struct gfx_shm {
     bool used;
@@ -86,6 +89,12 @@ static struct gfx_queue queues[PROCESS_MAX];
 static struct gfx_attach attaches[(uint32_t)PROCESS_MAX * GFX_ATTACH_MAX];
 static uint32_t shm_next_id = 1;
 static uint32_t gfx_server;
+/*
+ * The wait channel input and message waiters park on. Only its address
+ * matters: the scheduler keys blocked threads by address, and the value is
+ * never read.
+ */
+static uint64_t input_wait_channel;
 static uint32_t last_buttons; /* the button state of the previous packet */
 static uint64_t messages_sent;
 static uint64_t messages_dropped;
@@ -445,6 +454,10 @@ static struct gfx_queue *queue_for(uint32_t pid) {
     return &queues[pid % PROCESS_MAX];
 }
 
+static uint64_t input_channel(void) {
+    return (uint64_t)(uintptr_t)&input_wait_channel;
+}
+
 static int64_t queue_push(uint32_t from, uint32_t pid, const void *data,
                           uint64_t length) {
     if (length == 0 || length > ECHOS_MSG_DATA) {
@@ -479,6 +492,10 @@ static int64_t queue_push(uint32_t from, uint32_t pid, const void *data,
     copy_bytes(slot->data, data, length);
     queue->tail++;
     messages_sent++;
+    /* A waiting server parked on the same channel as its input: a message is
+     * work for it just like a key press, so it must not sit until the timeout
+     * with a full queue. */
+    scheduler_wake_all(input_channel());
     irq_restore(flags);
     return (int64_t)length;
 }
@@ -525,6 +542,18 @@ int64_t gfxipc_msg_recv(struct process *process, struct echos_msg *out) {
     }
     irq_restore(flags);
     return 1;
+}
+
+bool gfxipc_msg_pending(struct process *process) {
+    if (process == NULL) {
+        return false;
+    }
+    uint32_t pid = process_pid(process);
+    uint64_t flags = irq_save_disable();
+    struct gfx_queue *queue = queue_for(pid);
+    bool pending = queue->pid == pid && queue->head != queue->tail;
+    irq_restore(flags);
+    return pending;
 }
 
 void gfxipc_notify_exit(uint32_t pid) {
@@ -614,6 +643,77 @@ int64_t gfxipc_input_poll(struct echos_input_event *out) {
     }
 
     return 0;
+}
+
+/*
+ * Called by the PS/2 driver as soon as a decoded event is queued. Between
+ * events the graphics server is asleep on this channel, so the wake is what
+ * makes the loop input-driven instead of poll-driven: the server reads the
+ * event on the tick the driver queued it rather than at its next sleep
+ * deadline.
+ *
+ * Safe from interrupt context: it only moves threads from the scheduler's wait
+ * list to its ready queue, exactly like the timer tick's own wakeups.
+ */
+void gfxipc_input_notify(void) {
+    scheduler_wake_all(input_channel());
+}
+
+/*
+ * Pop one event, or park until one is queued. `timeout_ticks` bounds the wait
+ * (0 blocks until something happens). Returns 1 with `out` filled, 0 when the
+ * deadline passed or a message for this process is waiting, or -errno.
+ */
+int64_t gfxipc_input_wait(struct echos_input_event *out,
+                          uint64_t timeout_ticks) {
+    if (out == NULL) {
+        return -ECHOS_EINVAL;
+    }
+    struct process *process = process_current();
+    if (process == NULL) {
+        /* No thread to park (kernel context): one poll, never a block. */
+        return gfxipc_input_poll(out);
+    }
+    /* The deadline is a tick count, and the tick counter cannot reach the top
+     * of a 64-bit range in any real session, so the sum cannot wrap. */
+    uint64_t deadline = timeout_ticks != 0 ? timer_ticks() + timeout_ticks : 0;
+
+    for (;;) {
+        uint64_t flags = irq_save_disable();
+
+        int64_t polled = gfxipc_input_poll(out);
+        if (polled != 0) {
+            irq_restore(flags);
+            return polled;
+        }
+        /* A message is a reason to go back to the caller as well: the server
+         * has work even when no input arrived. 0 means "nothing to hand
+         * over", which is also what a timeout returns. */
+        if (gfxipc_msg_pending(process)) {
+            irq_restore(flags);
+            return 0;
+        }
+        if (signal_interrupts_syscall(process)) {
+            irq_restore(flags);
+            return -ECHOS_EINTR;
+        }
+        if (timeout_ticks != 0 && timer_ticks() >= deadline) {
+            irq_restore(flags);
+            return 0;
+        }
+
+        /* The poll above and the block below happen with interrupts disabled
+         * and no return to user space between them, so an event queued after
+         * the poll always finds a thread to wake. */
+        process_mark_blocked(process);
+        if (timeout_ticks == 0) {
+            scheduler_block(input_channel());
+        } else {
+            scheduler_block_timeout(input_channel(), deadline);
+        }
+        process_mark_running(process);
+        irq_restore(flags);
+    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -828,6 +928,17 @@ bool gfxipc_self_test(void) {
     int64_t polled = gfxipc_input_poll(&event);
     if (polled < 0 || polled > 1) {
         kprintf("SELFTEST    : input poll returned %lld\n", (long long)polled);
+        ok = false;
+    }
+    /* A wait from kernel context has no thread to park, so it must degrade to
+     * one poll instead of blocking the boot. */
+    if (gfxipc_input_wait(&event, 5) != 0) {
+        kprintf("SELFTEST    : input wait from kernel context returned %lld\n",
+                (long long)gfxipc_input_wait(&event, 5));
+        ok = false;
+    }
+    if (gfxipc_msg_pending(NULL)) {
+        kprintf("SELFTEST    : a message was pending for no process\n");
         ok = false;
     }
 

@@ -136,6 +136,14 @@ int screen_map(void);
 /* One PS/2 event for the graphics server: 1 stored, 0 when none is waiting. */
 int input_poll(struct echos_input_event *event);
 
+/*
+ * Wait until an event is queued instead of polling for one. Returns 1 with the
+ * event, 0 when `ticks` passed or one of the caller's own messages is waiting
+ * (so a server can block on "input or work" in one call), and -1 with errno.
+ * A `ticks` of 0 waits with no deadline.
+ */
+int input_wait(struct echos_input_event *event, uint64_t ticks);
+
 /* Create a pipe; fds[0] reads, fds[1] writes. */
 int pipe(int fds[2]);
 int dup2(int oldfd, int newfd);

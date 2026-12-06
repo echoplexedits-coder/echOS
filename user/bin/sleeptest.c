@@ -13,6 +13,7 @@
 
 #define SHORT_TICKS 5
 #define LONG_TICKS 12
+#define INPUT_WAIT_TICKS 3
 
 static int fail(const char *message) {
     printf("SLEEPTEST: FAILED - %s\n", message);
@@ -59,6 +60,27 @@ int main(int argc, char **argv, char **envp) {
         return fail("sleep_ms returned early");
     }
     printf("SLEEPTEST: sleep_ms(50) took %u ticks\n", (unsigned)elapsed);
+
+    /*
+     * input_wait() must park the thread on the kernel's input channel, not
+     * spin: no keyboard or mouse is attached to this boot test, so nothing can
+     * arrive and the call has to return 0 after its whole deadline.
+     */
+    struct echos_input_event event;
+    start = getticks();
+    int waited = input_wait(&event, INPUT_WAIT_TICKS);
+    elapsed = getticks() - start;
+    if (waited != 0) {
+        printf("SLEEPTEST: input_wait returned %d with no input\n", waited);
+        return fail("input_wait returned an event no device sent");
+    }
+    if (elapsed + 1 < INPUT_WAIT_TICKS) {
+        printf("SLEEPTEST: input_wait gave up after %u ticks\n",
+               (unsigned)elapsed);
+        return fail("input_wait returned before its deadline");
+    }
+    printf("SLEEPTEST: input_wait with no input returned 0 after %u ticks\n",
+           (unsigned)elapsed);
 
     if (yield() != 0) {
         return fail("yield failed");
@@ -126,7 +148,7 @@ int main(int argc, char **argv, char **envp) {
         return fail("the long sleeper did not exit cleanly");
     }
 
-    print_line("SLEEPTEST: durations, rounding, zero sleep, yield and wake "
-               "order correct");
+    print_line("SLEEPTEST: durations, rounding, zero sleep, yield, wake order "
+               "and input wait correct");
     return 0;
 }

@@ -198,7 +198,7 @@ check_order "Reject      : /BIN/BADSEG.ELF" "Lifecycle   : fork, exec, wait, pip
 check_order "Lifecycle   : fork, exec, wait, pipes, sleep, process info and directories from ring 3" "FORKTEST: parent sees child pid"
 check_order "EXECTEST: exec is transactional, keeps identity, and reports every failure" "WAITTEST: blocking wait collected pid"
 check_order "WAITTEST: blocking wait, zombies, ECHILD and multi-child order all correct" "PIPETEST: 2000 bytes through a 1024-byte pipe, blocking both ways"
-check_order "PIPETEST: 2000 bytes through a 1024-byte pipe, blocking both ways" "SLEEPTEST: durations, rounding, zero sleep, yield and wake order correct"
+check_order "PIPETEST: 2000 bytes through a 1024-byte pipe, blocking both ways" "SLEEPTEST: durations, rounding, zero sleep, yield, wake order and input wait correct"
 check_order "DIRTEST: enumeration and every error path correct" "Dir check   : 5 root entries"
 check_order "Built-ins:" "milestone nine"
 check_order "PIPETEST: 2000 bytes through a 1024-byte pipe, blocking both ways" "PIPETEST: descriptor numbers are reused after close"

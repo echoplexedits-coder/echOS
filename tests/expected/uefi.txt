@@ -134,7 +134,8 @@ PIPETEST: a duplicated file descriptor keeps its own position
 PIPETEST: descriptor numbers are reused after close
 SLEEPTEST: sleep_ticks(0) returned after 0 ticks
 SLEEPTEST: sleep_ms(50) took
-SLEEPTEST: durations, rounding, zero sleep, yield and wake order correct
+SLEEPTEST: input_wait with no input returned 0 after
+SLEEPTEST: durations, rounding, zero sleep, yield, wake order and input wait correct
 PROCESSTEST: child sees 2 processes, parent blocked
 PROCESSTEST: process table and memory counters are consistent
 DIRTEST: root has 5 entries

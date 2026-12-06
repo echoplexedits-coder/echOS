@@ -145,6 +145,14 @@ static bool have_last_render_time;
 #define LATENCY_PENDING       64
 #define LATENCY_REPORT_EVERY  32
 
+/*
+ * How long the server sleeps when there is nothing to do at all. Input and
+ * messages both wake it, so this bounds housekeeping (reaping, the latency
+ * report) and is not a latency: an idle desktop need not wake ten times a
+ * second for a queue that is empty.
+ */
+#define INPUT_IDLE_TICKS      20
+
 static uint64_t latency_pending[LATENCY_PENDING];
 static uint32_t latency_pending_count;
 static struct latency_hist latency_to_paint;
@@ -152,6 +160,27 @@ static struct latency_hist queue_wait;
 static uint64_t latency_unpainted;
 static uint64_t latency_coalesced;
 static uint64_t latency_reported;
+/*
+ * Why the server was woken. Every loop pass spends its idle time in one
+ * input_wait(): `wait_events` says the kernel handed it input, `wait_messages`
+ * says a client message (or a client-exit notice) woke it, and `wait_timeouts`
+ * says it slept the whole INPUT_IDLE_TICKS with nothing to do. The counters are
+ * what make the loop's behaviour visible instead of asserted: if input were
+ * still being polled for on a timer, `wait_timeouts` would dwarf the others.
+ */
+static uint64_t wait_events;
+static uint64_t wait_messages;
+static uint64_t wait_timeouts;
+/*
+ * How long one loop pass keeps the server away from its next wait: from the
+ * moment a wait returns to the moment it returns to waiting. An event that
+ * arrives during that window cannot be received until the pass ends, so this
+ * is the other half of the queue wait -- it says whether a tail of tens of
+ * ticks is the server sleeping or the server working.
+ */
+static uint64_t busy_passes;
+static uint64_t busy_ticks;
+static uint64_t busy_worst;
 
 #define MOD_CTRL  0x04u
 #define MOD_ALT   0x08u
@@ -683,6 +712,19 @@ static void report_latency(void) {
            "is not measurable\n",
            (unsigned long long)latency_unpainted,
            (unsigned long long)latency_coalesced);
+    printf("GfxServer  : input waits: %llu woken by input, "
+           "%llu by a message, %llu idle timeouts of %u ticks\n",
+           (unsigned long long)wait_events,
+           (unsigned long long)wait_messages,
+           (unsigned long long)wait_timeouts, (unsigned)INPUT_IDLE_TICKS);
+    printf("GfxServer  : server busy: %llu passes, avg %llu.%llu, max %llu "
+           "ticks per pass (an event arriving here waits for it)\n",
+           (unsigned long long)busy_passes,
+           (unsigned long long)(busy_passes != 0 ? busy_ticks / busy_passes : 0),
+           (unsigned long long)(busy_passes != 0
+                                    ? (busy_ticks * 10 / busy_passes) % 10
+                                    : 0),
+           (unsigned long long)busy_worst);
 }
 
 /* Attribute every stamped event to the frame that has just painted it. */
@@ -1717,8 +1759,25 @@ int main(int argc, char **argv, char **envp) {
 
     uint64_t last_check = getticks();
     for (;;) {
+        /*
+         * Sleep until the kernel has something for this process: a PS/2 event
+         * (the driver wakes this channel as it queues one) or a message from a
+         * client (delivery wakes the same channel). The loop is therefore
+         * input-driven instead of polling on a timer -- an event reaches the
+         * handler on the tick it arrived rather than at the next sleep -- and
+         * the bounded wait only paces the housekeeping below.
+         */
         struct echos_input_event event;
-        while (input_poll(&event) > 0) {
+        int pending = input_wait(&event, INPUT_IDLE_TICKS);
+        if (pending < 0) {
+            pending = 0; /* -EINTR: a signal, not an event to handle */
+        }
+        int woke_with_event = pending > 0;
+        if (woke_with_event) {
+            wait_events++;
+        }
+        uint64_t pass_start = getticks();
+        while (pending > 0) {
             /* The stamp is taken on receipt, before the handler runs. Only an
              * event that changes the damage list is queued: an event that
              * paints nothing has no first frame to be attributed to. */
@@ -1762,10 +1821,13 @@ int main(int argc, char **argv, char **envp) {
                 latency_record(&queue_wait, tick_gap(event.tick, received));
                 latency_unpainted++;
             }
+            pending = input_poll(&event);
         }
 
         struct echos_msg raw;
+        int handled = 0;
         while (msg_recv(&raw) > 0) {
+            handled++;
             if (raw.from == 0) {
                 /* Kernel notification: a client exited. */
                 uint32_t type = 0;
@@ -1792,6 +1854,13 @@ int main(int argc, char **argv, char **envp) {
                 target[index] = bytes[index];
             }
             handle_message(raw.from, &message);
+        }
+        if (!woke_with_event) {
+            if (handled > 0) {
+                wait_messages++;
+            } else {
+                wait_timeouts++;
+            }
         }
 
         if (stress_client && !stress_started && desktop_pid != 0) {
@@ -1835,6 +1904,15 @@ int main(int argc, char **argv, char **envp) {
             }
         }
 
-        sleep_ms(2);
+        uint64_t pass_end = getticks();
+        if (pass_end >= pass_start) {
+            uint64_t spent = pass_end - pass_start;
+            busy_ticks += spent;
+            busy_passes++;
+            if (spent > busy_worst) {
+                busy_worst = spent;
+            }
+        }
+
     }
 }

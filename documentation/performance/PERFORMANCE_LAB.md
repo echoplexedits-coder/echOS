@@ -106,6 +106,68 @@ Unpainted events: 45 in the desktop session (focus/keys that changed nothing
 visible), 0 in the stress session. They contribute to queue wait but not to
 paint latency.
 
+## Input arrival wakes the server (AURORA VI)
+
+Until this phase the server ended every loop pass with `sleep_ms(2)`, which at
+100 Hz is a one-tick sleep, and then polled. An event that arrived while the
+server slept waited for the rest of that tick. `SYS_INPUTWAIT` replaces the
+sleep: the PS/2 driver wakes the server's wait channel the instant it queues an
+event, and message delivery wakes the same channel, so the loop is event-driven
+and only falls back on a timeout (`INPUT_IDLE_TICKS`, 20 ticks) for periodic
+housekeeping.
+
+The server reports why each wait ended, and how long a pass keeps it away from
+the next wait, in two extra lines:
+
+```text
+GfxServer  : input waits: 33 woken by input, 4 by a message, 0 idle timeouts of 20 ticks
+GfxServer  : server busy: 36 passes, avg 15.5, max 67 ticks per pass (an event arriving here waits for it)
+```
+
+### What was measured
+
+Same host, BIOS, 1280x800, TCG. Stress session: `make measure-latency`, three
+runs on each build; the table gives the median of the three, because a single
+run varies more than the change does. Desktop session: `make test-gfx`, two
+runs on each build, shown individually for the same reason.
+
+| Session | Build | Queue wait avg | p50 | p95 | p99 | Paint avg | p95 | p99 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Stress (median of 3) | poll (`sleep_ms(2)`) | 7.2 | 6 | 18 | 35 | 10.3 | 14 | 35 |
+| Stress (median of 3) | wait (`SYS_INPUTWAIT`) | 6.0 | 5 | 16 | 36 | 10.4 | 15 | 41 |
+| Desktop, run 1 | poll | 2.1 | 1 | 11 | 19 | 2.4 | 17 | 25 |
+| Desktop, run 2 | poll | 7.9 | 1 | 44 | 66 | 13.0 | 59 | 76 |
+| Desktop, run 1 | wait | 2.5 | 0 | 19 | 31 | 3.9 | 22 | 39 |
+| Desktop, run 2 | wait | 7.3 | 0 | 42 | 63 | 13.9 | 67 | 74 |
+
+(All values in ticks, 1 tick = 10 ms.)
+
+### What it means
+
+The wake path works: in the stress session every single wait ended with input or
+a message and **none** ended on the 20-tick timeout, so the server is asleep on
+a channel rather than polling; in the desktop session only 71 of 475 waits were
+idle timeouts (the rest were input or client messages). The old loop could not
+have told the difference.
+
+The queue-wait tail did not move, and that is the interesting result. The busy
+counter says a pass keeps the server away from its next wait for 15.5–18.5 ticks
+on average and up to 67–74 ticks (composition, damage merging and the serial
+report itself, which is expensive under TCG). An event that arrives during a
+pass waits for that pass, so the measured queue wait of ~6–9 ticks is what
+uniform arrivals inside a ~15–19 tick pass predict. The polling sleep was never
+what made the tail: the server's own per-pass work is. The median stress figures
+(7.2 → 6.0 avg, p50 6 → 5, p95 18 → 16) are a small, direction-consistent
+improvement, not a transformation, and the desktop runs are inside their own
+run-to-run spread — two runs of the same build differ by 2.1 vs 7.9 avg and 11
+vs 44 p95, far more than the builds differ from each other. Anyone reading these
+numbers should read the shape, not a single percentage.
+
+The follow-up this points at is per-pass work, not scheduling: fewer report
+lines (each serial line is a syscall per line under TCG), partial composition so
+a pass is shorter, or handing composition off in smaller slices so the input
+queue is drained between them.
+
 ## Observed (AURORA II session, 1280x800)
 - 128 frames: avg damage 36412 px, worst 801131 px, regions 1, windows 5.
 - 256 frames: avg damage 34277 px, worst 1024000 px, regions 1, windows 6.
@@ -122,7 +184,7 @@ paint latency.
   capture, so it is excluded rather than guessed.
 - No per-process CPU accounting in user space; graphics server CPU time not separately measured.
 - Memory consumption measured via PMM free-frame count at boot, not per-frame.
-- No vsync; frame interval variation includes idle waits (`sleep_ms(2)`).
+- No vsync; frame interval variation includes idle waits (`input_wait()`).
 - UEFI graphical session not exercised (environment time limit).
 
 ## Test matrix (planned)

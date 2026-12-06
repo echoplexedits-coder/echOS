@@ -260,10 +260,18 @@ void interrupt_dispatch(struct interrupt_frame *frame) {
          * Preempt only after the EOI: the switch can hand the CPU to another
          * thread for many ticks, and the interrupt controller must be free to
          * deliver the next timer tick while this one is not scheduled.
-         * scheduler_preempt() returns immediately unless the slice is used up.
+         * scheduler_preempt() returns immediately unless the slice is used up
+         * or a wake asked for a switch.
+         *
+         * The keyboard and mouse interrupts are switch points too: their driver
+         * wakes the graphics server when it queues an event, and the running
+         * thread should not keep the CPU for the rest of its slice before the
+         * server can read it. A key press with nobody waiting changes nothing.
          */
-        if (irq == 0) {
+        if (irq == 0 || irq == 1 || irq == 12) {
             scheduler_preempt();
+        }
+        if (irq == 0) {
             /*
              * A timer tick is the only interrupt a busy ring-3 thread takes, so
              * this is where a signal sent to it is finally delivered. If the

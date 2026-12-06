@@ -62,7 +62,10 @@ session ends. Do not mark an incomplete phase as complete.
 - make test-exceptions: (not rerun this session; assumed PASS from prior).
 
 ## Remaining / honest limitations
-- No hardware vsync; frame pacing is software polling (SYS_INPUTPOLL every iteration). Not changed.
+- No hardware vsync; frame pacing is software, but the server now blocks in
+  SYS_INPUTWAIT (input and message wake, 20-tick housekeeping timeout) instead
+  of polling on a 2 ms sleep. The remaining queue-wait tail is the length of a
+  loop pass, not the sleep (measured: 15.5-18.5 ticks average pass).
 - No double buffering; direct framebuffer writes (tearing possible under rapid motion, not measured).
 - Font remains 8x8 bitmap (no anti-aliasing); improved throughput only.
 - Icons/shapes unchanged.

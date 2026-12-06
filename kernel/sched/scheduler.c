@@ -43,6 +43,36 @@ static struct thread *zombies = NULL;
 static struct thread *wait_list = NULL;
 static uint64_t wait_count = 0;
 
+/* Remove `thread` from the wait list, if it is still on it. */
+static void wait_unlink(struct thread *thread) {
+    struct thread **link = &wait_list;
+    while (*link != NULL) {
+        if (*link == thread) {
+            *link = thread->wait_next;
+            thread->wait_next = NULL;
+            thread->wait_channel = 0;
+            if (wait_count != 0) {
+                wait_count--;
+            }
+            return;
+        }
+        link = &(*link)->wait_next;
+    }
+}
+
+/* Remove `thread` from the sleep list, if it is still on it. */
+static void sleep_unlink(struct thread *thread) {
+    struct thread **link = &sleep_list;
+    while (*link != NULL) {
+        if (*link == thread) {
+            *link = thread->sleep_next;
+            thread->sleep_next = NULL;
+            return;
+        }
+        link = &(*link)->sleep_next;
+    }
+}
+
 static bool resched_pending = false;
 static uint32_t slice_counter = 0;
 static uint64_t reaped_total = 0;
@@ -262,6 +292,13 @@ void scheduler_tick(void) {
         if (now >= sleeper->wake_tick) {
             *link = sleeper->sleep_next;
             sleeper->sleep_next = NULL;
+            /*
+             * A timed wait sits on the sleep list and the wait list at once.
+             * The deadline owns it from here, so drop the wait entry: leaving
+             * it would let a later wake_all enqueue a thread that is already
+             * ready or running.
+             */
+            wait_unlink(sleeper);
             /*
              * A sleeper that is still the running thread (it idled until the
              * timer fired) is not on any queue: mark it ready and let
@@ -588,6 +625,59 @@ void scheduler_block(uint64_t channel) {
      * us on the ready queue -- but we are the current thread and are about to
      * keep running, so that queue entry would schedule us a second time.
      */
+    if (self->state == THREAD_READY) {
+        ready_remove(self);
+    }
+
+    self->state = THREAD_RUNNING;
+    irq_restore(flags);
+}
+
+/*
+ * Park the current thread on `channel` until someone wakes it, or until
+ * `wake_tick` passes. The thread is on both lists, so either a waker or the
+ * timer can make it ready; scheduler_tick() drops the wait entry when it wakes
+ * a sleeper, and this function drops whichever entry is left. A condition wait
+ * that forgets a deadline is used where a wakeup is certain (a pipe peer); a
+ * timed wait is used where a missed wakeup must degrade to one late timeout
+ * instead of a thread that never runs again.
+ */
+void scheduler_block_timeout(uint64_t channel, uint64_t wake_tick) {
+    struct thread *self = current_thread;
+    if (self == NULL) {
+        return;
+    }
+    if (channel == 0) {
+        panic("scheduler: a wait channel may not be 0");
+    }
+
+    uint64_t flags = irq_save_disable();
+
+    self->state = THREAD_BLOCKED;
+    self->wait_channel = channel;
+    self->wait_next = wait_list;
+    wait_list = self;
+    wait_count++;
+    self->wake_tick = wake_tick;
+    self->sleep_next = sleep_list;
+    sleep_list = self;
+    stats.blocks++;
+
+    for (;;) {
+        if (self->state != THREAD_BLOCKED) {
+            break;
+        }
+        if (ready_head != NULL) {
+            schedule();
+        } else {
+            __asm__ volatile("sti; hlt" : : : "memory");
+            __asm__ volatile("cli" : : : "memory");
+        }
+    }
+
+    wait_unlink(self);
+    sleep_unlink(self);
+
     if (self->state == THREAD_READY) {
         ready_remove(self);
     }

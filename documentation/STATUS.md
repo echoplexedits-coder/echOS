@@ -378,6 +378,7 @@ self-test. Detail and contracts live in
 | Bounded message queues (300 sends, `EBUSY` when full, FIFO receive) | TESTED | the same self-test |
 | One screen mapping for one process (`VMM_FOREIGN`), second refused | TESTED | the same self-test; the server maps the screen in ring 3 |
 | Drained PS/2 input queue for `SYS_INPUTPOLL` | TESTED | the same self-test; the server draws the cursor from it |
+| Input-driven server (`SYS_INPUTWAIT`: driver/message wake, tick timeout) | TESTED | `SLEEPTEST: input_wait with no input returned 0 after` on both firmwares; the server's `input waits:` line shows waits woken by input and by messages, with idle timeouts only when nothing happens; `test-gfx` 33/33 with the wake path in place |
 | Kernel exit notification (`from == 0`, `ECHOS_GFX_MSG_EXIT`) | TESTED | `force quit 'System Monitor'`, `client pid 122 exited, 1 window(s) removed` |
 | Ring 3 graphics server (compositor, z-order, focus, decorations) | TESTED | `ready, compositing in ring 3`; 7 screendump checks |
 | Ring 3 desktop shell (panel, launcher, task buttons, fork/exec/reap) | TESTED | `user-space shell pid`; launcher open/close, three applications |

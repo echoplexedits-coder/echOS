@@ -160,6 +160,11 @@ int input_poll(struct echos_input_event *event) {
     return (int)echos_syscall3(SYS_INPUTPOLL, (long)(uintptr_t)event, 0, 0);
 }
 
+int input_wait(struct echos_input_event *event, uint64_t ticks) {
+    return (int)check(echos_syscall3(SYS_INPUTWAIT, (long)(uintptr_t)event,
+                                     (long)ticks, 0));
+}
+
 int waitpid_flags(int pid, uint64_t *status, int options) {
     return (int)check(echos_syscall3(SYS_WAIT, (long)pid,
                                      (long)(uintptr_t)status,

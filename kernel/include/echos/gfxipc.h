@@ -89,6 +89,9 @@ int64_t gfxipc_msg_send(struct process *from, uint32_t pid, const void *data,
  * empty, or -errno. */
 int64_t gfxipc_msg_recv(struct process *process, struct echos_msg *out);
 
+/* True when `process` has at least one message queued. */
+bool gfxipc_msg_pending(struct process *process);
+
 /* Kernel notification: tell the graphics server that `pid` exited. */
 void gfxipc_notify_exit(uint32_t pid);
 
@@ -96,6 +99,20 @@ void gfxipc_notify_exit(uint32_t pid);
 
 /* Pop one PS/2 event for the graphics server: 1, 0 when nothing is pending. */
 int64_t gfxipc_input_poll(struct echos_input_event *out);
+
+/*
+ * Pop one event, or block until one is queued. `timeout_ticks` bounds the wait
+ * (0 waits indefinitely). Returns 1 with `out` filled, 0 when the deadline
+ * passed or a message is waiting for the caller, or -errno.
+ */
+int64_t gfxipc_input_wait(struct echos_input_event *out, uint64_t timeout_ticks);
+
+/*
+ * Wake every thread waiting in gfxipc_input_wait(). The PS/2 driver calls this
+ * the instant it queues an event, and message delivery calls it for its
+ * recipient, so the graphics server sleeps instead of polling.
+ */
+void gfxipc_input_notify(void);
 
 /* ---- lifecycle ---------------------------------------------------------- */
 

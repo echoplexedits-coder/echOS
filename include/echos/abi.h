@@ -585,6 +585,9 @@ struct echos_netping {
  *   SYS_MSGSEND / SYS_MSGRECV  carry window requests and events between
  *                   processes; the kernel stamps the sender.
  *   SYS_INPUTPOLL   hands one PS/2 event to the graphics server.
+ *   SYS_INPUTWAIT   blocks the graphics server until an event (or one of its
+ *                   own messages) arrives, so its loop is input-driven and
+ *                   not a poll on a timer. A timeout in ticks bounds the wait.
  */
 #define ECHOS_SHM_NAME_MAX 32
 

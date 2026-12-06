@@ -109,8 +109,10 @@ pids) and the session keeps drawing.
 ## Input
 
 PS/2 → the kernel's IRQ handler drains the controller into a 64-entry queue →
-`SYS_INPUTPOLL` returns the next `echos_input_event` (nonblocking; `0` when
-empty) → the server routes a keyboard event to the focused window, a click to
+`SYS_INPUTWAIT` sleeps the server until the driver queues an event (the driver
+wakes the server's channel), `SYS_INPUTPOLL` then returns the next
+`echos_input_event` (nonblocking; `0` when empty) → the server routes a
+keyboard event to the focused window, a click to
 the window under the pointer, and a wheel event to the window under the
 pointer → the client receives `ECHOS_GFX_EV_*` events through its inbox.
 
