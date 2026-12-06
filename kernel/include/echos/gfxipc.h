@@ -46,6 +46,8 @@ bool gfxipc_screen_info(struct echos_screeninfo *out);
 /* GPU backend helpers (kernel-side). */
 bool gfxipc_gpu_available(void);
 int64_t gfxipc_gpu_present(void);
+int64_t gfxipc_gpu_present_region(uint32_t x, uint32_t y, uint32_t w,
+                                  uint32_t h);
 uint64_t gfxipc_screen_physical(void);
 uint64_t gfxipc_screen_size_bytes(void);
 

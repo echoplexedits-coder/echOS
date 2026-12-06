@@ -217,7 +217,22 @@ int64_t gfxipc_gpu_present(void) {
     if (!gpu_available()) {
         return -ECHOS_ENODEV;
     }
-    return gpu_present(screen.physical, screen.size) ? 0 : -ECHOS_EIO;
+    return gpu_present_region(screen.physical, screen.size, 0, 0, 0, 0)
+               ? 0
+               : -ECHOS_EIO;
+}
+
+int64_t gfxipc_gpu_present_region(uint32_t x, uint32_t y, uint32_t w,
+                                  uint32_t h) {
+    if (!screen.valid) {
+        return -ECHOS_ENODEV;
+    }
+    if (!gpu_available()) {
+        return -ECHOS_ENODEV;
+    }
+    return gpu_present_region(screen.physical, screen.size, x, y, w, h)
+               ? 0
+               : -ECHOS_EIO;
 }
 
 uint64_t gfxipc_screen_physical(void) {

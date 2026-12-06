@@ -23,9 +23,11 @@ bool gpu_available(void);
 uint32_t gpu_width(void);
 uint32_t gpu_height(void);
 
-/* Present the current contents of the framebuffer (guest physical `fb_phys`,
- * size `fb_bytes`) to the scanout. Returns true on success. */
-bool gpu_present(uint64_t fb_phys, uint64_t fb_bytes);
+/* Present a region of the framebuffer (guest physical `fb_phys`, size
+ * `fb_bytes`) to the scanout. x/y/w/h are in pixels; 0/0/0/0 means the whole
+ * framebuffer. Returns true on success. */
+bool gpu_present_region(uint64_t fb_phys, uint64_t fb_bytes, uint32_t x,
+                        uint32_t y, uint32_t w, uint32_t h);
 
 /* Tear down the GPU backend (best effort). */
 void gpu_shutdown(void);

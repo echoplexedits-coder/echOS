@@ -1907,9 +1907,18 @@ void syscall_dispatch(struct interrupt_frame *frame) {
             result = gfxipc_gpu_available() ? 1 : 0;
             break;
 
-        case SYS_GPUPRESENT:
-            result = gfxipc_gpu_present();
+        case SYS_GPUPRESENT: {
+            uint32_t gx = (uint32_t)frame->rdi;
+            uint32_t gy = (uint32_t)frame->rsi;
+            uint32_t gw = (uint32_t)frame->rdx;
+            uint32_t gh = (uint32_t)frame->r10;
+            if (gw == 0 && gh == 0) {
+                result = gfxipc_gpu_present();
+            } else {
+                result = gfxipc_gpu_present_region(gx, gy, gw, gh);
+            }
             break;
+        }
 
         case SYS_SHMCREATE: {
             uint64_t length = frame->rsi;

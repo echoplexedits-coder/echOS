@@ -296,7 +296,7 @@ static int gpu_cmd_sync(void *req, uint32_t req_len, void *resp, uint32_t resp_l
 /* Fix notify write above by replacing the function's notify part. We'll just rewrite carefully. */
 
 static bool available = false;
-static uint32_t scanout_w, scanout_h;
+static uint32_t scanout_w, scanout_h, scanout_stride;
 static uint32_t resource_id = 1;
 
 bool gpu_init(void) {
@@ -426,9 +426,11 @@ bool gpu_init(void) {
     if (gfxipc_screen_info(&si) && si.width != 0 && si.height != 0) {
         scanout_w = si.width;
         scanout_h = si.height;
+        scanout_stride = (si.stride != 0) ? si.stride : si.width;
     } else {
         scanout_w = 1280;
         scanout_h = 800;
+        scanout_stride = 1280;
     }
 
     available = true;
@@ -441,15 +443,23 @@ bool gpu_available(void) { return available; }
 uint32_t gpu_width(void) { return scanout_w; }
 uint32_t gpu_height(void) { return scanout_h; }
 
-bool gpu_present(uint64_t fb_phys, uint64_t fb_bytes) {
+bool gpu_present_region(uint64_t fb_phys, uint64_t fb_bytes, uint32_t x,
+                        uint32_t y, uint32_t w, uint32_t h) {
     if (!available) return false;
 
-    /* We need scanout dimensions. Use a fixed 1280x800 matching the framebuffer? 
-     * Better: derive from fb. But we don't have width/height here. 
-     * Store them globally at init from device config? device config only gives num_scanouts.
-     * We'll set scanout_w/h lazily on first present using a passed-in? 
-     * For now, require caller to have set them. Use 1280x800 default if unset. */
     if (scanout_w == 0) { scanout_w = 1280; scanout_h = 800; }
+
+    /* Resolve region; 0/0/0/0 means full scanout. */
+    uint32_t rx, ry, rw, rh;
+    if (w == 0 || h == 0) {
+        rx = 0; ry = 0; rw = scanout_w; rh = scanout_h;
+    } else {
+        rx = x; ry = y; rw = w; rh = h;
+        /* Clip to scanout. */
+        if (rx + rw > scanout_w) rw = scanout_w - rx;
+        if (ry + rh > scanout_h) rh = scanout_h - ry;
+        if (rw == 0 || rh == 0) return true; /* nothing to do */
+    }
 
     /* Create resource if not done. Use resource_id=1 once. */
     static bool resource_created = false;
@@ -505,8 +515,8 @@ bool gpu_present(uint64_t fb_phys, uint64_t fb_bytes) {
     struct virtio_gpu_transfer_to_host_2d tr;
     for (uint64_t i = 0; i < sizeof(tr); i++) ((uint8_t*)&tr)[i] = 0;
     tr.hdr.type = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D;
-    tr.r.x = 0; tr.r.y = 0; tr.r.width = scanout_w; tr.r.height = scanout_h;
-    tr.offset = 0;
+    tr.r.x = rx; tr.r.y = ry; tr.r.width = rw; tr.r.height = rh;
+    tr.offset = (uint64_t)(ry * scanout_stride + rx) * 4ULL;
     tr.resource_id = resource_id;
     tr.padding = 0;
     struct virtio_gpu_ctrl_hdr resp4;
@@ -518,7 +528,7 @@ bool gpu_present(uint64_t fb_phys, uint64_t fb_bytes) {
     struct virtio_gpu_resource_flush fl;
     for (uint64_t i = 0; i < sizeof(fl); i++) ((uint8_t*)&fl)[i] = 0;
     fl.hdr.type = VIRTIO_GPU_CMD_RESOURCE_FLUSH;
-    fl.r.x = 0; fl.r.y = 0; fl.r.width = scanout_w; fl.r.height = scanout_h;
+    fl.r.x = rx; fl.r.y = ry; fl.r.width = rw; fl.r.height = rh;
     fl.resource_id = resource_id;
     fl.padding = 0;
     struct virtio_gpu_ctrl_hdr resp5;
@@ -546,7 +556,7 @@ bool gpu_self_test(void) {
     uint64_t phys = gfxipc_screen_physical();
     uint64_t size = gfxipc_screen_size_bytes();
     if (phys != 0 && size != 0) {
-        bool ok = gpu_present(phys, size);
+        bool ok = gpu_present_region(phys, size, 0, 0, 0, 0);
         kprintf("GPU selftest: present %s (%ux%u)\n", ok ? "OK" : "FAILED",
                 scanout_w, scanout_h);
         if (!ok) {

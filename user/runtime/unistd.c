@@ -161,6 +161,11 @@ int gpu_present(void) {
     return (int)check(echos_syscall3(SYS_GPUPRESENT, 0, 0, 0));
 }
 
+int gpu_present_region(int x, int y, int w, int h) {
+    return (int)check(echos_syscall4(SYS_GPUPRESENT, (long)x, (long)y, (long)w,
+                                     (long)h));
+}
+
 int screen_map(void) {
     return (int)check(echos_syscall3(SYS_SCREENMAP, 0, 0, 0));
 }

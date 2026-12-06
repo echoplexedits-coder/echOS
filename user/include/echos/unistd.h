@@ -131,6 +131,7 @@ int gfx_server(void);
 int screen_info(struct echos_screeninfo *info);
 int gpu_available(void);
 int gpu_present(void);
+int gpu_present_region(int x, int y, int w, int h);
 
 /* Map the framebuffer (the graphics server only; errno EPERM otherwise). */
 int screen_map(void);

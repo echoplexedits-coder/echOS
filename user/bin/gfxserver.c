@@ -93,6 +93,12 @@ static uint32_t desktop_pid;
 static struct gfx_surface screen;
 static struct echos_screeninfo display;
 static bool gpu_active = false;
+/* Damage region forwarded to the GPU present path (bounding box of the last
+ * composed frame's merged damage). When gpu_present_valid is false, no present
+ * is issued (idle frame). */
+static int32_t gpu_present_x, gpu_present_y, gpu_present_w, gpu_present_h;
+static bool gpu_present_valid = false;
+static bool gpu_present_full = false;
 static int32_t cursor_x;
 static int32_t cursor_y;
 static uint32_t saved_under[CURSOR_W * CURSOR_H];
@@ -745,6 +751,7 @@ static void attribute_frame_latency(uint64_t now) {
 }
 
 static void render(void) {
+    gpu_present_valid = false;
     if (damage.count == 0) {
         return;
     }
@@ -770,10 +777,54 @@ static void render(void) {
     cursor_erase();
     struct gfx_rect merged[DAMAGE_MAX];
     uint32_t merged_count = merge_damages(merged);
+    /* Compute the bounding box of the damage actually being painted, so the
+     * GPU present path can transfer only that region. */
+    bool full_frame = false;
+    int32_t bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
+    bool have_box = false;
     if (merged_count == 0) {
         merged_count = 1;
         merged[0] = (struct gfx_rect){0, 0, screen.width, screen.height};
+        full_frame = true;
     }
+    for (uint32_t index = 0; index < merged_count; index++) {
+        if (merged[index].w <= 0 || merged[index].h <= 0) {
+            continue;
+        }
+        if (!have_box) {
+            bx0 = merged[index].x;
+            by0 = merged[index].y;
+            bx1 = merged[index].x + merged[index].w;
+            by1 = merged[index].y + merged[index].h;
+            have_box = true;
+        } else {
+            if (merged[index].x < bx0) bx0 = merged[index].x;
+            if (merged[index].y < by0) by0 = merged[index].y;
+            if (merged[index].x + merged[index].w > bx1)
+                bx1 = merged[index].x + merged[index].w;
+            if (merged[index].y + merged[index].h > by1)
+                by1 = merged[index].y + merged[index].h;
+        }
+    }
+    if (have_box && (bx0 < 0 || by0 < 0 || bx1 > (int32_t)screen.width ||
+                     by1 > (int32_t)screen.height)) {
+        /* Damage escaped the screen; fall back to full frame. */
+        full_frame = true;
+    }
+    if (full_frame || !have_box) {
+        gpu_present_full = true;
+        gpu_present_x = 0;
+        gpu_present_y = 0;
+        gpu_present_w = (int32_t)screen.width;
+        gpu_present_h = (int32_t)screen.height;
+    } else {
+        gpu_present_full = false;
+        gpu_present_x = bx0;
+        gpu_present_y = by0;
+        gpu_present_w = bx1 - bx0;
+        gpu_present_h = by1 - by0;
+    }
+    gpu_present_valid = true;
     uint64_t frame_pixels = 0;
     for (uint32_t index = 0; index < merged_count; index++) {
         if (merged[index].w <= 0 || merged[index].h <= 0) {
@@ -805,8 +856,13 @@ static void render(void) {
     damage_reset(&damage);
     frames++;
     cursor_draw();
-    if (gpu_active) {
-        gpu_present();
+    if (gpu_active && gpu_present_valid) {
+        if (gpu_present_full) {
+            gpu_present();
+        } else {
+            gpu_present_region(gpu_present_x, gpu_present_y, gpu_present_w,
+                               gpu_present_h);
+        }
     }
     /* The frame is on screen: this is the moment its input became visible. */
     attribute_frame_latency(getticks());
