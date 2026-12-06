@@ -48,6 +48,18 @@ BIOS, 1280x800, 100 Hz PIT. Each mode ran the full stress session successfully
 | p99  | 10 | 15 |
 | max  | 14 | 17 |
 
+## Damage-aware update (PROJECT AURORA VI, Phase 2)
+
+After Phase 2, `gpu_present` transfers only the bounding box of the merged damage
+region (full frame only when damage covers the screen or escapes bounds). Idle
+frames (damage.count == 0) skip the present entirely.
+
+In the stress workload the merged damage is effectively full-screen (worst
+~1.0 M px of 1.024 M), so transfer size is unchanged and composition stays
+~100 ms median in GPU mode vs ~50 ms in software. The win is on idle frames,
+which now do zero GPU work. Further wins require region clipping of multi-rect
+transfers and removing synchronous polling (Phases 3-4).
+
 ## Honest assessment
 
 - The VirtIO-GPU path is **slower** in this implementation: composition median rose
