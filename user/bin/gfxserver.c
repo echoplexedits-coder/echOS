@@ -116,6 +116,32 @@ static int64_t frame_interval_ns_max;
 static struct echos_timespec last_render_time;
 static bool have_last_render_time;
 
+/*
+ * Input-to-frame latency.
+ *
+ * Every input event that changes the damage list is stamped with the PIT tick
+ * it was received on, and the stamp is attributed to the end of the first
+ * frame that paints it. The PIT runs at 100 Hz (ECHOS_TIMER_HZ), so one unit
+ * is 10 ms -- and in QEMU's TCG the time source only advances when a timer
+ * interrupt fires, so sub-tick values are not measurable here. The figures
+ * below are therefore whole ticks, never a pretended nanosecond precision.
+ */
+#define LATENCY_PENDING       64
+#define LATENCY_BUCKETS       16   /* 0..14 ticks; 15 means 15+ */
+#define LATENCY_REPORT_EVERY  32
+
+static uint64_t latency_pending[LATENCY_PENDING];
+static uint32_t latency_pending_count;
+static uint64_t latency_samples;
+static uint64_t latency_sum_ticks;
+static uint64_t latency_min_ticks;
+static uint64_t latency_max_ticks;
+static bool latency_have_min;
+static uint64_t latency_hist[LATENCY_BUCKETS];
+static uint64_t latency_unpainted;
+static uint64_t latency_coalesced;
+static uint64_t latency_reported;
+
 #define MOD_CTRL  0x04u
 #define MOD_ALT   0x08u
 
@@ -566,6 +592,95 @@ static uint32_t merge_damages(struct gfx_rect *out) {
     return damage_merge(&damage, out);
 }
 
+static void note_input(uint64_t tick) {
+    if (latency_pending_count < LATENCY_PENDING) {
+        latency_pending[latency_pending_count++] = tick;
+    } else {
+        /* A burst larger than the queue: the events still paint, but their
+         * individual stamps are not stored. Counted, never silently dropped. */
+        latency_coalesced++;
+    }
+}
+
+static uint64_t latency_percentile(uint32_t percent) {
+    if (latency_samples == 0) {
+        return 0;
+    }
+    uint64_t target = (latency_samples * percent + 99) / 100;
+    uint64_t seen = 0;
+    for (uint32_t index = 0; index < LATENCY_BUCKETS; index++) {
+        seen += latency_hist[index];
+        if (seen >= target) {
+            return index;
+        }
+    }
+    return LATENCY_BUCKETS - 1;
+}
+
+static void report_latency(void) {
+    uint64_t tenths =
+        latency_samples ? (latency_sum_ticks * 10) / latency_samples : 0;
+    uint64_t p50 = latency_percentile(50);
+    uint64_t p95 = latency_percentile(95);
+    printf("GfxServer  : input latency: %llu events, min %llu, avg %llu.%llu, "
+           "p50 %llu%s, p95 %llu%s, max %llu PIT ticks (1 tick = 10 ms)\n",
+           (unsigned long long)latency_samples,
+           (unsigned long long)(latency_have_min ? latency_min_ticks : 0),
+           (unsigned long long)(tenths / 10),
+           (unsigned long long)(tenths % 10),
+           (unsigned long long)p50,
+           p50 == LATENCY_BUCKETS - 1 ? "+" : "",
+           (unsigned long long)p95,
+           p95 == LATENCY_BUCKETS - 1 ? "+" : "",
+           (unsigned long long)latency_max_ticks);
+    printf("GfxServer  : latency ticks 0:%llu 1:%llu 2:%llu 3:%llu 4:%llu "
+           "5:%llu 6:%llu 7:%llu 8:%llu 9:%llu 10+:%llu | %llu input(s) "
+           "without a repaint, %llu coalesced | clock advances only on timer "
+           "interrupts, so sub-tick latency is not measurable\n",
+           (unsigned long long)latency_hist[0],
+           (unsigned long long)latency_hist[1],
+           (unsigned long long)latency_hist[2],
+           (unsigned long long)latency_hist[3],
+           (unsigned long long)latency_hist[4],
+           (unsigned long long)latency_hist[5],
+           (unsigned long long)latency_hist[6],
+           (unsigned long long)latency_hist[7],
+           (unsigned long long)latency_hist[8],
+           (unsigned long long)latency_hist[9],
+           (unsigned long long)(latency_hist[10] + latency_hist[11] +
+                                latency_hist[12] + latency_hist[13] +
+                                latency_hist[14] + latency_hist[15]),
+           (unsigned long long)latency_unpainted,
+           (unsigned long long)latency_coalesced);
+}
+
+/* Attribute every stamped event to the frame that has just painted it. */
+static void attribute_frame_latency(uint64_t now) {
+    if (latency_pending_count == 0) {
+        return;
+    }
+    for (uint32_t index = 0; index < latency_pending_count; index++) {
+        uint64_t ticks = now - latency_pending[index];
+        uint32_t bucket = ticks >= LATENCY_BUCKETS ? LATENCY_BUCKETS - 1
+                                                   : (uint32_t)ticks;
+        latency_hist[bucket]++;
+        latency_samples++;
+        latency_sum_ticks += ticks;
+        if (ticks > latency_max_ticks) {
+            latency_max_ticks = ticks;
+        }
+        if (!latency_have_min || ticks < latency_min_ticks) {
+            latency_min_ticks = ticks;
+            latency_have_min = true;
+        }
+    }
+    latency_pending_count = 0;
+    if (latency_samples - latency_reported >= LATENCY_REPORT_EVERY) {
+        latency_reported = latency_samples;
+        report_latency();
+    }
+}
+
 static void render(void) {
     if (damage.count == 0) {
         return;
@@ -627,6 +742,8 @@ static void render(void) {
     damage_reset(&damage);
     frames++;
     cursor_draw();
+    /* The frame is on screen: this is the moment its input became visible. */
+    attribute_frame_latency(getticks());
     if ((frames % STATS_FRAMES) == 0) {
         printf("GfxServer  : %llu frames, avg damage %llu px, worst %llu px, regions %u, windows %u | comp %lld/%lld/%lld ns, interval %lld/%lld/%lld ns\n",
                (unsigned long long)frames,
@@ -1575,11 +1692,18 @@ int main(int argc, char **argv, char **envp) {
      */
     int stress = -1;
     bool stress_started = false;
+    const char *stress_mode =
+        (argc > 2 && argv[2] != NULL) ? argv[2] : "animate";
 
     uint64_t last_check = getticks();
     for (;;) {
         struct echos_input_event event;
         while (input_poll(&event) > 0) {
+            /* The stamp is taken on receipt, before the handler runs. Only an
+             * event that changes the damage list is queued: an event that
+             * paints nothing has no first frame to be attributed to. */
+            uint64_t received = getticks();
+            uint32_t damage_before = damage.count;
             switch (event.kind) {
                 case ECHOS_INPUT_MOVE:
                     handle_move(event.dx, event.dy);
@@ -1609,6 +1733,11 @@ int main(int argc, char **argv, char **envp) {
                     break;
                 default:
                     break;
+            }
+            if (damage.count != damage_before) {
+                note_input(received);
+            } else {
+                latency_unpainted++;
             }
         }
 
@@ -1646,8 +1775,8 @@ int main(int argc, char **argv, char **envp) {
             stress_started = true;
             stress = fork();
             if (stress == 0) {
-                char *const stress_argv[] = {"STRESSTEST.ELF", "4", "settle",
-                                            NULL};
+                char *const stress_argv[] = {"STRESSTEST.ELF", "4",
+                                            (char *)stress_mode, NULL};
                 int failed = execv("/BIN/STRESSTEST.ELF", stress_argv);
                 printf("GfxServer  : could not start the stress client "
                        "(execve %d)\n",

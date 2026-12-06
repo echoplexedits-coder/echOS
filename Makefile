@@ -63,7 +63,7 @@ LDFLAGS := -nostdlib -no-pie \
 export PATH := $(ECHOS_TOOLS)/usr/bin:$(ECHOS_TOOLS)/bin:$(PATH)
 export LD_LIBRARY_PATH := $(ECHOS_TOOLS)/usr/lib/x86_64-linux-gnu:$(ECHOS_TOOLS)/lib/x86_64-linux-gnu:$(LD_LIBRARY_PATH)
 
-.PHONY: all kernel user iso iso-bios iso-uefi run run-bios run-uefi test test-exceptions test-input test-shell testdisk test-storage test-persist test-signals test-jobs test-process-control test-desktop test-gfx test-gfx-stress test-damage test-network tools toolchain clean help release
+.PHONY: all kernel user iso iso-bios iso-uefi run run-bios run-uefi test test-exceptions test-input test-shell testdisk test-storage test-persist test-signals test-jobs test-process-control test-desktop test-gfx test-gfx-stress test-damage measure-latency test-network tools toolchain clean help release
 
 all: iso
 
@@ -91,6 +91,7 @@ help:
 	@echo "  make test-gfx      boot the user-space graphics session and check it"
 	@echo "  make test-gfx-stress  run the native stress client in a real graphics session"
 	@echo "  make test-damage   host unit tests for the compositor's damage policy"
+	@echo "  make measure-latency  report input-to-frame latency under the stress client"
 	@echo "  make clean       remove build output"
 
 toolchain:
@@ -197,6 +198,11 @@ test-gfx: iso testdisk
 # the real desktop session (no stub) and driven through the QEMU monitor.
 test-gfx-stress: iso testdisk
 	@scripts/test-gfx-stress.sh
+
+# Project AURORA: input-to-frame latency, measured in whole 10 ms PIT ticks
+# while the animating stress client is repainting four windows.
+measure-latency: iso testdisk
+	@scripts/measure-latency.sh
 
 # The damage policy is pure rectangle arithmetic, so it is tested on the
 # host: same source file the compositor links, no emulator needed.

@@ -55,7 +55,7 @@ awk -v entry=7 '
     !inserted && /^\// { print "default_entry: " entry; inserted = 1 }
     /^timeout:/ { print "timeout: 1"; next }
     /^[ \t]*cmdline:[ \t]*echos\.gfx=1[ \t]*$/ {
-        print "    cmdline: echos.gfx=1 echos.stress=1"
+        print "    cmdline: echos.gfx=1 echos.stress=settle"
         next
     }
     { print }
