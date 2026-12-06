@@ -14,6 +14,7 @@
 #   make ECHOS_TOOLS=/opt/echos-tools
 
 ECHOS_VERSION  := 0.1
+HOST_CC        ?= cc
 LIMINE_VERSION := 12.11.2
 ECHOS_TOOLS    ?= $(HOME)/.echos-tools
 
@@ -62,7 +63,7 @@ LDFLAGS := -nostdlib -no-pie \
 export PATH := $(ECHOS_TOOLS)/usr/bin:$(ECHOS_TOOLS)/bin:$(PATH)
 export LD_LIBRARY_PATH := $(ECHOS_TOOLS)/usr/lib/x86_64-linux-gnu:$(ECHOS_TOOLS)/lib/x86_64-linux-gnu:$(LD_LIBRARY_PATH)
 
-.PHONY: all kernel user iso iso-bios iso-uefi run run-bios run-uefi test test-exceptions test-input test-shell testdisk test-storage test-persist test-signals test-jobs test-process-control test-desktop test-gfx test-network tools toolchain clean help release
+.PHONY: all kernel user iso iso-bios iso-uefi run run-bios run-uefi test test-exceptions test-input test-shell testdisk test-storage test-persist test-signals test-jobs test-process-control test-desktop test-gfx test-gfx-stress test-damage test-network tools toolchain clean help release
 
 all: iso
 
@@ -88,6 +89,8 @@ help:
 	@echo "  make test-process-control  both of the above"
 	@echo "  make test-desktop  boot the desktop, inject mouse/keyboard, check screendumps"
 	@echo "  make test-gfx      boot the user-space graphics session and check it"
+	@echo "  make test-gfx-stress  run the native stress client in a real graphics session"
+	@echo "  make test-damage   host unit tests for the compositor's damage policy"
 	@echo "  make clean       remove build output"
 
 toolchain:
@@ -189,6 +192,20 @@ test-network: iso testdisk
 # against real screendumps.
 test-gfx: iso testdisk
 	@scripts/test-gfx.sh
+
+# Project AURORA: the native multi-window stress application, started inside
+# the real desktop session (no stub) and driven through the QEMU monitor.
+test-gfx-stress: iso testdisk
+	@scripts/test-gfx-stress.sh
+
+# The damage policy is pure rectangle arithmetic, so it is tested on the
+# host: same source file the compositor links, no emulator needed.
+test-damage:
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c17 -O2 -Wall -Wextra -Iuser/include -Iinclude \
+		tests/unit/test_damage.c user/lib/damage.c user/lib/surface.c \
+		-o $(BUILD_DIR)/test-damage
+	@$(BUILD_DIR)/test-damage
 
 release: iso testdisk
 	@scripts/mk-release.sh

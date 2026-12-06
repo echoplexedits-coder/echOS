@@ -43,18 +43,34 @@ int main(int argc, char **argv, char **envp) {
         requested = argv[1][0] - '0';
     }
     if (requested > 8) requested = 8;
+
+    /*
+     * "settle" is the test mode: the windows are laid out in a grid so each
+     * one is fully visible, drawn once, and then left alone until input
+     * arrives. A screendump of a continuously repainting screen can catch
+     * the compositor between erasing and repainting a region; a settled,
+     * non-overlapping layout lets a test compare every window's real pixels.
+     */
+    int settle = argc > 2 && argv[2] != NULL && argv[2][0] == 's' &&
+                 argv[2][1] == 'e' && argv[2][2] == 't';
     for (int i = 0; i < requested; i++) {
         struct gx_window *w = gx_open("Stress", WIN_W, WIN_H);
         if (w == NULL) {
             printf("StressTest : could not open window %d\n", i);
             break;
         }
-        gx_move(w, 120 + i * 30, 80 + i * 24);
+        if (settle) {
+            gx_move(w, 60 + (i % 2) * 400, 120 + (i / 2) * 300);
+        } else {
+            gx_move(w, 120 + i * 30, 80 + i * 24);
+        }
         windows[window_count++] = w;
         draw_window(w, i);
         printf("StressTest : window %u opened\n", w->id);
     }
     printf("StressTest : %d windows open\n", window_count);
+
+    int dirty = 0;
 
     uint64_t last = getticks();
     for (;;) {
@@ -73,9 +89,17 @@ int main(int argc, char **argv, char **envp) {
             int remaining = 0;
             for (int i = 0; i < window_count; i++) if (windows[i]) remaining++;
             if (remaining == 0) break;
+            dirty = 1;
         }
         uint64_t now = getticks();
-        if (now - last >= 5) {
+        if (settle) {
+            if (dirty) {
+                dirty = 0;
+                for (int i = 0; i < window_count; i++) {
+                    if (windows[i]) draw_window(windows[i], i);
+                }
+            }
+        } else if (now - last >= 5) {
             last = now;
             for (int i = 0; i < window_count; i++) {
                 if (windows[i]) draw_window(windows[i], i);

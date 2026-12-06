@@ -31,6 +31,7 @@
  */
 
 #include <echos/gui.h>
+#include <echos/damage.h>
 #include <echos/unistd.h>
 #include <echos/errno.h>
 #include <echos/runtime.h>
@@ -45,7 +46,6 @@
 #define MIN_CLIENT_H   24
 #define CURSOR_W       12
 #define CURSOR_H       18
-#define DAMAGE_MAX     64
 #define CONTROL_BOX    DS_CONTROL_SIZE
 #define CONTROL_RADIUS  4
 #define CONTROL_STEP   DS_CONTROL_GAP
@@ -99,8 +99,7 @@ static int32_t saved_y;
 static bool cursor_saved;
 static uint32_t buttons;
 static uint32_t modifiers;
-static struct gfx_rect damages[DAMAGE_MAX];
-static uint32_t damage_count;
+static struct damage_list damage;
 static uint64_t frames;
 static uint64_t painted_pixels;
 static uint32_t last_region_count;
@@ -227,9 +226,6 @@ static int32_t corner_inset(int32_t radius, int32_t row) {
 /* ------------------------------------------------------------------------- */
 
 static void add_damage(struct gfx_rect r) {
-    if (gfx_rect_empty(r)) {
-        return;
-    }
     /*
      * Every rectangle is grown by the shadow, the frame and its glow before
      * it is clipped: a window's shadow reaches past its frame, and a damage
@@ -240,22 +236,8 @@ static void add_damage(struct gfx_rect r) {
      * window that is hidden must not leave a one pixel line where its
      * shadow's lowest edge used to be. */
     int32_t grow = SHADOW_SPREAD + SHADOW_OFFSET + BORDER + 4;
-    r.x -= grow;
-    r.y -= grow;
-    r.w += 2 * grow;
-    r.h += 2 * grow;
     struct gfx_rect bounds = {0, 0, screen.width, screen.height};
-    r = gfx_intersect(r, bounds);
-    if (gfx_rect_empty(r)) {
-        return;
-    }
-    if (damage_count >= DAMAGE_MAX) {
-        /* Too many rectangles: repaint everything rather than lose one. */
-        damages[0] = bounds;
-        damage_count = 1;
-        return;
-    }
-    damages[damage_count++] = r;
+    damage_add(&damage, r, bounds, grow);
 }
 
 static struct server_window *focused_window(void);
@@ -581,78 +563,11 @@ static void cursor_erase(void) {
  * compositor repaints each disjoint region on its own instead of the whole
  * bounding box between two small damages. Returns the number of regions. */
 static uint32_t merge_damages(struct gfx_rect *out) {
-    uint32_t n = damage_count;
-    if (n == 0) {
-        return 0;
-    }
-    for (uint32_t i = 0; i < n; i++) {
-        out[i] = damages[i];
-    }
-    bool changed = true;
-    while (changed) {
-        changed = false;
-        for (uint32_t i = 0; i < n; i++) {
-            if (out[i].w <= 0 || out[i].h <= 0) {
-                continue;
-            }
-            for (uint32_t j = i + 1; j < n; j++) {
-                if (out[j].w <= 0 || out[j].h <= 0) {
-                    continue;
-                }
-                if (!gfx_rect_overlap(out[i], out[j])) {
-                    continue;
-                }
-                int32_t x0 = out[i].x < out[j].x ? out[i].x : out[j].x;
-                int32_t y0 = out[i].y < out[j].y ? out[i].y : out[j].y;
-                int32_t x1 = (out[i].x + out[i].w) > (out[j].x + out[j].w)
-                                 ? (out[i].x + out[i].w)
-                                 : (out[j].x + out[j].w);
-                int32_t y1 = (out[i].y + out[i].h) > (out[j].y + out[j].h)
-                                 ? (out[i].y + out[i].h)
-                                 : (out[j].y + out[j].h);
-                out[i].x = x0;
-                out[i].y = y0;
-                out[i].w = x1 - x0;
-                out[i].h = y1 - y0;
-                out[j].w = 0;
-                out[j].h = 0;
-                changed = true;
-            }
-        }
-    }
-    uint32_t m = 0;
-    for (uint32_t i = 0; i < n; i++) {
-        if (out[i].w > 0 && out[i].h > 0) {
-            out[m++] = out[i];
-        }
-    }
-    /* Keep disjoint regions separate to avoid full-screen bounding-box repaints.
-     * Only collapse to a single box if the region count exceeds DAMAGE_MAX/2,
-     * which indicates pathological damage accumulation. */
-    if (m > (DAMAGE_MAX / 2)) {
-        struct gfx_rect box = out[0];
-        for (uint32_t i = 1; i < m; i++) {
-            int32_t x0 = box.x < out[i].x ? box.x : out[i].x;
-            int32_t y0 = box.y < out[i].y ? box.y : out[i].y;
-            int32_t x1 = (box.x + box.w) > (out[i].x + out[i].w)
-                             ? (box.x + box.w)
-                             : (out[i].x + out[i].w);
-            int32_t y1 = (box.y + box.h) > (out[i].y + out[i].h)
-                             ? (box.y + box.h)
-                             : (out[i].y + out[i].h);
-            box.x = x0;
-            box.y = y0;
-            box.w = x1 - x0;
-            box.h = y1 - y0;
-        }
-        out[0] = box;
-        m = 1;
-    }
-    return m;
+    return damage_merge(&damage, out);
 }
 
 static void render(void) {
-    if (damage_count == 0) {
+    if (damage.count == 0) {
         return;
     }
     struct echos_timespec t0;
@@ -709,7 +624,7 @@ static void render(void) {
     }
     comp_ns_sum += comp_ns_last;
     comp_frames++;
-    damage_count = 0;
+    damage_reset(&damage);
     frames++;
     cursor_draw();
     if ((frames % STATS_FRAMES) == 0) {
@@ -1346,8 +1261,9 @@ static void toggle_maximize(struct server_window *w, bool visible_now) {
     /* A zoom changes the whole frame and the scale of every client pixel,
      * so the entire screen is recomposited instead of trusting a damage
      * rectangle to describe the new geometry. */
-    damages[0] = (struct gfx_rect){0, 0, screen.width, screen.height};
-    damage_count = 1;
+    damage_reset(&damage);
+    damage.rects[0] = (struct gfx_rect){0, 0, screen.width, screen.height};
+    damage.count = 1;
     printf("GfxServer  : window %u at (%d,%d) %dx%d\n", w->id, w->x, w->y,
            w->width, w->height);
     (void)visible_now;
@@ -1617,9 +1533,23 @@ static bool start(void) {
 }
 
 int main(int argc, char **argv, char **envp) {
-    (void)argc;
-    (void)argv;
     (void)envp;
+    /*
+     * A test boot may ask the kernel for a stress client as well as the
+     * desktop (boot option `echos.stress=1`). The kernel passes it as the
+     * second argument, so an ordinary boot never starts the stress app: only
+     * a session that deliberately requested it does.
+     */
+    bool stress_client = argv != NULL && argc > 1 && argv[1] != NULL;
+    if (stress_client) {
+        const char *wanted = "stress";
+        const char *given = argv[1];
+        while (*wanted != '\0' && *wanted == *given) {
+            wanted++;
+            given++;
+        }
+        stress_client = *wanted == '\0' && *given == '\0';
+    }
     if (!start()) {
         exit(1);
     }
@@ -1635,6 +1565,16 @@ int main(int argc, char **argv, char **envp) {
         exit(127);
     }
     printf("GfxServer  : desktop shell forked as pid %d\n", shell);
+
+    /*
+     * The stress client is an ordinary application: it connects to this
+     * server, draws into its own shared surfaces and is removed by the same
+     * client-exit notification as every other program. It is started only
+     * after the desktop shell has said hello, because the first client to do
+     * so is the shell: starting both at once would race for that role.
+     */
+    int stress = -1;
+    bool stress_started = false;
 
     uint64_t last_check = getticks();
     for (;;) {
@@ -1702,6 +1642,21 @@ int main(int argc, char **argv, char **envp) {
             handle_message(raw.from, &message);
         }
 
+        if (stress_client && !stress_started && desktop_pid != 0) {
+            stress_started = true;
+            stress = fork();
+            if (stress == 0) {
+                char *const stress_argv[] = {"STRESSTEST.ELF", "4", "settle",
+                                            NULL};
+                int failed = execv("/BIN/STRESSTEST.ELF", stress_argv);
+                printf("GfxServer  : could not start the stress client "
+                       "(execve %d)\n",
+                       failed);
+                exit(127);
+            }
+            printf("GfxServer  : stress client forked as pid %d\n", stress);
+        }
+
         render();
 
         /* Reap the desktop shell without blocking the compositor, so its
@@ -1716,6 +1671,14 @@ int main(int argc, char **argv, char **envp) {
                     printf("GfxServer  : desktop shell exited, status %llu\n",
                            status);
                     shell = -1;
+                }
+            }
+            if (stress > 0) {
+                int reaped = waitpid_flags(stress, &status, ECHOS_WNOHANG);
+                if (reaped == stress) {
+                    printf("GfxServer  : stress client exited, status %llu\n",
+                           status);
+                    stress = -1;
                 }
             }
         }

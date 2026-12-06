@@ -1604,12 +1604,16 @@ static void graphics_session(void) {
 
     kprintf("GfxSession : starting the user-space graphics server\n");
     for (uint32_t attempt = 1; attempt <= 3; attempt++) {
-        const char *argv[1] = {"GFXSERVER.ELF"};
+        /* `echos.stress=1` asks the graphics server for one extra client: the
+         * native multi-window stress application. It is a test-only boot
+         * option, so an ordinary graphics session is unchanged. */
+        const char *argv[2] = {"GFXSERVER.ELF", "stress"};
+        uint32_t argc = cmdline_contains("echos.stress=1") ? 2u : 1u;
         const struct process_spec spec = {
             .path = "/BIN/GFXSERVER.ELF",
             .name = "gfxserver",
             .argv = argv,
-            .argc = 1,
+            .argc = argc,
         };
 
         enum process_error error = PROCESS_OK;
