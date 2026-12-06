@@ -152,6 +152,15 @@ int screen_info(struct echos_screeninfo *info) {
                                      0));
 }
 
+int gpu_available(void) {
+    long r = echos_syscall3(SYS_GPUAVAILABLE, 0, 0, 0);
+    return r > 0 ? 1 : 0;
+}
+
+int gpu_present(void) {
+    return (int)check(echos_syscall3(SYS_GPUPRESENT, 0, 0, 0));
+}
+
 int screen_map(void) {
     return (int)check(echos_syscall3(SYS_SCREENMAP, 0, 0, 0));
 }

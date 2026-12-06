@@ -129,6 +129,8 @@ int gfx_server(void);
 
 /* The framebuffer this session was started with. */
 int screen_info(struct echos_screeninfo *info);
+int gpu_available(void);
+int gpu_present(void);
 
 /* Map the framebuffer (the graphics server only; errno EPERM otherwise). */
 int screen_map(void);

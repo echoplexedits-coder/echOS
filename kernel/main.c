@@ -59,6 +59,7 @@
 #include <echos/atomic.h>
 #include <echos/desktop.h>
 #include <echos/gfxipc.h>
+#include <echos/virtio_gpu.h>
 
 #define ECHOS_NAME    "EchOS"
 #define ECHOS_VERSION "0.1"
@@ -1783,8 +1784,17 @@ void kmain(void) {
                          (uint32_t)(report.fb_pitch / 4), report.fb_bpp,
                          report.fb_physical, report.fb_bytes);
 
+    /* GPU backend: detect and initialise if a VirtIO-GPU device is present;
+     * otherwise the system keeps the software framebuffer renderer. */
+    if (gpu_init()) {
+        kprintf("GPU         : accelerated backend active\n");
+    } else {
+        kprintf("GPU         : software fallback active\n");
+    }
+
     if (!desktop_self_test()) panic("graphics and window self-test failed");
     if (!gfxipc_self_test()) panic("graphics IPC self-test failed");
+    if (!gpu_self_test()) panic("GPU self-test failed");
     if (!user_self_test()) panic("user management self-test failed");
     if (!gpt_self_test()) panic("GPT parser self-test failed");
     if (!net_self_test()) panic("network stack self-test failed");

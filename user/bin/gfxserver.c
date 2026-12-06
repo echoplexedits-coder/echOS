@@ -92,6 +92,7 @@ static uint32_t next_id = 1;
 static uint32_t desktop_pid;
 static struct gfx_surface screen;
 static struct echos_screeninfo display;
+static bool gpu_active = false;
 static int32_t cursor_x;
 static int32_t cursor_y;
 static uint32_t saved_under[CURSOR_W * CURSOR_H];
@@ -804,6 +805,9 @@ static void render(void) {
     damage_reset(&damage);
     frames++;
     cursor_draw();
+    if (gpu_active) {
+        gpu_present();
+    }
     /* The frame is on screen: this is the moment its input became visible. */
     attribute_frame_latency(getticks());
     if ((frames % STATS_FRAMES) == 0) {
@@ -1680,8 +1684,10 @@ static bool start(void) {
     paint_rect((struct gfx_rect){0, 0, screen.width, screen.height});
     cursor_draw();
 
+    gpu_active = (gpu_available() != 0);
     printf("GfxServer  : screen %dx%d, %u bits per pixel\n", screen.width,
            screen.height, display.bpp);
+    printf("GfxServer  : backend %s\n", gpu_active ? "GPU (VirtIO-GPU)" : "software");
     /* One-time timer resolution probe: 1000 consecutive reads. */
     {
         int64_t min_delta = -1;

@@ -101,6 +101,8 @@
 #define SYS_SCREENMAP   62 /* screenmap()              - 0 or -errno          */
 #define SYS_INPUTPOLL   63 /* inputpoll(&event)        - 1, 0 or -errno        */
 #define SYS_INPUTWAIT   64 /* inputwait(&event, ticks)- 1, 0 or -errno        */
-#define SYS_SYSCALL_COUNT 65
+#define SYS_GPUAVAILABLE 65 /* gpuavailable()           - 1 or 0                */
+#define SYS_GPUPRESENT  66 /* gpupresent()             - 0 or -errno           */
+#define SYS_SYSCALL_COUNT 67
 
 #endif /* ECHOS_SYSCALL_NUMBERS_H */

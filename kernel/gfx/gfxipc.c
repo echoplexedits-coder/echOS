@@ -40,6 +40,7 @@
 #include <echos/kprintf.h>
 #include <echos/abi.h>
 #include <echos/pit.h>
+#include <echos/virtio_gpu.h>
 #include <echos/scheduler.h>
 #include <echos/signal.h>
 
@@ -203,6 +204,28 @@ bool gfxipc_screen_info(struct echos_screeninfo *out) {
     out->bpp = screen.bpp;
     out->size = screen.size;
     return true;
+}
+
+bool gfxipc_gpu_available(void) {
+    return gpu_available();
+}
+
+int64_t gfxipc_gpu_present(void) {
+    if (!screen.valid) {
+        return -ECHOS_ENODEV;
+    }
+    if (!gpu_available()) {
+        return -ECHOS_ENODEV;
+    }
+    return gpu_present(screen.physical, screen.size) ? 0 : -ECHOS_EIO;
+}
+
+uint64_t gfxipc_screen_physical(void) {
+    return screen.valid ? screen.physical : 0;
+}
+
+uint64_t gfxipc_screen_size_bytes(void) {
+    return screen.valid ? screen.size : 0;
 }
 
 void gfxipc_set_server(uint32_t pid) {

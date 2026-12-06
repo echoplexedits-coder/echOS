@@ -43,6 +43,12 @@ void gfxipc_screen_record(uint32_t width, uint32_t height, uint32_t stride,
 bool gfxipc_screen_valid(void);
 bool gfxipc_screen_info(struct echos_screeninfo *out);
 
+/* GPU backend helpers (kernel-side). */
+bool gfxipc_gpu_available(void);
+int64_t gfxipc_gpu_present(void);
+uint64_t gfxipc_screen_physical(void);
+uint64_t gfxipc_screen_size_bytes(void);
+
 /*
  * Map the framebuffer into `process`. Only the current graphics server may
  * hold it: the kernel remembers the pid it started as the server, and a second

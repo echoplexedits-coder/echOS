@@ -1903,6 +1903,14 @@ void syscall_dispatch(struct interrupt_frame *frame) {
             break;
         }
 
+        case SYS_GPUAVAILABLE:
+            result = gfxipc_gpu_available() ? 1 : 0;
+            break;
+
+        case SYS_GPUPRESENT:
+            result = gfxipc_gpu_present();
+            break;
+
         case SYS_SHMCREATE: {
             uint64_t length = frame->rsi;
             char name[ECHOS_SHM_NAME_MAX];
