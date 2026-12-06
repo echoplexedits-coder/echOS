@@ -706,6 +706,11 @@ uint64_t scheduler_wake_all(uint64_t channel) {
         if (wait_count != 0) {
             wait_count--;
         }
+        /* A timed waiter (scheduler_block_timeout) is on the sleep list as
+         * well as the wait list. Drop it there too: otherwise the timer tick
+         * would re-process it and enqueue it a second time. */
+        sleep_unlink(thread);
+        thread->wake_tick = 0;
         if (thread->state == THREAD_BLOCKED) {
             /* A thread waiting on this channel cannot be on the ready queue or
              * sleeping: blocked threads are on exactly one of the two lists. */
@@ -739,6 +744,8 @@ uint64_t scheduler_wake_one(uint64_t channel) {
         if (wait_count != 0) {
             wait_count--;
         }
+        sleep_unlink(thread);
+        thread->wake_tick = 0;
         if (thread->state == THREAD_BLOCKED) {
             ready_append(thread);
             resched_pending = true;
