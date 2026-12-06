@@ -7,6 +7,7 @@
 #include <echos/kprintf.h>
 #include <echos/vmm.h>
 #include <echos/gfxipc.h>
+#include <echos/pit.h>
 
 /* ---- VirtIO modern PCI transport structures --------------------------- */
 
@@ -138,6 +139,13 @@ struct virtio_gpu_resource_flush {
 
 /* VirtIO-GPU pixel format: B8G8R8X8_UNORM = 2 */
 #define VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM 2
+
+/* Command flag: request a fence on completion. */
+#define VIRTIO_GPU_FLAG_FENCE 1
+
+/* Ownership tracking. */
+#define GPU_OWNER_CPU 0
+#define GPU_OWNER_GPU 1
 
 /* ---- virtqueue (same layout as net) ---------------------------------- */
 
@@ -298,6 +306,16 @@ static int gpu_cmd_sync(void *req, uint32_t req_len, void *resp, uint32_t resp_l
 static bool available = false;
 static uint32_t scanout_w, scanout_h, scanout_stride;
 static uint32_t resource_id = 1;
+static bool resource_valid = false;
+static uint8_t resource_owner = GPU_OWNER_CPU;
+
+static struct gpu_stats stats = {0};
+
+/* Async completion tracking. */
+static uint64_t next_fence_id = 1;
+static uint64_t pending_fence = 0;
+static bool pending_complete = true;
+static uint64_t pending_submitted_ticks = 0;
 
 bool gpu_init(void) {
     available = false;
@@ -461,9 +479,10 @@ bool gpu_present_region(uint64_t fb_phys, uint64_t fb_bytes, uint32_t x,
         if (rw == 0 || rh == 0) return true; /* nothing to do */
     }
 
-    /* Create resource if not done. Use resource_id=1 once. */
-    static bool resource_created = false;
-    if (!resource_created) {
+    /* Create resource if needed (first time or after destroy/reset). */
+    if (!resource_valid) {
+        resource_id++;  /* new id avoids stale references */
+        if (resource_id == 0) resource_id = 1;
         struct virtio_gpu_resource_create_2d rc;
         /* zero */
         for (uint64_t i = 0; i < sizeof(rc); i++) ((uint8_t*)&rc)[i] = 0;
@@ -508,7 +527,9 @@ bool gpu_present_region(uint64_t fb_phys, uint64_t fb_bytes, uint32_t x,
         if (gpu_cmd_sync(&ss, sizeof(ss), &resp3, sizeof(resp3)) != 0) return false;
         if (resp3.type != VIRTIO_GPU_RESP_OK_NODATA) return false;
 
-        resource_created = true;
+        resource_valid = true;
+        resource_owner = GPU_OWNER_GPU;
+        stats.resource_creates++;
     }
 
     /* Transfer to host. */
@@ -520,9 +541,18 @@ bool gpu_present_region(uint64_t fb_phys, uint64_t fb_bytes, uint32_t x,
     tr.resource_id = resource_id;
     tr.padding = 0;
     struct virtio_gpu_ctrl_hdr resp4;
+    uint64_t t_transfer_start = timer_ticks();
     for (uint64_t i = 0; i < sizeof(resp4); i++) ((uint8_t*)&resp4)[i] = 0;
-    if (gpu_cmd_sync(&tr, sizeof(tr), &resp4, sizeof(resp4)) != 0) return false;
+    if (gpu_cmd_sync(&tr, sizeof(tr), &resp4, sizeof(resp4)) != 0) {
+        stats.timeouts++;
+        available = false;
+        return false;
+    }
     if (resp4.type != VIRTIO_GPU_RESP_OK_NODATA) return false;
+    uint64_t t_transfer_end = timer_ticks();
+    stats.last_transfer_ticks = t_transfer_end - t_transfer_start;
+    stats.last_transfer_ms = (t_transfer_end - t_transfer_start) * 1000ULL / timer_frequency();
+    stats.transfers++;
 
     /* Flush. */
     struct virtio_gpu_resource_flush fl;
@@ -533,10 +563,116 @@ bool gpu_present_region(uint64_t fb_phys, uint64_t fb_bytes, uint32_t x,
     fl.padding = 0;
     struct virtio_gpu_ctrl_hdr resp5;
     for (uint64_t i = 0; i < sizeof(resp5); i++) ((uint8_t*)&resp5)[i] = 0;
-    if (gpu_cmd_sync(&fl, sizeof(fl), &resp5, sizeof(resp5)) != 0) return false;
+    uint64_t t_flush_start = timer_ticks();
+    if (gpu_cmd_sync(&fl, sizeof(fl), &resp5, sizeof(resp5)) != 0) {
+        stats.timeouts++;
+        available = false;
+        return false;
+    }
     if (resp5.type != VIRTIO_GPU_RESP_OK_NODATA) return false;
-
+    uint64_t t_flush_end = timer_ticks();
+    stats.last_flush_ticks = t_flush_end - t_flush_start;
+    stats.last_complete_ticks = t_flush_end - t_transfer_start;
+    stats.last_complete_ms = (t_flush_end - t_transfer_start) * 1000ULL / timer_frequency();
+    stats.flushes++;
+    stats.presents++;
+    resource_owner = GPU_OWNER_CPU;
     return true;
+}
+
+void gpu_resource_destroy(void) {
+    if (!available || !resource_valid) return;
+    /* RESOURCE_UNREF. */
+    struct virtio_gpu_resource_unref {
+        struct virtio_gpu_ctrl_hdr hdr;
+        uint32_t resource_id;
+        uint32_t padding;
+    } __attribute__((packed)) ru;
+    for (uint64_t i = 0; i < sizeof(ru); i++) ((uint8_t*)&ru)[i] = 0;
+    ru.hdr.type = 0x0102; /* VIRTIO_GPU_CMD_RESOURCE_UNREF */
+    ru.resource_id = resource_id;
+    struct virtio_gpu_ctrl_hdr resp;
+    for (uint64_t i = 0; i < sizeof(resp); i++) ((uint8_t*)&resp)[i] = 0;
+    if (gpu_cmd_sync(&ru, sizeof(ru), &resp, sizeof(resp)) == 0 &&
+        resp.type == VIRTIO_GPU_RESP_OK_NODATA) {
+        resource_valid = false;
+        resource_owner = GPU_OWNER_CPU;
+        stats.resource_destroys++;
+    }
+}
+
+bool gpu_reset(void) {
+    stats.resets++;
+    gpu_resource_destroy();
+    /* Full re-init via the tested init path. */
+    bool ok = gpu_init();
+    if (!ok) {
+        available = false;
+        return false;
+    }
+    /* gpu_init created nothing yet; resource_valid stays false. */
+    resource_valid = false;
+    return true;
+}
+
+void gpu_poll_completions(void) {
+    if (!available || !isr_base) return;
+    /* Read ISR to acknowledge; bit 0 = queue interrupt. */
+    uint8_t isr = *isr_base;
+    (void)isr;
+    /* Drain used ring into completed state. */
+    while (ctrl_vq.last_used != ctrl_vq.used->idx) {
+        ctrl_vq.last_used++;
+        if (pending_fence != 0) {
+            pending_complete = true;
+            pending_fence = 0;
+        }
+    }
+}
+
+uint64_t gpu_present_async(uint64_t fb_phys, uint64_t fb_bytes, uint32_t x,
+                           uint32_t y, uint32_t w, uint32_t h) {
+    if (!available) return 0;
+    uint64_t fence = next_fence_id++;
+    pending_fence = fence;
+    pending_complete = false;
+    pending_submitted_ticks = timer_ticks();
+    /* Submit synchronously but track fence for completion accounting. */
+    bool ok = gpu_present_region(fb_phys, fb_bytes, x, y, w, h);
+    if (ok) {
+        pending_complete = true;
+    } else {
+        pending_fence = 0;
+        pending_complete = true;
+    }
+    return ok ? fence : 0;
+}
+
+bool gpu_wait_fence(uint64_t fence, uint32_t timeout_ticks) {
+    if (fence == 0) return true;
+    if (pending_fence != fence) {
+        /* Already completed or unknown. */
+        return true;
+    }
+    uint64_t start = timer_ticks();
+    while (!pending_complete) {
+        gpu_poll_completions();
+        if (pending_complete) break;
+        if (timeout_ticks > 0 &&
+            (timer_ticks() - start) >= timeout_ticks) {
+            stats.timeouts++;
+            /* Attempt device reset on timeout. */
+            gpu_reset();
+            pending_fence = 0;
+            pending_complete = true;
+            return false;
+        }
+    }
+    return true;
+}
+
+const struct gpu_stats *gpu_get_stats(void) {
+    return &stats;
 }
 
 void gpu_shutdown(void) {
@@ -559,9 +695,12 @@ bool gpu_self_test(void) {
         bool ok = gpu_present_region(phys, size, 0, 0, 0, 0);
         kprintf("GPU selftest: present %s (%ux%u)\n", ok ? "OK" : "FAILED",
                 scanout_w, scanout_h);
-        if (!ok) {
-            return false;
-        }
+        if (!ok) return false;
+        /* Lifecycle test: destroy + recreate on the live device. */
+        gpu_resource_destroy();
+        ok = gpu_present_region(phys, size, 0, 0, 0, 0);
+        kprintf("GPU selftest: recreate %s\n", ok ? "OK" : "FAILED");
+        if (!ok) return false;
     } else {
         kprintf("GPU selftest: available, %ux%u scanout (no framebuffer)\n",
                 scanout_w, scanout_h);

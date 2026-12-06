@@ -29,6 +29,33 @@ uint32_t gpu_height(void);
 bool gpu_present_region(uint64_t fb_phys, uint64_t fb_bytes, uint32_t x,
                         uint32_t y, uint32_t w, uint32_t h);
 
+/* Resource lifecycle. */
+void gpu_resource_destroy(void);
+bool gpu_reset(void);
+
+/* Async completion. */
+uint64_t gpu_present_async(uint64_t fb_phys, uint64_t fb_bytes, uint32_t x,
+                           uint32_t y, uint32_t w, uint32_t h);
+bool gpu_wait_fence(uint64_t fence, uint32_t timeout_ticks);
+void gpu_poll_completions(void);
+
+/* Stats. */
+struct gpu_stats {
+    uint64_t presents;
+    uint64_t transfers;
+    uint64_t flushes;
+    uint64_t resets;
+    uint64_t timeouts;
+    uint64_t resource_creates;
+    uint64_t resource_destroys;
+    uint64_t last_transfer_ticks;
+    uint64_t last_flush_ticks;
+    uint64_t last_complete_ticks;
+    uint64_t last_transfer_ms;
+    uint64_t last_complete_ms;
+};
+const struct gpu_stats *gpu_get_stats(void);
+
 /* Tear down the GPU backend (best effort). */
 void gpu_shutdown(void);
 
