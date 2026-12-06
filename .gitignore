@@ -1,8 +1,12 @@
 # Build output
 build/
+dist/
 *.iso
 *.elf
 *.o
+
+# Generated test disk image (recreated by `make testdisk`)
+test_disk.img
 
 # Downloaded / built host tools (recreated by `make tools` and scripts/bootstrap-toolchain.sh)
 tools/
