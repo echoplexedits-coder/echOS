@@ -69,6 +69,13 @@ if [ "$DISK" != "none" ] && [ -f "$DISK" ]; then
         -device "ide-hd,drive=echosdisk"
 fi
 
+# Optional VirtIO-GPU device. ECHOS_GPU=1 attaches a virtio-gpu-pci so the
+# kernel exercises the accelerated backend; a plain boot has none and stays on
+# the software fallback.
+if [ -n "${ECHOS_GPU:-}" ]; then
+    set -- "$@" -device "virtio-gpu-pci"
+fi
+
 # Optional emulated NIC. The network tests set ECHOS_NET=1 so the kernel
 # really sees a device; a plain boot has none and must stay unaffected.
 if [ -n "${ECHOS_NET:-}" ]; then
