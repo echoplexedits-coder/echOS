@@ -615,6 +615,7 @@ struct echos_input_event {
     int32_t dy;
     uint32_t modifiers; /* PS/2 modifier bits, buttons for a mouse  */
     uint32_t pressed;   /* 1 for a press, 0 for a release          */
+    uint64_t tick;      /* PIT tick the kernel queued it on        */
     char character[8];  /* printable ASCII, or empty                */
 };
 

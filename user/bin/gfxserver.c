@@ -32,6 +32,7 @@
 
 #include <echos/gui.h>
 #include <echos/damage.h>
+#include <echos/latency.h>
 #include <echos/unistd.h>
 #include <echos/errno.h>
 #include <echos/runtime.h>
@@ -117,27 +118,37 @@ static struct echos_timespec last_render_time;
 static bool have_last_render_time;
 
 /*
- * Input-to-frame latency.
+ * Input latency.
  *
- * Every input event that changes the damage list is stamped with the PIT tick
- * it was received on, and the stamp is attributed to the end of the first
- * frame that paints it. The PIT runs at 100 Hz (ECHOS_TIMER_HZ), so one unit
- * is 10 ms -- and in QEMU's TCG the time source only advances when a timer
- * interrupt fires, so sub-tick values are not measurable here. The figures
- * below are therefore whole ticks, never a pretended nanosecond precision.
+ * Three stamps follow one event through the session:
+ *
+ *   arrival   the PS/2 driver stamped the event when the hardware delivered
+ *             it (echos_input_event.tick), which is the earliest moment the
+ *             guest knows about it;
+ *   receipt   the graphics server read the PIT as input_poll() handed the
+ *             event over, before the handler ran;
+ *   paint     the end of the first frame that painted the event's damage.
+ *
+ * queue wait       = receipt - arrival, recorded for every event, including
+ *                    one that paints nothing (it still waited in the queue);
+ * latency to paint = paint - receipt, recorded only for an event that
+ *                    changed the damage list, because nothing else has a
+ *                    first frame to be attributed to.
+ *
+ * The PIT runs at 100 Hz (ECHOS_TIMER_HZ), so one unit is 10 ms -- and in
+ * QEMU's TCG the time source only advances when a timer interrupt fires, so
+ * sub-tick values are not measurable here. The figures below are therefore
+ * whole ticks, never a pretended nanosecond precision. The histograms keep a
+ * bucket per tick from 0 to 99; only 100 or more collapses into one bucket,
+ * which still prints as a lower bound ("100+").
  */
 #define LATENCY_PENDING       64
-#define LATENCY_BUCKETS       16   /* 0..14 ticks; 15 means 15+ */
 #define LATENCY_REPORT_EVERY  32
 
 static uint64_t latency_pending[LATENCY_PENDING];
 static uint32_t latency_pending_count;
-static uint64_t latency_samples;
-static uint64_t latency_sum_ticks;
-static uint64_t latency_min_ticks;
-static uint64_t latency_max_ticks;
-static bool latency_have_min;
-static uint64_t latency_hist[LATENCY_BUCKETS];
+static struct latency_hist latency_to_paint;
+static struct latency_hist queue_wait;
 static uint64_t latency_unpainted;
 static uint64_t latency_coalesced;
 static uint64_t latency_reported;
@@ -592,9 +603,19 @@ static uint32_t merge_damages(struct gfx_rect *out) {
     return damage_merge(&damage, out);
 }
 
-static void note_input(uint64_t tick) {
+/* A tick difference that never underflows: a stamp can only be later than
+ * the one it is compared with, but a clock that has not advanced yet must be
+ * a zero wait rather than a huge one. */
+static uint64_t tick_gap(uint64_t from, uint64_t to) {
+    return to > from ? to - from : 0;
+}
+
+static void note_input(uint64_t arrival, uint64_t received) {
+    /* Queue wait is known at receipt and is recorded for every event, whether
+     * or not it ends up painting: the wait happened either way. */
+    latency_record(&queue_wait, tick_gap(arrival, received));
     if (latency_pending_count < LATENCY_PENDING) {
-        latency_pending[latency_pending_count++] = tick;
+        latency_pending[latency_pending_count++] = received;
     } else {
         /* A burst larger than the queue: the events still paint, but their
          * individual stamps are not stored. Counted, never silently dropped. */
@@ -602,54 +623,64 @@ static void note_input(uint64_t tick) {
     }
 }
 
-static uint64_t latency_percentile(uint32_t percent) {
-    if (latency_samples == 0) {
-        return 0;
-    }
-    uint64_t target = (latency_samples * percent + 99) / 100;
-    uint64_t seen = 0;
+/* Print one histogram as "bucket:count" pairs, eight to a serial line. Empty
+ * buckets are omitted: with a bucket per tick, the interesting information is
+ * where the mass is, and the exact maximum is printed separately anyway. */
+static void print_histogram(const char *label, const struct latency_hist *hist) {
+    bool started = false;
+    uint32_t per_line = 0;
     for (uint32_t index = 0; index < LATENCY_BUCKETS; index++) {
-        seen += latency_hist[index];
-        if (seen >= target) {
-            return index;
+        if (hist->buckets[index] == 0) {
+            continue;
         }
+        if (!started || per_line == 8) {
+            if (started) {
+                printf("\n");
+            }
+            printf("GfxServer  : %s", label);
+            per_line = 0;
+            started = true;
+        }
+        printf(" %u%s:%llu", index,
+               latency_bucket_is_overflow(index) ? "+" : "",
+               (unsigned long long)hist->buckets[index]);
+        per_line++;
     }
-    return LATENCY_BUCKETS - 1;
+    if (!started) {
+        printf("GfxServer  : %s (no samples)", label);
+    }
+    printf("\n");
+}
+
+static void report_histogram(const char *what, const struct latency_hist *hist) {
+    uint64_t tenths = latency_average_tenths(hist);
+    uint64_t p50 = latency_percentile(hist, 50);
+    uint64_t p95 = latency_percentile(hist, 95);
+    uint64_t p99 = latency_percentile(hist, 99);
+    printf("GfxServer  : %s: %llu events, min %llu, avg %llu.%llu, "
+           "p50 %llu%s, p95 %llu%s, p99 %llu%s, max %llu PIT ticks "
+           "(1 tick = 10 ms)\n",
+           what, (unsigned long long)hist->samples,
+           (unsigned long long)(hist->have_min ? hist->min : 0),
+           (unsigned long long)(tenths / 10), (unsigned long long)(tenths % 10),
+           (unsigned long long)p50,
+           latency_bucket_is_overflow(p50) ? "+" : "",
+           (unsigned long long)p95,
+           latency_bucket_is_overflow(p95) ? "+" : "",
+           (unsigned long long)p99,
+           latency_bucket_is_overflow(p99) ? "+" : "",
+           (unsigned long long)hist->max);
 }
 
 static void report_latency(void) {
-    uint64_t tenths =
-        latency_samples ? (latency_sum_ticks * 10) / latency_samples : 0;
-    uint64_t p50 = latency_percentile(50);
-    uint64_t p95 = latency_percentile(95);
-    printf("GfxServer  : input latency: %llu events, min %llu, avg %llu.%llu, "
-           "p50 %llu%s, p95 %llu%s, max %llu PIT ticks (1 tick = 10 ms)\n",
-           (unsigned long long)latency_samples,
-           (unsigned long long)(latency_have_min ? latency_min_ticks : 0),
-           (unsigned long long)(tenths / 10),
-           (unsigned long long)(tenths % 10),
-           (unsigned long long)p50,
-           p50 == LATENCY_BUCKETS - 1 ? "+" : "",
-           (unsigned long long)p95,
-           p95 == LATENCY_BUCKETS - 1 ? "+" : "",
-           (unsigned long long)latency_max_ticks);
-    printf("GfxServer  : latency ticks 0:%llu 1:%llu 2:%llu 3:%llu 4:%llu "
-           "5:%llu 6:%llu 7:%llu 8:%llu 9:%llu 10+:%llu | %llu input(s) "
-           "without a repaint, %llu coalesced | clock advances only on timer "
-           "interrupts, so sub-tick latency is not measurable\n",
-           (unsigned long long)latency_hist[0],
-           (unsigned long long)latency_hist[1],
-           (unsigned long long)latency_hist[2],
-           (unsigned long long)latency_hist[3],
-           (unsigned long long)latency_hist[4],
-           (unsigned long long)latency_hist[5],
-           (unsigned long long)latency_hist[6],
-           (unsigned long long)latency_hist[7],
-           (unsigned long long)latency_hist[8],
-           (unsigned long long)latency_hist[9],
-           (unsigned long long)(latency_hist[10] + latency_hist[11] +
-                                latency_hist[12] + latency_hist[13] +
-                                latency_hist[14] + latency_hist[15]),
+    report_histogram("input latency", &latency_to_paint);
+    print_histogram("latency ticks", &latency_to_paint);
+    report_histogram("input queue wait", &queue_wait);
+    print_histogram("queue wait ticks", &queue_wait);
+    printf("GfxServer  : latency note: %llu input(s) without a repaint, "
+           "%llu coalesced | queue wait starts at the driver's arrival stamp; "
+           "the clock advances only on timer interrupts, so sub-tick latency "
+           "is not measurable\n",
            (unsigned long long)latency_unpainted,
            (unsigned long long)latency_coalesced);
 }
@@ -660,23 +691,12 @@ static void attribute_frame_latency(uint64_t now) {
         return;
     }
     for (uint32_t index = 0; index < latency_pending_count; index++) {
-        uint64_t ticks = now - latency_pending[index];
-        uint32_t bucket = ticks >= LATENCY_BUCKETS ? LATENCY_BUCKETS - 1
-                                                   : (uint32_t)ticks;
-        latency_hist[bucket]++;
-        latency_samples++;
-        latency_sum_ticks += ticks;
-        if (ticks > latency_max_ticks) {
-            latency_max_ticks = ticks;
-        }
-        if (!latency_have_min || ticks < latency_min_ticks) {
-            latency_min_ticks = ticks;
-            latency_have_min = true;
-        }
+        latency_record(&latency_to_paint,
+                       tick_gap(latency_pending[index], now));
     }
     latency_pending_count = 0;
-    if (latency_samples - latency_reported >= LATENCY_REPORT_EVERY) {
-        latency_reported = latency_samples;
+    if (latency_to_paint.samples - latency_reported >= LATENCY_REPORT_EVERY) {
+        latency_reported = latency_to_paint.samples;
         report_latency();
     }
 }
@@ -1734,9 +1754,12 @@ int main(int argc, char **argv, char **envp) {
                 default:
                     break;
             }
+            /* Arrival is the driver's stamp, receipt is this instant: the
+             * difference is how long the event waited to be picked up. */
             if (damage.count != damage_before) {
-                note_input(received);
+                note_input(event.tick, received);
             } else {
+                latency_record(&queue_wait, tick_gap(event.tick, received));
                 latency_unpainted++;
             }
         }

@@ -63,7 +63,7 @@ LDFLAGS := -nostdlib -no-pie \
 export PATH := $(ECHOS_TOOLS)/usr/bin:$(ECHOS_TOOLS)/bin:$(PATH)
 export LD_LIBRARY_PATH := $(ECHOS_TOOLS)/usr/lib/x86_64-linux-gnu:$(ECHOS_TOOLS)/lib/x86_64-linux-gnu:$(LD_LIBRARY_PATH)
 
-.PHONY: all kernel user iso iso-bios iso-uefi run run-bios run-uefi test test-exceptions test-input test-shell testdisk test-storage test-persist test-signals test-jobs test-process-control test-desktop test-gfx test-gfx-stress test-damage measure-latency test-network tools toolchain clean help release
+.PHONY: all kernel user iso iso-bios iso-uefi run run-bios run-uefi test test-exceptions test-input test-shell testdisk test-storage test-persist test-signals test-jobs test-process-control test-desktop test-gfx test-gfx-stress test-damage measure-latency test-latency test-network tools toolchain clean help release
 
 all: iso
 
@@ -91,6 +91,7 @@ help:
 	@echo "  make test-gfx      boot the user-space graphics session and check it"
 	@echo "  make test-gfx-stress  run the native stress client in a real graphics session"
 	@echo "  make test-damage   host unit tests for the compositor's damage policy"
+	@echo "  make test-latency  host unit tests for the input-latency histograms"
 	@echo "  make measure-latency  report input-to-frame latency under the stress client"
 	@echo "  make clean       remove build output"
 
@@ -212,6 +213,15 @@ test-damage:
 		tests/unit/test_damage.c user/lib/damage.c user/lib/surface.c \
 		-o $(BUILD_DIR)/test-damage
 	@$(BUILD_DIR)/test-damage
+
+# The latency histograms are pure arithmetic as well, and the same file the
+# graphics server links is compiled here.
+test-latency:
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c17 -O2 -Wall -Wextra -Iuser/include -Iinclude \
+		tests/unit/test_latency.c user/lib/latency.c \
+		-o $(BUILD_DIR)/test-latency
+	@$(BUILD_DIR)/test-latency
 
 release: iso testdisk
 	@scripts/mk-release.sh

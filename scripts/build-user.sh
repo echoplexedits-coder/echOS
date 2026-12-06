@@ -113,6 +113,7 @@ runtime="user/runtime/crt0.S \
          user/runtime/string.c \
          user/lib/surface.c \
          user/lib/damage.c \
+         user/lib/latency.c \
          user/lib/wallpaper.c \
          user/lib/gui.c"
 

@@ -565,6 +565,7 @@ int64_t gfxipc_input_poll(struct echos_input_event *out) {
         out->code = key.scancode;
         out->modifiers = key.modifiers;
         out->pressed = key.pressed ? 1u : 0u;
+        out->tick = key.tick;
         out->character[0] = key.ascii;
         out->character[1] = '\0';
         return 1;
@@ -585,6 +586,10 @@ int64_t gfxipc_input_poll(struct echos_input_event *out) {
         out->dx = mouse.dx;
         out->dy = mouse.dy;
         out->modifiers = mouse.buttons;
+        /* The arrival stamp is the packet's, whichever event is derived from
+         * it below: a wheel turn, a button transition and a move all became
+         * observable at the same decoded packet. */
+        out->tick = mouse.tick;
         if (mouse.wheel != 0) {
             out->kind = ECHOS_INPUT_WHEEL;
             out->dy = mouse.wheel;

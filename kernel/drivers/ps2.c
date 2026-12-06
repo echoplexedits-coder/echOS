@@ -21,6 +21,7 @@
 #include <echos/console_input.h>
 #include <echos/io.h>
 #include <echos/pic.h>
+#include <echos/pit.h>
 #include <echos/types.h>
 #include <echos/kprintf.h>
 
@@ -380,6 +381,9 @@ void ps2_keyboard_byte(uint8_t byte) {
         .ascii = ascii,
         .pressed = pressed,
         .extended = extended,
+        /* Stamped as the byte stream is decoded, in the IRQ, so the wait a
+         * later consumer sees includes the time spent in the queue. */
+        .tick = timer_ticks(),
     };
     key_push(&event);
 
@@ -448,6 +452,7 @@ static void mouse_decode_packet(void) {
         .wheel = mouse_packet_size == 4 ? (int8_t)mouse_packet[3] : 0,
         .buttons = (uint8_t)(flags & 0x07),
         .overflow = (flags & 0xC0) != 0,
+        .tick = timer_ticks(),
     };
     mouse_push(&event);
 

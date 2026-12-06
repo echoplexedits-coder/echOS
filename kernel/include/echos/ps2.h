@@ -21,6 +21,10 @@ struct ps2_key_event {
     char ascii;        /* printable character, or 0 for non-printing keys */
     bool pressed;
     bool extended;     /* 0xE0-prefixed key */
+    /* PIT tick the key was decoded on: the earliest moment the guest knows
+     * about the event. Queue wait is measured from here, not from the
+     * graphics server's receipt. */
+    uint64_t tick;
 };
 
 struct ps2_mouse_event {
@@ -29,6 +33,7 @@ struct ps2_mouse_event {
     int8_t wheel;    /* wheel movement, 0 on a 3-byte mouse */
     uint8_t buttons; /* bit 0 left, bit 1 right, bit 2 middle */
     bool overflow;   /* the mouse reported a movement overflow */
+    uint64_t tick;   /* PIT tick the packet was decoded on */
 };
 
 /*

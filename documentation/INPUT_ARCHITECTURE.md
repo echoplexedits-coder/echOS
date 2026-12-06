@@ -15,17 +15,21 @@ application       gx_poll()/gx_wait(): keys, clicks, wheel, close, focus
 
 ```c
 struct echos_input_event {
-    uint32_t kind;     /* KEY, MOVE, BUTTON, WHEEL */
-    uint32_t code;     /* scancode, or changed button mask */
-    uint32_t character;
-    int32_t  x, y;     /* the pointer, absolute on the screen */
-    uint32_t mods;     /* shift/control/alt */
-    uint32_t pressed;  /* 1 press, 0 release */
+    uint32_t kind;      /* KEY, MOVE, BUTTON, WHEEL */
+    uint32_t code;      /* scancode, or changed button mask */
+    int32_t  dx, dy;    /* relative movement */
+    uint32_t modifiers; /* shift/control/alt, or the button mask */
+    uint32_t pressed;   /* 1 press, 0 release */
+    uint64_t tick;      /* PIT tick the driver queued it on */
+    char     character[8];
 };
 ```
 
 The kernel stamps every event from the hardware itself: a client cannot inject
-one, and the `pressed` field is the state it saw, not a guess. The button
+one, and the `pressed` field is the state it saw, not a guess. `tick` is the
+arrival stamp: the PS/2 driver reads the PIT as it decodes the byte or packet,
+so a consumer can measure how long the event waited in the queue as well as
+how long it took to paint. It is set by the kernel, never by the sender. The button
 mask is the **changed** buttons (bit 0 left, bit 1 right, bit 2 middle), so a
 release is not reported as a second press; the server and its clients rely on
 that, and the first run that got it wrong opened and closed the launcher with

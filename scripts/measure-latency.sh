@@ -5,8 +5,9 @@
 # native multi-window stress application runs in its normal mode, redrawing
 # four 320x200 windows every five timer ticks (~50 ms). Mouse input is then
 # injected through QEMU's PS/2 mouse and the graphics server reports, on
-# serial, how long it took from receiving each event to finishing the first
-# frame that painted it.
+# serial, two waits per event: from the driver's arrival stamp to the server's
+# receipt (queue wait), and from receipt to finishing the first frame that
+# painted the event (latency to paint).
 #
 # The time source is the 100 Hz PIT (1 tick = 10 ms), and in QEMU's TCG the
 # clock only advances when a timer interrupt fires. Values are therefore whole
@@ -16,7 +17,9 @@
 # The companion measurement for the plain desktop is the `test-gfx` session,
 # which also produces input-latency lines; both are read the same way:
 #   grep "input latency" build/serial-gfx.log
+#   grep "input queue wait" build/serial-gfx.log
 #   grep "input latency" build/serial-latency.log
+#   grep "input queue wait" build/serial-latency.log
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -158,7 +161,11 @@ PY
 echo
 echo "----- input latency under the animating stress client -----"
 grep "GfxServer  : input latency" "$LOG" | tail -5
-grep "GfxServer  : latency ticks" "$LOG" | tail -1
+echo "----- queue wait (driver arrival to graphics server receipt) -----"
+grep "GfxServer  : input queue wait" "$LOG" | tail -5
+echo "----- histograms, last report -----"
+grep -E "GfxServer  : (latency|queue wait) ticks" "$LOG" | tail -16
+grep "GfxServer  : latency note" "$LOG" | tail -1
 echo "----- serial log: $LOG -----"
 echo
 echo "Reminder: 1 tick = 10 ms (100 Hz PIT). In QEMU TCG the clock advances"
