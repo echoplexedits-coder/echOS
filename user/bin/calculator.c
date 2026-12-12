@@ -25,7 +25,8 @@
 #define KEY_GAP 10
 #define PAD 16
 
-static const struct gx_theme *theme = &gx_dark;
+static struct gx_theme palette;
+static const struct gx_theme *const theme = &palette;
 static struct gx_prefs prefs;
 static struct gx_window *window;
 
@@ -289,7 +290,7 @@ static void draw_key(struct gfx_surface *surface, int32_t index, bool hot) {
         ink = 0xFFFFFFu;
     } else if (operator_key) {
         fill = gfx_blend(theme->accent, theme->surface, hot ? 90 : 50);
-        ink = theme->text;
+        ink = prefs.light ? 0xFFFFFFu : theme->text;
     } else if (index < 3) {
         fill = hot ? theme->hot : gfx_blend(theme->surface, theme->border, 80);
         ink = theme->dim;
@@ -305,17 +306,15 @@ static void draw_key(struct gfx_surface *surface, int32_t index, bool hot) {
     if (index == 19) {
         label = "<";
     }
-    int32_t width = gfx_text_width(label, index == 19 ? 1 : 2) * 1;
     int32_t scale = (text_length(label) <= 2) ? 2 : 1;
-    width = gfx_text_width(label, (uint8_t)scale);
-    gfx_text(surface, r.x + (r.w - width) / 2,
+    int32_t width = gx_text_width(label, (uint8_t)scale);
+    gx_text(surface, r.x + (r.w - width) / 2,
              r.y + (r.h - 8 * scale) / 2, label, (uint8_t)scale, ink);
 }
 
 static void redraw(void) {
     struct gfx_surface *surface = &window->surface;
     int32_t width = window->width;
-    int32_t height = window->height;
     gfx_fill(surface, theme->window);
 
     /* The display: the current value, right aligned like a calculator. */
@@ -324,28 +323,27 @@ static void redraw(void) {
     gfx_fill_rect(surface, (struct gfx_rect){0, DISPLAY_H - 1, width, 1},
                   theme->border);
     const char *text = display_text();
-    int32_t scale = text_length(text) > 12 ? 1 : 2;
-    int32_t text_width = gfx_text_width(text, (uint8_t)scale);
-    gfx_text(surface, width - PAD - text_width, 30, text, (uint8_t)scale,
+    int32_t scale = gx_text_width(text, 2) > width - 2 * PAD ? 1 : 2;
+    int32_t text_width = gx_text_width(text, (uint8_t)scale);
+    gx_text(surface, width - PAD - text_width, 44, text, (uint8_t)scale,
              error ? theme->bad : theme->text);
     if (!error) {
-        gfx_text(surface, PAD, 16, operation == '+' ? "addition"
+        gx_text(surface, PAD, 16, operation == '+' ? "addition"
                             : operation == '-' ? "subtraction"
                             : operation == '*' ? "multiplication"
                             : operation == '/' ? "division"
                                                : "standard",
                  1, theme->dim);
-        gfx_text(surface, width - PAD - 9 * 8, 16, "EchOS", 1, theme->dim);
+        gx_text(surface, width - PAD - gx_text_width("EchOS", 1), 16, "EchOS", 1, theme->dim);
     }
     char hint[32];
     copy_text(hint, sizeof(hint), entering ? "entering" : "ready");
-    gfx_text(surface, PAD, 80, hint, 1, theme->dim);
+    gx_text(surface, PAD, 80, hint, 1, theme->dim);
 
     for (int32_t index = 0; index < 20; index++) {
         draw_key(surface, index, hot_key == index);
     }
     gx_present(window);
-    (void)height;
 }
 
 /* ---- input -------------------------------------------------------------- */
@@ -474,9 +472,7 @@ int main(int argc, char **argv, char **envp) {
         return 1;
     }
     (void)gx_prefs_load(&prefs);
-    if (prefs.light) {
-        theme = &gx_light;
-    }
+    palette = gx_theme_for(&prefs);
     window = gx_open("Calculator", CALC_W, CALC_H);
     if (window == NULL) {
         printf("Calc       : could not create its window (%d)\n", errno);

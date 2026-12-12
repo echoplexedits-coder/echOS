@@ -51,6 +51,7 @@ void gfx_gradient_horizontal(struct gfx_surface *surface, struct gfx_rect r,
                              uint32_t left, uint32_t right);
 void gfx_outline(struct gfx_surface *surface, struct gfx_rect r,
                  int32_t thickness, uint32_t rgb);
+int32_t gfx_corner_inset(int32_t radius, int32_t row);
 void gfx_round_rect(struct gfx_surface *surface, struct gfx_rect r,
                     int32_t radius, uint32_t rgb);
 

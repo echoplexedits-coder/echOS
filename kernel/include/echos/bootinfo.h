@@ -35,4 +35,6 @@ struct bootinfo_stats {
  */
 struct bootinfo_stats bootinfo_reserve(uint64_t hhdm_offset);
 
+bool bootinfo_register_live_disk(void);
+
 #endif /* ECHOS_BOOTINFO_H */

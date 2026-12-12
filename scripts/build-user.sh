@@ -102,15 +102,17 @@ sources="user/bin/hello.c \
          user/bin/editor.c \
          user/bin/terminal.c"
 
-# The runtime and the GUI library are linked into every program: the
-# graphics server and the applications share one surface rasteriser and one
-# window protocol client (Milestone 20).
+# Link the toolkit and its font atlas only into the graphics programs.
+# Console utilities do not need a copy of the shared desktop resources.
 runtime="user/runtime/crt0.S \
          user/runtime/syscall.S \
          user/runtime/start.c \
          user/runtime/unistd.c \
          user/runtime/io.c \
-         user/runtime/string.c \
+         user/runtime/string.c"
+gui="user/lib/ui-font.S \
+         user/lib/icons.c \
+         user/lib/type.c \
          user/lib/surface.c \
          user/lib/damage.c \
          user/lib/latency.c \
@@ -118,13 +120,17 @@ runtime="user/runtime/crt0.S \
          user/lib/gui.c"
 
 objects=""
-for source in $runtime; do
+gui_objects=""
+for source in $runtime $gui; do
     object="$OUT/obj/$(basename "$source" | sed 's/\.[cS]$/.o/')"
     case "$source" in
         *.S) "$CC" $CFLAGS -c "$source" -o "$object" ;;
         *)   "$CC" $CFLAGS -c "$source" -o "$object" ;;
     esac
-    objects="$objects $object"
+    case "$source" in
+        user/lib/*) gui_objects="$gui_objects $object" ;;
+        *) objects="$objects $object" ;;
+    esac
 done
 
 for source in $sources; do
@@ -134,8 +140,13 @@ for source in $sources; do
         user/bin/fputest.c) "$CC" $CFLAGS_FP -c "$source" -o "$object" ;;
         *)                  "$CC" $CFLAGS -c "$source" -o "$object" ;;
     esac
+    case "$name" in
+        GFXSERVER|DESKTOP|MONITOR|STRESSTEST|FILES|SETTINGS|CALCULATOR|EDITOR|TERMINAL)
+            extra="$gui_objects" ;;
+        *) extra="" ;;
+    esac
     # shellcheck disable=SC2086
-    "$LD" $LDFLAGS -o "$BIN/$name.ELF" "$object" $objects
+    "$LD" $LDFLAGS -o "$BIN/$name.ELF" "$object" $objects $extra
     printf 'built %s (%s bytes)\n' "$BIN/$name.ELF" "$(wc -c < "$BIN/$name.ELF")"
 done
 

@@ -27,14 +27,15 @@
 #define TERM_H     500
 #define HEAD        46
 #define FOOTER      28
-#define LINE_H      13
-#define MAX_LINES   30
+#define LINE_H      16
+#define MAX_LINES   24
 #define LINE_MAX    96
 #define INPUT_MAX   72
 #define PATH_MAX_LEN 160
 #define COPY_CHUNK  512
 
-static const struct gx_theme *theme = &gx_dark;
+static struct gx_theme palette;
+static const struct gx_theme *const theme = &palette;
 static struct gx_prefs prefs;
 static struct gx_window *window;
 
@@ -87,12 +88,6 @@ static void append_number(char *out, uint32_t capacity, uint64_t value) {
         out[used++] = digits[--at];
     }
     out[used] = '\0';
-}
-
-static void text_bold(struct gfx_surface *surface, int32_t x, int32_t y,
-                      const char *value, uint32_t rgb) {
-    gfx_text(surface, x, y, value, 1, rgb);
-    gfx_text(surface, x + 1, y, value, 1, rgb);
 }
 
 static void screen_line(const char *value) {
@@ -500,7 +495,7 @@ static void command_uname(void) {
 }
 
 static void command_help(void) {
-    screen_line("EchOS terminal — built-in commands");
+    screen_line("EchOS terminal commands");
     screen_line("  ls [path]      list a directory through the VFS");
     screen_line("  cd [path]      change directory      pwd   print it");
     screen_line("  cat <file>     read a text file      echo <text>");
@@ -611,17 +606,18 @@ static void redraw(void) {
     struct gfx_surface *surface = &window->surface;
     int32_t width = window->width;
     int32_t height = window->height;
-    gfx_fill(surface, 0x0A0F18u);
+    gfx_fill(surface, theme->back);
 
     gfx_fill_rect(surface, (struct gfx_rect){0, 0, width, HEAD},
                   theme->header);
     gfx_fill_rect(surface, (struct gfx_rect){0, HEAD - 1, width, 1},
                   theme->border);
     gx_icon(surface, 18, 12, 22, GX_ICON_TERMINAL, theme->accent_bright);
-    text_bold(surface, 48, 9, "Terminal", theme->text);
-    gfx_text(surface, 48, 27, cwd, 1, theme->dim);
-    gfx_text(surface, width - 96, 19, "echOS", 1, theme->dim);
+    gx_bold(surface, 48, 9, "Terminal", theme->text);
+    gx_text_fit(surface, 48, 27, width - 160, cwd, 1, theme->dim);
+    gx_text(surface, width - 96, 19, "EchOS", 1, theme->dim);
 
+    gfx_set_clip(surface, (struct gfx_rect){16, HEAD, width - 32, height - HEAD - FOOTER});
     int32_t y = HEAD + 10;
     for (int32_t index = 0; index < line_count; index++) {
         uint32_t colour = theme->text;
@@ -633,10 +629,11 @@ static void redraw(void) {
                    lines[index][2] == 't') {
             colour = theme->warn;
         }
-        gx_text_fit(surface, 16, y, width - 32, lines[index], 1, colour);
+        gx_mono(surface, 16, y, lines[index], colour);
         y += LINE_H;
     }
 
+    gfx_clear_clip(surface);
     int32_t prompt_y = height - FOOTER - 30;
     gfx_fill_rect(surface,
                   (struct gfx_rect){0, prompt_y - 6, width, 1},
@@ -646,10 +643,13 @@ static void redraw(void) {
     append(prompt, sizeof(prompt), "echos:");
     append(prompt, sizeof(prompt), cwd);
     append(prompt, sizeof(prompt), "$");
-    gfx_text(surface, 16, prompt_y + 8, prompt, 1, theme->accent_bright);
-    int32_t prompt_width = gfx_text_width(prompt, 1) + 10;
-    gfx_text(surface, 16 + prompt_width, prompt_y + 8, input, 1,
-             theme->text);
+    /* Retain the end of deep paths, leaving room for the caret. */
+    int32_t cells = (width - 32 - 12) / 8 - input_length;
+    int32_t skip = text_length(prompt) - cells;
+    const char *visible_prompt = prompt + (skip > 0 ? skip : 0);
+    gx_mono(surface, 16, prompt_y + 8, visible_prompt, theme->accent_bright);
+    int32_t prompt_width = gfx_text_width(visible_prompt, 1) + 10;
+    gx_mono(surface, 16 + prompt_width, prompt_y + 8, input, theme->text);
     gfx_fill_rect(surface,
                   (struct gfx_rect){16 + prompt_width +
                                         input_length * 8 + 1,
@@ -661,9 +661,9 @@ static void redraw(void) {
                   theme->header);
     gfx_fill_rect(surface, (struct gfx_rect){0, height - FOOTER, width, 1},
                   theme->border);
-    gfx_text(surface, 16, height - 19, status, 1, theme->dim);
-    gfx_text(surface, width - 230, height - 19,
-             "help lists the real command set", 1, theme->dim);
+    gx_text_fit(surface, 16, height - 19, width - 240, status, 1, theme->dim);
+    const char *hint = "Type help for commands";
+    gx_text(surface, width - gx_text_width(hint, 1) - 16, height - 19, hint, 1, theme->dim);
 
     gx_present(window);
 }
@@ -709,17 +709,15 @@ int main(int argc, char **argv, char **envp) {
         return 1;
     }
     (void)gx_prefs_load(&prefs);
-    if (prefs.light) {
-        theme = &gx_light;
-    }
+    palette = gx_theme_for(&prefs);
     window = gx_open("Terminal", TERM_W, TERM_H);
     if (window == NULL) {
         printf("Terminal   : could not create its window (%d)\n", errno);
         return 1;
     }
     copy_text(status, sizeof(status), "built-in command interpreter");
-    screen_line("EchOS Terminal — ring 3, built-in VFS commands");
-    screen_line("type help for the command list");
+    screen_line("EchOS Terminal");
+    screen_line("Type help for the command list.");
     printf("Terminal   : window %ux%u, built-in VFS interpreter\n", TERM_W,
            TERM_H);
     redraw();

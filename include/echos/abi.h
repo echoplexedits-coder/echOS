@@ -653,6 +653,11 @@ struct echos_msg {
 #define ECHOS_GFX_ACTIVE    14 /* server -> desktop: the focused app changed  */
 #define ECHOS_GFX_ACTION    15 /* desktop -> server: minimise/zoom/close app  */
 
+/* PRESENT flags. Clients without a theme request keep a dark frame. */
+#define ECHOS_GFX_PRESENT_LIGHT 1u
+/* Bits 8..15 carry the corner radius of an undecorated shell panel. */
+#define ECHOS_GFX_PRESENT_RADIUS_SHIFT 8u
+
 /* Event kinds in an ECHOS_GFX_EVENT message (field `flags`). */
 #define ECHOS_GFX_EV_KEY     1
 #define ECHOS_GFX_EV_MOVE    2

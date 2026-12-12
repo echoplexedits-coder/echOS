@@ -29,7 +29,8 @@
 #define MAX_TEXT 8192
 #define PATH_MAX_LEN 160
 
-static const struct gx_theme *theme = &gx_dark;
+static struct gx_theme palette;
+static const struct gx_theme *const theme = &palette;
 static struct gx_prefs prefs;
 static struct gx_window *window;
 
@@ -84,12 +85,6 @@ static void append_number(char *out, uint32_t capacity, uint64_t value) {
         out[used++] = digits[--at];
     }
     out[used] = '\0';
-}
-
-static void text_bold(struct gfx_surface *surface, int32_t x, int32_t y,
-                      const char *value, uint32_t rgb) {
-    gfx_text(surface, x, y, value, 1, rgb);
-    gfx_text(surface, x + 1, y, value, 1, rgb);
 }
 
 static void set_status(const char *message, bool bad) {
@@ -293,12 +288,12 @@ static void redraw(void) {
     gfx_fill_rect(surface, (struct gfx_rect){0, HEAD - 1, width, 1},
                   theme->border);
     gx_icon(surface, 18, 16, 22, GX_ICON_EDITOR, theme->accent_bright);
-    text_bold(surface, 48, 13, "Text Editor", theme->text);
+    gx_bold(surface, 48, 13, "Text Editor", theme->text);
     gx_text_fit(surface, 48, 31, width - 260, path, 1, theme->dim);
 
     struct gfx_rect save = {width - 116, 14, 96, 30};
     gx_button(surface, save, "Save", false, false, theme);
-    gfx_text(surface, width - 210, 24, dirty ? "unsaved" : "saved", 1,
+    gx_text(surface, width - 198, 24, dirty ? "unsaved" : "saved", 1,
              dirty ? theme->warn : theme->good);
 
     /* The gutter and the visible lines. */
@@ -321,6 +316,9 @@ static void redraw(void) {
                                     height - HEAD - FOOTER},
                   theme->border);
 
+    /* Keep a long line's caret visible while preserving cell alignment. */
+    int32_t columns = (width - GUTTER - 24) / 8;
+    int32_t left = column >= columns ? column - columns + 1 : 0;
     int32_t start = line_start(scroll_line);
     int32_t at = start;
     int32_t row = 0;
@@ -338,21 +336,20 @@ static void redraw(void) {
         number[0] = '\0';
         append_number(number, sizeof(number), (uint64_t)(scroll_line + row + 1));
         int32_t number_width = gfx_text_width(number, 1);
-        gfx_text(surface, GUTTER - number_width - 10, y, number, 1,
-                 theme->dim);
+        gx_mono(surface, GUTTER - number_width - 10, y, number, theme->dim);
 
         char line_text[128];
         int32_t count = 0;
-        for (int32_t index = row_start; index < row_end && count < 120;
+        for (int32_t index = row_start + left; index < row_end && count < columns && count < 127;
              index++) {
             char ch = text[index];
             line_text[count++] = (ch >= 32 && ch < 127) ? ch : ' ';
         }
         line_text[count] = '\0';
-        gfx_text(surface, GUTTER + 10, y, line_text, 1, theme->text);
+        gx_mono(surface, GUTTER + 10, y, line_text, theme->text);
 
         if (cursor >= row_start && cursor <= row_end) {
-            caret_x = GUTTER + 10 + (cursor - row_start) * 8;
+            caret_x = GUTTER + 10 + (cursor - row_start - left) * 8;
             caret_y = y;
         }
         if (row_end < length) {
@@ -385,7 +382,7 @@ static void redraw(void) {
     append(position, sizeof(position), "   ");
     append_number(position, sizeof(position), (uint64_t)length);
     append(position, sizeof(position), " bytes");
-    gfx_text(surface, width - gfx_text_width(position, 1) - 16, height - 19,
+    gx_text(surface, width - gx_text_width(position, 1) - 16, height - 19,
              position, 1, theme->dim);
 
     gx_present(window);
@@ -474,9 +471,7 @@ int main(int argc, char **argv, char **envp) {
         return 1;
     }
     (void)gx_prefs_load(&prefs);
-    if (prefs.light) {
-        theme = &gx_light;
-    }
+    palette = gx_theme_for(&prefs);
     if (argc > 1 && argv[1][0] != '\0') {
         copy_text(path, sizeof(path), argv[1]);
     }

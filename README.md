@@ -32,8 +32,8 @@ it at runtime.
 | 15 / 16 | Writable storage (AHCI write path, FAT32 mutation, shell `>`/`>>`) and storage reliability (atomic append, failure-safe truncation, mount validation, LBA28/48) | implemented; the storage suites were not re-run in the session that added Milestone 19 |
 | 18 | Signals, TTY, process groups, sessions and shell job control | implemented; its suites were not re-run in the session that added Milestone 19 |
 | 19 | Graphics engine, window manager and desktop shell: surfaces, rasterisers, alpha blending, bitmap text, a software compositor (z-order, focus, decorations, damage, partial present), a panel with launcher and live counters, three applications and a save-under cursor | implemented and **tested in QEMU (BIOS)**: 72 pixel-exact boot checks on both firmwares, plus `make test-desktop`, which injects real mouse/keyboard input and compares real 1280x800 screendumps |
-| 20 | User-space graphics architecture and the EchOS design system (redesigned 2026, "Aurora Glass"): a 30 px menu bar with dropdown menus and a Control Centre entry, a floating glass dock with hover, tooltips and running indicators, a launcher, six applications (Files, Settings, System Monitor, Terminal, Calculator, Text Editor) on one component library, translucent panels and a three-band window stack; the graphics server, the desktop shell and six GUI applications run in ring 3, the kernel keeps only shared-memory objects, bounded message queues and one screen mapping | implemented; **tested in QEMU (BIOS)** with `make test-gfx`: 33 of 33 checks pass (boot geometry, menu bar dropdown, launcher, Files and Settings launches, dock glass, Control Centre glass and content, zoom/restore/minimise, shell survival). The UEFI graphics session and the memory-leak sweep were not run for this redesign |
-| 21 | Project AURORA rendering performance: multi-rectangle damage tracking (disjoint regions painted independently instead of their bounding box), row-based text/blit/alpha primitives with single clip computation, graphics diagnostics (worst-frame pixels, region count) | implemented in ring 3 only; **tested in QEMU (BIOS)** with `make test-gfx`: 33 of 33 checks pass and `make test-desktop`: PASS. No visual regression. Benchmark report in documentation/performance/ |
+| 20 | [User-space desktop](#the-user-space-desktop) with a floating Dock, searchable launcher, menu bar, Control Centre and six native apps. The compositor and clients run in ring 3 using shared surfaces and message queues. | Tested in QEMU on BIOS and UEFI. All 62 [graphics checks](documentation/GRAPHICS_TESTING.md) passed on each firmware path. |
+| 21 | Project AURORA rendering performance: multi-rectangle damage tracking (disjoint regions painted independently instead of their bounding box), row-based text/blit/alpha primitives with single clip computation, graphics diagnostics (worst-frame pixels, region count) | implemented in ring 3 only; **tested in QEMU (BIOS)** with `make test-gfx`: the original 33 checks passed alongside `make test-desktop`. No visual regression. Benchmark report in documentation/performance/ |
 
 | 10 | multiprocessor scheduling and USB are still not started |
 
@@ -176,7 +176,7 @@ window resizing handles or snapping, a ring 3 window protocol (a user program
 cannot open a window yet), GPU acceleration or vsync, and any physical
 hardware validation. Each of those is a named future milestone, not a hidden
 stub, and the full list with its evidence is in
-[documentation/KNOWN_LIMITATIONS.md](documentation/KNOWN_LIMITATIONS.md) and
+[KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md) and
 [documentation/STATUS.md](documentation/STATUS.md).
 
 ---
@@ -206,45 +206,43 @@ window z-order, launcher, cursor). The design, the contracts and every
 limitation are in
 [documentation/GRAPHICS_DESKTOP.md](documentation/GRAPHICS_DESKTOP.md).
 
-### The ring 3 shell in the dark design
+### The user-space desktop
 
-Milestone 20 moved the whole desktop into ring 3 and gave it a design system
-of its own: a deterministic vector wallpaper, a floating dock, rounded panels
-whose corners blend into the wallpaper, a launcher with a live search filter,
-notification cards, and one shared component library. Every picture below is
-a real QEMU screendump taken by `make test-gfx`, which also asserts the
-pixels the test describes.
+Choose **EchOS v0.1 (graphics session)** in Limine to run the ring 3
+desktop. See the [desktop guide](DESKTOP_USER_GUIDE.md) for setup, file
+operations and keyboard shortcuts. The following screenshots come from
+QEMU running `make test-gfx`.
 
-![The boot frame: wallpaper, emblem, wordmark, floating dock](documentation/screenshots/gfx-boot.png)
+![Pacific wallpaper and floating Dock](documentation/screenshots/gfx-boot.png)
 
-![The launcher with the search field and the application rows](documentation/screenshots/gfx-launcher.png)
+Press **Ctrl+Space** to search the six installed apps. Click a running
+app in the Dock to bring its window back. **Alt+M** minimises the active
+window and **Alt+W** requests that it close.
 
-![The Files window with its sidebar and a real VFS listing](documentation/screenshots/gfx-files.png)
+![Launcher with app descriptions](documentation/screenshots/gfx-launcher.png)
 
-The 2026 redesign adds the menu bar, the floating dock with tooltips and
-running indicators, the Control Centre entry, a six-page Settings window and
-the Terminal, Calculator and Editor applications. These frames come from the
-`make test-gfx` session:
+Files offers list and grid views, sortable names and sizes, and a details
+pane. **Alt+Left** and **Alt+Right** retrace your folder history.
+Press **Space** for Quick Look and use the arrows to preview adjacent files.
 
-![The menu bar and the File dropdown](documentation/screenshots/gfx-menu.png)
+![Files with the root directory and details](documentation/screenshots/gfx-files.png)
 
-![The floating dock and the launcher panel](documentation/screenshots/gfx-launcher.png)
+![Files previewing a filtered text file](documentation/screenshots/gfx-preview.png)
 
-![Files with the redesigned sidebar, toolbar and list](documentation/screenshots/gfx-files.png)
+![Quick Look in Files](documentation/screenshots/gfx-quicklook.png)
 
-![A minimised Files window and the running indicator in the dock](documentation/screenshots/gfx-minimised.png)
+Light mode is the default. Use Settings or Control Centre to change the
+appearance and accent for new windows.
 
-Terminal, Calculator and Text Editor, each opened from its dock tile in the
-`make test-gfx` graphics session, with the launch confirmed in the serial log:
+![Settings in light mode](documentation/screenshots/gfx-settings-light.png)
 
-![The Terminal with its banner and prompt](documentation/screenshots/gfx-terminal.png)
+![Settings in dark mode](documentation/screenshots/gfx-settings.png)
+
+![The Terminal listing files on the test disk](documentation/screenshots/gfx-terminal.png)
 
 ![The Calculator with its keypad](documentation/screenshots/gfx-calculator.png)
 
 ![The Text Editor with /HELLO.TXT open](documentation/screenshots/gfx-editor.png)
-
-The frames below this point are from the earlier, pre-redesign shell.
-
 
 ![The System Monitor with stat cards, a sparkline and the process table](documentation/screenshots/gfx-app.png)
 
@@ -256,7 +254,7 @@ are documented in
 
 ## Native applications
 
-Forty-nine programs are compiled from ordinary freestanding C in `user/` and loaded
+Native programs are compiled from ordinary freestanding C in `user/` and loaded
 from `/BIN` at boot. They are real ELF64 executables - `readelf -h` on them
 says `Type: EXEC`, `Machine: Advanced Micro Devices X86-64`, no `INTERP`
 segment - and the kernel neither contains nor prints their text.
@@ -352,6 +350,7 @@ make test-exceptions  # only the deliberate page-fault self-test
 make test-input    # only the injected PS/2 keyboard and mouse trace
 make test-shell    # only the interactive user-space shell session
 make test-desktop  # boot the desktop, inject mouse/keyboard, check screendumps
+make test-surface  # check rounded rectangles and wallpaper sampling on the host
 make test-gfx      # boot the user-space graphics session, inject mouse/keyboard, check screendumps
 make clean
 ```
@@ -635,10 +634,12 @@ by `process_release`, and the boot continued. The program's next line would have
 said `SURVIVED THE FAULT`, so a kernel that resumed it fails the boot test.
 
 The isolation pair follows: two copies of SPINNER.ELF report the same virtual
-page at `0x400184` and the same stack address translating to *different* frames,
+entry point and the same stack address translating to *different* frames,
 which the kernel checks pairwise before starting them and panics if it is not
 true. They then spin long enough to be preempted twice in ring 3 (23 and 32
-ticks) and exit 0.
+ticks) and exit 0. The boot test gets the expected entry point from the
+built ELF with `readelf` and the expected `/BIN` count from the FAT image
+with `mdir`.
 
 The five `Reject` lines are the loader refusing a missing path, a directory, a
 text file, a truncated header and a segment that points past the end of its
@@ -740,3 +741,5 @@ are created when the subsystem is actually implemented, not before.
 MIT — see [LICENSE](LICENSE). The vendored `include/limine.h` and the Limine
 bootloader binaries keep their own licenses (BSD-2-Clause); the bitmap font in
 `kernel/gfx/font8x8_basic.h` is public domain (Daniel Hepper).
+The desktop font atlas is derived from Liberation Sans and Liberation Mono
+under the [SIL Open Font License 1.1](user/assets/OFL.txt).

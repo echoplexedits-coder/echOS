@@ -22,6 +22,7 @@ cd "$(dirname "$0")/.."
 . scripts/toolenv.sh
 
 IMAGE="build/testdisk.img"
+if [ "${1:-}" = live ]; then IMAGE="build/live.img"; fi
 CONTENT="build/testdisk-hello.txt"
 BIN="build/user/bin"
 PROGRAMS="HELLO ARGVTEST FILETEST FAULTTEST PROCESS SPINNER FORKTEST \

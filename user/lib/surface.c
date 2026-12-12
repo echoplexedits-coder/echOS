@@ -191,67 +191,45 @@ int32_t gfx_isqrt(uint64_t value) {
     return (int32_t)result;
 }
 
-void gfx_round_rect(struct gfx_surface *surface, struct gfx_rect r,
-                    int32_t radius, uint32_t rgb) {
-    if (radius <= 0 || r.w < 2 * radius || r.h < 2 * radius) {
-        gfx_fill_rect(surface, r, rgb);
-        return;
+/* Mirror the two caps, and never blend a pixel twice where they meet
+ * the body. Use the same scanline geometry for borders and gradients. */
+int32_t gfx_corner_inset(int32_t radius, int32_t row) {
+    if (row >= radius || row < 0) {
+        return 0;
     }
-    gfx_fill_rect(surface,
-                   (struct gfx_rect){r.x, r.y + radius, r.w,
-                                     r.h - 2 * radius},
-                   rgb);
-    gfx_fill_rect(surface,
-                   (struct gfx_rect){r.x + radius, r.y, r.w - 2 * radius,
-                                     radius},
-                   rgb);
-    gfx_fill_rect(surface,
-                   (struct gfx_rect){r.x + radius, r.y + r.h - radius,
-                                     r.w - 2 * radius, radius},
-                   rgb);
-    for (int32_t dy = -radius + 1; dy <= radius - 1; dy++) {
-        int64_t d2 = (int64_t)radius * radius - (int64_t)dy * dy;
-        if (d2 < 0) {
-            continue;
-        }
-        int32_t inset = radius - gfx_isqrt((uint64_t)d2);
-        gfx_fill_rect(surface,
-                       (struct gfx_rect){r.x + inset, r.y + radius + dy,
-                                         r.w - 2 * inset, 1},
-                       rgb);
+    int64_t dy = radius - row;
+    return radius - gfx_isqrt((uint64_t)((int64_t)radius * radius - dy * dy));
+}
+
+static void fill_span(struct gfx_surface *surface, struct gfx_rect r,
+                      uint32_t rgb, uint8_t alpha) {
+    if (alpha == 255) {
+        gfx_fill_rect(surface, r, rgb);
+    } else {
+        gfx_fill_rect_alpha(surface, r, rgb, alpha);
     }
 }
 
 void gfx_round_rect_alpha(struct gfx_surface *surface, struct gfx_rect r,
                           int32_t radius, uint32_t rgb, uint8_t alpha) {
-    if (radius <= 0 || r.w < 2 * radius || r.h < 2 * radius) {
-        gfx_fill_rect_alpha(surface, r, rgb, alpha);
+    if (radius <= 0 || radius > r.w / 2 || radius > r.h / 2) {
+        fill_span(surface, r, rgb, alpha);
         return;
     }
-    gfx_fill_rect_alpha(surface,
-                        (struct gfx_rect){r.x, r.y + radius, r.w,
-                                          r.h - 2 * radius},
-                        rgb, alpha);
-    gfx_fill_rect_alpha(surface,
-                        (struct gfx_rect){r.x + radius, r.y,
-                                          r.w - 2 * radius, radius},
-                        rgb, alpha);
-    gfx_fill_rect_alpha(surface,
-                        (struct gfx_rect){r.x + radius, r.y + r.h - radius,
-                                          r.w - 2 * radius, radius},
-                        rgb, alpha);
-    for (int32_t dy = -radius + 1; dy <= radius - 1; dy++) {
-        int64_t d2 = (int64_t)radius * radius - (int64_t)dy * dy;
-        if (d2 < 0) {
-            continue;
-        }
-        int32_t inset = radius - gfx_isqrt((uint64_t)d2);
-        gfx_fill_rect_alpha(surface,
-                            (struct gfx_rect){r.x + inset,
-                                              r.y + radius + dy,
-                                              r.w - 2 * inset, 1},
-                            rgb, alpha);
+    fill_span(surface, (struct gfx_rect){r.x, r.y + radius, r.w,
+                                        r.h - 2 * radius}, rgb, alpha);
+    for (int32_t row = 0; row < radius; row++) {
+        int32_t inset = gfx_corner_inset(radius, row);
+        struct gfx_rect span = {r.x + inset, r.y + row, r.w - 2 * inset, 1};
+        fill_span(surface, span, rgb, alpha);
+        span.y = r.y + r.h - 1 - row;
+        fill_span(surface, span, rgb, alpha);
     }
+}
+
+void gfx_round_rect(struct gfx_surface *surface, struct gfx_rect r,
+                    int32_t radius, uint32_t rgb) {
+    gfx_round_rect_alpha(surface, r, radius, rgb, 255);
 }
 
 void gfx_ring(struct gfx_surface *surface, int32_t cx, int32_t cy,

@@ -44,6 +44,14 @@ fi
 # Every boot test runs with the FAT32 test disk attached.
 scripts/mk-testdisk.sh >/dev/null
 
+# Check against the actual ELF and FAT image, independent of the guest.
+# Linker layout and the number of packaged apps vary between builds.
+entry=$(LC_ALL=C readelf -h build/user/bin/SPINNER.ELF | awk '/Entry point address:/ {print $NF}')
+test -n "$entry" || { echo "Missing SPINNER.ELF entry point" >&2; exit 1; }
+spinner=$(printf '0x%016x' "$entry")
+listing=$(mdir -b -i build/testdisk.img ::BIN/)
+bin_count=$(printf '%s\n' "$listing" | wc -l)
+
 mkdir -p build
 rm -f "$LOG"
 
@@ -58,17 +66,25 @@ if [ ! -s "$LOG" ]; then
 fi
 
 fail=0
-while IFS= read -r line || [ -n "$line" ]; do
-    case "$line" in
-        ''|'#'*) continue ;;
-    esac
+check_line() {
+    line=$1
     if grep -Fq -- "$line" "$LOG"; then
         printf '  ok    %s\n' "$line"
     else
         printf '  FAIL  missing: %s\n' "$line"
         fail=1
     fi
+}
+
+while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+        ''|'#'*) continue ;;
+    esac
+    check_line "$line"
 done < "$EXPECTED"
+
+check_line "Isolation   : 2 spaces, $spinner -> frames"
+check_line "DIRTEST: /BIN has $bin_count entries"
 
 if grep -Fq "KERNEL PANIC" "$LOG"; then
     echo "  FAIL  kernel panic reported on serial"

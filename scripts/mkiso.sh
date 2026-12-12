@@ -19,6 +19,10 @@ BUILD_DIR="build"
 ISO="$BUILD_DIR/echos.iso"
 ISO_ROOT="$BUILD_DIR/iso_root"
 KERNEL="$BUILD_DIR/echos.elf"
+if [ "${1:-}" = live ]; then
+    ISO="$BUILD_DIR/echOS-Live.iso"
+    ISO_ROOT="$BUILD_DIR/live_root"
+fi
 
 for file in "$KERNEL" boot/limine/limine-bios.sys boot/limine/limine-bios-cd.bin \
             boot/limine/limine-uefi-cd.bin boot/limine/BOOTX64.EFI tools/limine; do
@@ -36,7 +40,20 @@ fi
 rm -rf "$ISO_ROOT"
 mkdir -p "$ISO_ROOT/boot/limine" "$ISO_ROOT/EFI/BOOT"
 
-cp boot/limine.conf                  "$ISO_ROOT/boot/limine.conf"
+if [ "${1:-}" = live ]; then
+    cp build/live.img "$ISO_ROOT/boot/live.img"
+    cat > "$ISO_ROOT/boot/limine.conf" <<'CONF'
+timeout: 1
+
+/EchOS Live Desktop
+    protocol: limine
+    path: boot():/boot/echos.elf
+    module_path: boot():/boot/live.img
+    cmdline: echos.live=1 echos.gfx=1
+CONF
+else
+    cp boot/limine.conf "$ISO_ROOT/boot/limine.conf"
+fi
 cp "$KERNEL"                         "$ISO_ROOT/boot/echos.elf"
 cp boot/limine/limine-bios.sys       "$ISO_ROOT/boot/limine/"
 cp boot/limine/limine-bios-cd.bin    "$ISO_ROOT/boot/limine/"

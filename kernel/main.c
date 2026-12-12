@@ -1799,7 +1799,12 @@ void kmain(void) {
     if (!gpt_self_test()) panic("GPT parser self-test failed");
     if (!net_self_test()) panic("network stack self-test failed");
 
-    ahci_init();
+    bool live = cmdline_contains("echos.live=1");
+    if (live) {
+        if (!bootinfo_register_live_disk()) panic("Live filesystem missing");
+    } else {
+        ahci_init();
+    }
     storage_self_test();
 
     /*
@@ -1924,6 +1929,10 @@ void kmain(void) {
      * can be resumed.
      */
     scheduler_init();
+    if (live) {
+        graphics_session();
+        panic("Live desktop stopped");
+    }
 
     /* Heap in use once the idle control block exists and before any worker
      * is created. Every thread stack allocated below must be returned to

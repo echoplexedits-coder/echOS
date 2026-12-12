@@ -347,17 +347,15 @@ if stats:
 # 4. Close every window through its own close control. Control slot 0
 #    (close) sits 18 px in from the client's left edge and is centred on the
 #    32 px title bar; the grid keeps every control reachable.
-closed_before = len(re.findall(r"window \d+ \('Stress'\) closed", log_text()))
 for index in range(4):
     x, y = window_at(index)
     done = click(x + 18, y - 16)
     check("close control of window %d is reachable" % index, done)
-    closed = await_log(r"window \d+ \('Stress'\) closed", 6.0)
-    closed_after = len(re.findall(r"window \d+ \('Stress'\) closed", log_text()))
+    # A previous window's close may already be in the log. Wait for
+    # this window's specific acknowledgement, even on a busy guest.
     check("window %d closes through its control" % index,
-          closed and closed_after > closed_before,
-          "%d closed" % closed_after)
-    closed_before = closed_after
+          index < len(stress_windows) and
+          await_log(r"window %s \('Stress'\) closed" % stress_windows[index], 6.0))
 
 check("the stress app exits when its last window closes",
       await_log(r"GfxServer  : stress client exited, status \d+", 8.0))

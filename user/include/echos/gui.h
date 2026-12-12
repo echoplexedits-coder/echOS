@@ -42,6 +42,7 @@ struct gx_event {
 
 struct gx_window {
     bool used;
+    uint8_t corner_radius; /* Undecorated shell panels only. */
     uint32_t id;
     uint32_t shm_id;
     uint64_t shm_bytes;
@@ -105,6 +106,7 @@ struct gx_prefs {
     uint32_t accent; /* one of the accent tokens                    */
 };
 
+struct gx_theme gx_theme_for(const struct gx_prefs *prefs);
 void gx_prefs_defaults(struct gx_prefs *prefs);
 int gx_prefs_load(struct gx_prefs *prefs);           /* 0, or -1 with errno */
 int gx_prefs_save(const struct gx_prefs *prefs);      /* 0, or -1 with errno */
@@ -221,7 +223,17 @@ enum gx_icon_kind {
 void gx_icon(struct gfx_surface *surface, int32_t x, int32_t y, int32_t size,
              enum gx_icon_kind kind, uint32_t rgb);
 
-/* Text that cannot overflow: cut at `width` pixels with a full stop. */
+/* Proportional desktop labels. Scale 1 is body, 2 is heading. */
+int32_t gx_text_width(const char *text, uint8_t scale);
+int32_t gx_bold_width(const char *text);
+void gx_text(struct gfx_surface *s, int32_t x, int32_t y, const char *text,
+             uint8_t scale, uint32_t ink);
+void gx_bold(struct gfx_surface *s, int32_t x, int32_t y, const char *text,
+             uint32_t ink);
+/* Fixed eight-pixel cells for terminal commands and editable text. */
+void gx_mono(struct gfx_surface *s, int32_t x, int32_t y, const char *text,
+             uint32_t ink);
+/* Fit a label to a pixel width, reserving an ellipsis when truncated. */
 void gx_text_fit(struct gfx_surface *surface, int32_t x, int32_t y,
                  int32_t width, const char *text, uint8_t scale,
                  uint32_t rgb);
@@ -311,7 +323,7 @@ void gx_tab_icon(struct gfx_surface *surface, struct gfx_rect r,
 void gx_separator(struct gfx_surface *surface, int32_t x, int32_t y,
                   int32_t width, const struct gx_theme *theme);
 void gx_search_field(struct gfx_surface *surface, struct gfx_rect r,
-                     const char *text, bool active,
+                     const char *text, const char *hint, bool active,
                      const struct gx_theme *theme);
 void gx_breadcrumb(struct gfx_surface *surface, struct gfx_rect r,
                    const char *path, const struct gx_theme *theme);

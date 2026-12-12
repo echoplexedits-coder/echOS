@@ -29,7 +29,8 @@
 #define CARD_H      96
 #define TABLE_ROW   16
 
-static const struct gx_theme *theme = &gx_dark;
+static struct gx_theme palette;
+static const struct gx_theme *const theme = &palette;
 static struct gx_prefs prefs;
 static uint32_t history[HISTORY];
 static uint32_t history_count;
@@ -52,14 +53,6 @@ static void copy_text(char *destination, uint32_t capacity,
         index++;
     }
     destination[index] = '\0';
-}
-
-static int32_t text_length_local(const char *text) {
-    int32_t length = 0;
-    while (text[length] != '\0') {
-        length++;
-    }
-    return length;
 }
 
 static void append(char *out, uint32_t capacity, const char *text) {
@@ -128,8 +121,8 @@ static void draw(struct gx_window *window) {
     gfx_fill_rect(surface, (struct gfx_rect){0, 0, window->width, HEAD},
                   theme->header);
     gx_icon(surface, 18, 14, 26, GX_ICON_ACTIVITY, theme->accent_bright);
-    gfx_text(surface, 54, 16, "System Monitor", 2, theme->text);
-    gfx_text(surface, 54, 36, "live kernel counters", 1, theme->dim);
+    gx_text(surface, 54, 10, "System Monitor", 2, theme->text);
+    gx_text(surface, 54, 35, "Updates every second", 1, theme->dim);
 
     char text[64];
     struct echos_meminfo memory;
@@ -151,7 +144,7 @@ static void draw(struct gx_window *window) {
     } else {
         copy_text(text, sizeof(text), "unavailable");
     }
-    gx_stat_card(surface, card_rect(0), "MEMORY IN USE", text, theme->accent,
+    gx_stat_card(surface, card_rect(0), "Memory in use", text, theme->accent,
                  used_permille, theme);
 
     uint64_t threads = 0;
@@ -161,32 +154,34 @@ static void draw(struct gx_window *window) {
     }
     text[0] = '\0';
     append_number(text, sizeof(text), threads);
-    gx_stat_card(surface, card_rect(1), "THREADS CREATED", text, theme->cyan,
+    gx_stat_card(surface, card_rect(1), "Threads created", text, theme->cyan,
                  1001, theme);
 
     uint32_t seconds = (uint32_t)(getticks() / ECHOS_TIMER_HZ);
     text[0] = '\0';
     append_number(text, sizeof(text), seconds / 3600);
     append(text, sizeof(text), ":");
+    if ((seconds / 60) % 60 < 10) append(text, sizeof(text), "0");
     append_number(text, sizeof(text), (seconds / 60) % 60);
     append(text, sizeof(text), ":");
+    if (seconds % 60 < 10) append(text, sizeof(text), "0");
     append_number(text, sizeof(text), seconds % 60);
-    gx_stat_card(surface, card_rect(2), "UPTIME", text, theme->violet, 1001,
+    gx_stat_card(surface, card_rect(2), "Uptime", text, theme->violet, 1001,
                  theme);
 
     /* The graph: the real history of used memory, once a second. */
     struct gfx_rect graph = {18, CARD_ROW + CARD_H + 14, MONITOR_W - 36, 104};
     gx_card(surface, graph, theme);
-    gfx_text_tracked(surface, graph.x + 18, graph.y + 14,
-                     "MEMORY IN USE, ONE SAMPLE A SECOND", 1, 0, theme->dim);
+    gx_bold(surface, graph.x + 18, graph.y + 14,
+                     "Memory history", theme->dim);
     text[0] = '\0';
     append_number(text, sizeof(text), samples);
-    append(text, sizeof(text), " samples");
-    gfx_text(surface,
-             graph.x + graph.w - 18 - 8 * (int32_t)text_length_local(text),
+    append(text, sizeof(text), samples == 1 ? " sample" : " samples");
+    gx_text(surface,
+             graph.x + graph.w - 18 - gx_text_width(text, 1),
              graph.y + 14, text, 1, theme->dim);
     if (history_count < 2) {
-        gfx_text(surface, graph.x + 18, graph.y + 46,
+        gx_text(surface, graph.x + 18, graph.y + 46,
                  "collecting samples, the graph needs two", 1, theme->dim);
     } else {
         uint32_t maximum = history_max > 0 ? history_max : 1;
@@ -200,11 +195,11 @@ static void draw(struct gx_window *window) {
     struct gfx_rect table = {18, graph.y + graph.h + 14, MONITOR_W - 36,
                              MONITOR_H - (graph.y + graph.h + 14) - 34};
     gx_card(surface, table, theme);
-    gfx_text_tracked(surface, table.x + 18, table.y + 14, "PROCESSES", 1, 0,
+    gx_bold(surface, table.x + 18, table.y + 14, "PID",
                      theme->dim);
-    gfx_text(surface, table.x + 86, table.y + 14, "ppid", 1, theme->dim);
-    gfx_text(surface, table.x + 150, table.y + 14, "state", 1, theme->dim);
-    gfx_text(surface, table.x + 246, table.y + 14, "name", 1, theme->dim);
+    gx_bold(surface, table.x + 86, table.y + 14, "PPID", theme->dim);
+    gx_bold(surface, table.x + 150, table.y + 14, "State", theme->dim);
+    gx_bold(surface, table.x + 246, table.y + 14, "Name", theme->dim);
     int32_t y = table.y + 34;
     uint32_t rows = 0;
     for (uint32_t index = 0; index < 10; index++) {
@@ -218,24 +213,24 @@ static void draw(struct gx_window *window) {
         char line[24];
         line[0] = '\0';
         append_number(line, sizeof(line), info.pid);
-        gfx_text(surface, table.x + 18, y, line, 1,
+        gx_text(surface, table.x + 18, y, line, 1,
                  (int)info.pid == getpid() ? theme->accent_bright : theme->text);
         line[0] = '\0';
         append_number(line, sizeof(line), info.ppid);
-        gfx_text(surface, table.x + 86, y, line, 1, theme->dim);
-        gfx_text(surface, table.x + 150, y, process_state_name(info.state),
+        gx_text(surface, table.x + 86, y, line, 1, theme->dim);
+        gx_text(surface, table.x + 150, y, process_state_name(info.state),
                  1, theme->text);
-        gfx_text(surface, table.x + 246, y, info.name, 1, theme->dim);
+        gx_text(surface, table.x + 246, y, info.name, 1, theme->dim);
         rows++;
         y += TABLE_ROW;
     }
     if (rows == 0) {
-        gfx_text(surface, table.x + 18, y, "no process information available",
+        gx_text(surface, table.x + 18, y, "no process information available",
                  1, theme->dim);
     }
 
-    gfx_text(surface, 18, window->height - 22,
-             "one sample a second   Tab: next window   q: quit", 1,
+    gx_text(surface, 18, window->height - 22,
+             "Tab   Next window           Q   Quit", 1,
              theme->dim);
     gx_present(window);
 }
@@ -248,9 +243,8 @@ int main(int argc, char **argv, char **envp) {
         printf("Monitor    : no graphics server\n");
         return 1;
     }
-    if (gx_prefs_load(&prefs) == 0 && prefs.light) {
-        theme = &gx_light;
-    }
+    (void)gx_prefs_load(&prefs);
+    palette = gx_theme_for(&prefs);
     struct gx_window *window = gx_open("System Monitor", MONITOR_W, MONITOR_H);
     if (window == NULL) {
         printf("Monitor    : could not open a window (%d)\n", errno);

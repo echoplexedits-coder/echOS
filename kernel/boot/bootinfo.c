@@ -17,6 +17,38 @@
 #include <limine.h>
 
 #include <echos/bootinfo.h>
+#include <echos/block.h>
+
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_module_request modules = {
+    .id = LIMINE_MODULE_REQUEST_ID,
+};
+
+/* The checked block wrappers validate the sector range before dispatch. */
+static bool live_read(struct block_device *disk, uint64_t lba, uint32_t count,
+                      void *buffer) {
+    const uint8_t *src = (uint8_t *)disk->driver_data + lba * BLOCK_SECTOR_SIZE;
+    for (uint64_t i = 0; i < (uint64_t)count * BLOCK_SECTOR_SIZE; i++)
+        ((uint8_t *)buffer)[i] = src[i];
+    return true;
+}
+
+static bool live_write(struct block_device *disk, uint64_t lba, uint32_t count,
+                       const void *buffer) {
+    uint8_t *dst = (uint8_t *)disk->driver_data + lba * BLOCK_SECTOR_SIZE;
+    for (uint64_t i = 0; i < (uint64_t)count * BLOCK_SECTOR_SIZE; i++)
+        dst[i] = ((const uint8_t *)buffer)[i];
+    return true;
+}
+
+static struct block_device live_disk = {
+    .name = "ram0", .sector_size = BLOCK_SECTOR_SIZE,
+    .read = live_read, .write = live_write,
+};
+
+bool bootinfo_register_live_disk(void) {
+    return live_disk.driver_data && block_register(&live_disk);
+}
 #include <echos/pmm.h>
 #include <echos/types.h>
 
@@ -101,6 +133,16 @@ static void reserve(void *pointer, uint64_t length, uint64_t hhdm_offset) {
 struct bootinfo_stats bootinfo_reserve(uint64_t hhdm_offset) {
     stats.structures = 0;
     stats.bytes = 0;
+
+    /* Snapshot the module before bootloader metadata can be reclaimed. */
+    if (modules.response && modules.response->module_count == 1) {
+        struct limine_file *image = modules.response->modules[0];
+        if (image->address && image->size && image->size % BLOCK_SECTOR_SIZE == 0) {
+            reserve(image->address, image->size, hhdm_offset);
+            live_disk.driver_data = image->address;
+            live_disk.sector_count = image->size / BLOCK_SECTOR_SIZE;
+        }
+    }
 
     if (bootloader_info_request.response != NULL) {
         const struct limine_bootloader_info_response *info =

@@ -1,138 +1,76 @@
-/*
- * EchOS — the wallpaper: "Aurora".
- *
- * One pure function per pixel, mirrored exactly by the visual test so a
- * screenshot can prove the wallpaper really is on the screen:
- *
- *   field    a vertical blend from near-black navy to a graphite blue,
- *            with a quiet radial lift behind the composition
- *   ribbons  two luminous bands that flow across the upper two thirds of
- *            the screen, each one a quadratic curve with a soft edge and
- *            an intensity that fades towards both ends
- *   emblem   a large, very faint geometric mark (a ring with a notch and a
- *            core) at the right third of the screen
- *   wordmark "EchOS" in the lower left, drawn by the paint, not the pixel
- *            function, so it never lands under a test sample
- *
- * No floating point and no tables: every step is integer, so the server
- * and the test agree bit for bit, and a partial repaint is cheap.
- */
-
+/* EchOS — Pacific. The compositor and each translucent panel sample
+ * the same curves, even when repainting only a few pixels. */
 #include <echos/wallpaper.h>
-#include <echos/design.h>
 
-#define WALL_TOP    0x05080Fu
-#define WALL_BOTTOM 0x0E1726u
+#define SPAN 1024
+#define BANDS 7
 
-/* Blend `rgb` towards `glow` by `alpha` (0..255), the same integer
- * rounding the surface rasteriser uses. */
-static uint32_t tint(uint32_t rgb, uint32_t glow, uint32_t alpha) {
-    return gfx_blend(rgb, glow, alpha);
+/* The first and last knots extend the tangent beyond the screen. */
+struct wave {
+    int16_t height[7];
+    uint32_t left, right, shade;
+};
+static const struct wave waves[BANDS] = {
+    {{  0,   0,   0,   0,   0,   0,   0}, 0x662FD7, 0x101753, 0x1469D9},
+    {{ 80,  61, 231, 192,  48,  12,-100}, 0xCF8CFF, 0x3D2AB2, 0xEC518B},
+    {{370, 207, 308, 253, 124,  70,  10}, 0xFFCE7C, 0xFF7B58, 0xEF185C},
+    {{361, 228, 340, 430, 268,  92, 162}, 0xFF8463, 0xFF366A, 0x921566},
+    {{425, 282, 382, 470, 374, 267, 419}, 0xBD55CC, 0x4434D5, 0x0F0B63},
+    {{626, 626, 440, 546, 517, 306, 293}, 0x22D5FA, 0x3189FF, 0x0834AD},
+    {{670, 665, 528, 602, 626, 420, 426}, 0x184BD7, 0x19CDE5, 0x080F55},
+};
+
+struct column {
+    int32_t edge[BANDS + 1];
+    uint32_t colour[BANDS];
+};
+static struct column columns[SPAN + 1];
+
+static int32_t curve(const int16_t *p, int32_t t) {
+    int32_t a = p[2] - p[0];
+    int32_t b = 2*p[0] - 5*p[1] + 4*p[2] - p[3];
+    int32_t c = 3*(p[1] - p[2]) + p[3] - p[0];
+    return 256 * p[1] + (int32_t)((int64_t)t * (65536*a + 256*b*t + c*t*t) / 131072);
 }
 
-/* A soft elliptical glow: `peak` is its alpha at the centre, falling to
- * zero at the ellipse edge. */
-static uint32_t glow(uint32_t rgb, int32_t nx, int32_t ny, uint32_t colour,
-                     uint32_t peak) {
-    int64_t d2 = (int64_t)nx * (int64_t)nx + (int64_t)ny * (int64_t)ny;
-    if (d2 >= 65536) {
-        return rgb;
+static const struct column *profile(int32_t x) {
+    struct column *c = &columns[x];
+    if (!c->edge[BANDS]) {
+        for (int i = 0; i < BANDS; i++) {
+            int segment = x == SPAN ? 3 : x / 256;
+            c->edge[i] = curve(waves[i].height + segment, x - 256 * segment);
+            c->colour[i] = gfx_blend(waves[i].left, waves[i].right, x / 4);
+        }
+        c->edge[BANDS] = 810 * 256;
     }
-    uint32_t alpha = (uint32_t)(((int64_t)peak * (65536 - d2)) / 65536);
-    if (alpha == 0) {
-        return rgb;
-    }
-    return tint(rgb, colour, alpha);
-}
-
-/*
- * One flowing ribbon. The curve is `y = origin + (x - centre)^2 / curve`,
- * so it enters high on the left, sweeps down through the middle and rises
- * again on the right; the band is `half` pixels thick with a quadratic
- * falloff and fades out towards the screen edges. Because the curve is
- * evaluated per pixel from integers only, the wallpaper stays a function
- * of the position and a partial repaint reproduces it exactly.
- */
-static uint32_t ribbon(uint32_t rgb, int32_t x, int32_t y, int32_t width,
-                       int32_t origin, int32_t centre,
-                       int32_t curve, int32_t half, uint32_t colour,
-                       uint32_t peak) {
-    if (curve <= 0 || half <= 0) {
-        return rgb;
-    }
-    int64_t dx = (int64_t)x - centre;
-    int32_t base = origin + (int32_t)(dx * dx / curve);
-    int32_t dy = y - base;
-    if (dy < 0) {
-        dy = -dy;
-    }
-    if (dy >= half) {
-        return rgb;
-    }
-
-    /* Falloff across the band: 255 at the core, 0 at the edge. */
-    int64_t across = (int64_t)(half - dy) * 1000 / half;
-    uint32_t band = (uint32_t)((across * across) / 1000);
-
-    /* Fade towards the left and right edges so the band has no ends. */
-    int32_t edge = width / 5;
-    if (edge < 1) {
-        edge = 1;
-    }
-    uint32_t ends = 255;
-    if (x < edge) {
-        ends = (uint32_t)((int64_t)x * 255 / edge);
-    } else if (x > width - edge) {
-        ends = (uint32_t)((int64_t)(width - x) * 255 / edge);
-    }
-    uint32_t alpha = (uint32_t)((uint64_t)peak * band * ends / (1000u * 255u));
-    if (alpha == 0) {
-        return rgb;
-    }
-    return tint(rgb, colour, alpha);
+    return c;
 }
 
 uint32_t wallpaper_pixel(int32_t x, int32_t y, int32_t width, int32_t height) {
-    if (width <= 0 || height <= 0) {
-        return WALL_TOP;
+    if (x < 0 || y < 0 || x >= width || y >= height) return 0x101943;
+    /* Interpolate the two closest samples so a wide display never
+     * repeats the same stair step at a diagonal edge. */
+    int32_t u = (int32_t)((int64_t)x * SPAN * 256 / width);
+    x = u / 256;
+    y = y * (800 * 256) / height;
+    const struct column *c = profile(x);
+    int i = BANDS - 1;
+    const struct column *next = profile(x + 1);
+    int32_t end = c->edge[BANDS], start;
+    for (;;) {
+        start = c->edge[i] + (next->edge[i] - c->edge[i]) * (u % 256) / 256;
+        if (y >= start || !i) break;
+        end = start;
+        i--;
     }
-    int32_t span = height > 1 ? height - 1 : 1;
-    uint32_t alpha = (uint32_t)(((int64_t)y * 240) / span);
-    uint32_t rgb = gfx_blend(WALL_TOP, WALL_BOTTOM, alpha);
-
-    /* A broad, quiet lift behind the composition, so the field is not a
-     * flat gradient. */
-    rgb = glow(rgb, (x - width / 2) * 256 / (width > 0 ? width : 1),
-               (y - height / 2) * 256 / (height > 0 ? height : 1), DS_ACCENT_DEEP,
-               9);
-
-    /* Two flowing aurora bands: a wide muted blue one and a narrower
-     * violet one above it. */
-    rgb = ribbon(rgb, x, y, width, height * 30 / 100, width * 55 / 100,
-                 width * 5 / 2, height / 5, DS_ACCENT, 62);
-    rgb = ribbon(rgb, x, y, width, height * 22 / 100, width * 30 / 100,
-                 width * 11 / 4, height / 9, DS_VIOLET, 40);
-
-    /* The emblem, faint: a ring at the right third, with a notch at the
-     * top so it is a mark rather than a circle. */
-    int32_t radius = height / 5;
-    if (radius < 24) {
-        radius = 24;
-    }
-    int32_t ex = width * 72 / 100;
-    int32_t ey = height * 47 / 100;
-    int64_t dx = x - ex;
-    int64_t dy = y - ey;
-    int64_t d2 = dx * dx + dy * dy;
-    int32_t band = radius / 14 > 1 ? radius / 14 : 1;
-    if (d2 <= (int64_t)radius * radius &&
-        d2 >= (int64_t)(radius - band) * (radius - band) && !(dy < 0 && dx * 2 < band && dx * 2 > -band)) {
-        rgb = tint(rgb, DS_ACCENT_BRIGHT, 26);
-    }
-
-    /* A very quiet core dot inside the emblem. */
-    if (d2 <= (int64_t)(radius / 9) * (radius / 9)) {
-        rgb = tint(rgb, DS_ACCENT_BRIGHT, 22);
+    int32_t dy = y - start;
+    int32_t span = end - start;
+    int32_t t = dy * 255 / span;
+    uint32_t rgb = gfx_blend(c->colour[i], waves[i].shade, t * (510 - t) / 255);
+    if (i && dy < 28 * 256) {
+        int32_t glow = 28 - dy / 256;
+        rgb = gfx_blend(rgb, 0xFFEEFF, glow * glow / 16);
+        if (dy < 256) rgb = gfx_blend(waves[i - 1].shade, rgb, dy);
     }
     return rgb;
 }
@@ -169,14 +107,5 @@ void wallpaper_fill(struct gfx_surface *surface, struct gfx_rect r,
             surface->pixels[(uint64_t)y * (uint64_t)surface->stride +
                             (uint64_t)x] = wallpaper_pixel(x, y, width, height);
         }
-    }
-
-    /* The wordmark sits in the lower left, above the dock's margin. It is
-     * drawn with the same font and tracking as the rest of the system, so
-     * a repaint of that rectangle restores it byte for byte. */
-    struct gfx_rect mark = {20, height - 44, 76, 18};
-    if (gfx_rect_overlap(r, mark)) {
-        gfx_text_tracked(surface, 20, height - 40, "EchOS", 1, 3,
-                         DS_TEXT_MUTED);
     }
 }

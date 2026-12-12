@@ -8,20 +8,19 @@
  * into the shared surface the graphics server gave it.
  *
  *   menubar    a persistent translucent bar: the EchOS mark, the active
- *              application's name, File/Edit/View/Window menus, the live
- *              network state, memory in use and the session clock
+ *              application's name, File/Go/View/Window menus, the live
+ *              network state, application search and the session clock
  *   menu       a real dropdown window, opened under the menu it belongs to;
  *              every enabled row performs an action, and a row whose
  *              subsystem does not exist says so instead of pretending
  *   dock       a floating glass bar with the EchOS launcher, one designed
  *              icon per application, hover enlargement, a tooltip and a
  *              running indicator
- *   launcher   a searchable panel above the dock, which grows and shrinks to
- *              the number of matching applications
+ *   launcher   a searchable panel with a description of each application
  *   control    the Control Centre: real network, appearance, accent, display
  *              and system information plus an explicit "unavailable" state
  *              for the hardware this kernel does not drive
- *   toast      a notification card for a launch, an exit or a force quit
+ *   toast      a notification card for an exit, a settings change or a force quit
  *   session    the shell starts every application with fork/exec and collects
  *              it with waitpid(WNOHANG), so a tile's indicator disappears
  *              when the program it belongs to is gone
@@ -44,15 +43,10 @@
 #define GAP           DS_DOCK_GAP
 #define PAD           DS_DOCK_PAD
 #define MARGIN        DS_DOCK_MARGIN
-/* Room around the dock for its shadow: the surface is larger than the glass
- * so the shadow can fall away from the rounded corners instead of being cut
- * square by the window's edge. */
-#define DOCK_PAD      16
 #define LAUNCHER_W    DS_LAUNCHER_W
-#define LAUNCHER_HEAD 84
+#define LAUNCHER_HEAD DS_LAUNCHER_HEAD
 #define ROW_H         DS_LAUNCHER_ROW
-#define LAUNCHER_FOOT 38
-#define SEARCH_H      DS_SEARCH_H
+#define LAUNCHER_FOOT DS_LAUNCHER_FOOT
 #define SEARCH_MAX    16
 #define TOAST_MS      DS_TOAST_MS
 #define TIP_H         DS_DOCK_TIP_H
@@ -77,17 +71,18 @@ struct dock_slot {
 struct desktop_app {
     const char *title;
     const char *path;
+    const char *description;
     enum gx_icon_kind icon;
     int32_t pid;
 };
 
 static struct desktop_app apps[] = {
-    {"Files", "/BIN/FILES.ELF", GX_ICON_FOLDER, 0},
-    {"Settings", "/BIN/SETTINGS.ELF", GX_ICON_GEAR, 0},
-    {"System Monitor", "/BIN/MONITOR.ELF", GX_ICON_ACTIVITY, 0},
-    {"Terminal", "/BIN/TERMINAL.ELF", GX_ICON_TERMINAL, 0},
-    {"Calculator", "/BIN/CALCULATOR.ELF", GX_ICON_CALC, 0},
-    {"Text Editor", "/BIN/EDITOR.ELF", GX_ICON_EDITOR, 0},
+    {"Files", "/BIN/FILES.ELF", "Browse folders and preview files", GX_ICON_FOLDER, 0},
+    {"Settings", "/BIN/SETTINGS.ELF", "Adjust the desktop appearance", GX_ICON_GEAR, 0},
+    {"System Monitor", "/BIN/MONITOR.ELF", "Inspect memory and processes", GX_ICON_ACTIVITY, 0},
+    {"Terminal", "/BIN/TERMINAL.ELF", "Run shell commands", GX_ICON_TERMINAL, 0},
+    {"Calculator", "/BIN/CALCULATOR.ELF", "Work with numbers", GX_ICON_CALC, 0},
+    {"Text Editor", "/BIN/EDITOR.ELF", "Read and edit text files", GX_ICON_EDITOR, 0},
 };
 
 #define APP_COUNT ((int32_t)(sizeof(apps) / sizeof(apps[0])))
@@ -98,7 +93,7 @@ enum menu_kind {
     MENU_NONE = 0,
     MENU_LOGO,
     MENU_FILE,
-    MENU_EDIT,
+    MENU_GO,
     MENU_VIEW,
     MENU_WINDOW,
 };
@@ -117,8 +112,8 @@ enum action {
     ACT_LAUNCHER,
     ACT_MONITOR,
     ACT_RAISE_ALL,
-    ACT_UNAVAILABLE_CLIPBOARD,
-    ACT_UNAVAILABLE_UNDO,
+    ACT_TERMINAL,
+    ACT_EDITOR,
 };
 
 struct menu_item {
@@ -130,33 +125,32 @@ struct menu_item {
 
 static const struct menu_item menu_logo[] = {
     {"About EchOS", "", ACT_ABOUT_SESSION, true},
-    {"System Settings…", "", ACT_SETTINGS, true},
+    {"System Settings", "", ACT_SETTINGS, true},
     {"Control Centre", "", ACT_CONTROL_CENTRE, true},
     {"Session Information", "", ACT_ABOUT_SESSION, true},
 };
 
 static const struct menu_item menu_file[] = {
-    {"New Finder Window", "CMD N", ACT_NEW_FILES, true},
-    {"Close Window", "CMD W", ACT_CLOSE, true},
+    {"Open Files", "", ACT_NEW_FILES, true},
+    {"Close Window", "Alt W", ACT_CLOSE, true},
     {"Force Quit Application", "", ACT_FORCE_QUIT, true},
 };
 
-static const struct menu_item menu_edit[] = {
-    {"Undo", "CMD Z", ACT_UNAVAILABLE_UNDO, false},
-    {"Cut", "CMD X", ACT_UNAVAILABLE_CLIPBOARD, false},
-    {"Copy", "CMD C", ACT_UNAVAILABLE_CLIPBOARD, false},
-    {"Paste", "CMD V", ACT_UNAVAILABLE_CLIPBOARD, false},
+static const struct menu_item menu_go[] = {
+    {"Files", "", ACT_NEW_FILES, true},
+    {"Terminal", "", ACT_TERMINAL, true},
+    {"Text Editor", "", ACT_EDITOR, true},
 };
 
 static const struct menu_item menu_view[] = {
-    {"Toggle Appearance", "CMD T", ACT_APPEARANCE, true},
-    {"Show Launcher", "", ACT_LAUNCHER, true},
+    {"Toggle Appearance", "", ACT_APPEARANCE, true},
+    {"Search Apps", "Ctrl Space", ACT_LAUNCHER, true},
     {"Show Control Centre", "", ACT_CONTROL_CENTRE, true},
     {"Show System Monitor", "", ACT_MONITOR, true},
 };
 
 static const struct menu_item menu_window_items[] = {
-    {"Minimise", "CMD M", ACT_MINIMISE, true},
+    {"Minimise", "Alt M", ACT_MINIMISE, true},
     {"Zoom", "", ACT_ZOOM, true},
     {"Bring All to Front", "", ACT_RAISE_ALL, true},
     {"System Settings", "", ACT_SETTINGS, true},
@@ -174,7 +168,7 @@ struct menu_def {
 static struct menu_def menus[] = {
     {MENU_LOGO, "", menu_logo, 4, 0, 0},
     {MENU_FILE, "File", menu_file, 3, 0, 0},
-    {MENU_EDIT, "Edit", menu_edit, 4, 0, 0},
+    {MENU_GO, "Go", menu_go, 3, 0, 0},
     {MENU_VIEW, "View", menu_view, 4, 0, 0},
     {MENU_WINDOW, "Window", menu_window_items, 4, 0, 0},
 };
@@ -191,7 +185,8 @@ static struct gx_window *control;
 static struct gx_window *menu_window;
 static struct gx_window *toast;
 
-static const struct gx_theme *theme = &gx_dark;
+static struct gx_theme palette;
+static const struct gx_theme *const theme = &palette;
 static struct gx_prefs prefs;
 
 static bool launcher_open;
@@ -200,7 +195,7 @@ static int32_t launcher_hot;
 static int32_t launcher_reveal;
 static int32_t control_reveal;
 static int32_t control_settle;
-static int32_t dock_hot;
+static int32_t dock_hot = -1;
 static int32_t menu_hot;
 static enum menu_kind menu_open;
 static int32_t menu_x;
@@ -216,6 +211,7 @@ static struct dock_slot slots[16];
 static int32_t slot_count;
 static struct gfx_rect menubar_menu_rect[MENU_COUNT];
 static struct gfx_rect menubar_cc_rect;
+static struct gfx_rect menubar_search_rect;
 
 static char search[SEARCH_MAX + 1];
 static int32_t search_length;
@@ -262,12 +258,6 @@ static void copy_text(char *destination, uint32_t capacity,
 /* Semibold is a second pass one pixel to the right: the session has one
  * bitmap face, and this is the honest way to give the menu bar's app name a
  * little more weight without a second font. */
-static void text_bold(struct gfx_surface *surface, int32_t x, int32_t y,
-                      const char *text, uint32_t rgb) {
-    gfx_text(surface, x, y, text, 1, rgb);
-    gfx_text(surface, x + 1, y, text, 1, rgb);
-}
-
 static void format_uptime(char *out, uint32_t capacity) {
     uint32_t seconds = (uint32_t)(getticks() / ECHOS_TIMER_HZ);
     uint32_t hours = (seconds / 3600) % 100;
@@ -353,35 +343,15 @@ static void format_ip(char *out, uint32_t capacity, uint32_t ip) {
     out[at] = '\0';
 }
 
-static uint32_t memory_percent(void) {
-    struct echos_meminfo info;
-    zero(&info, sizeof(info));
-    if (meminfo(&info) != 0 || info.frames_total == 0) {
-        return 0;
-    }
-    return (uint32_t)((info.frames_total - info.frames_free) * 100 /
-                      info.frames_total);
-}
-
 /* ---- the EchOS mark ------------------------------------------------------ */
 
-/*
- * The EchOS mark: an open ring around a solid core, with a short notch at the
- * top. It is geometry, not artwork: four primitives, so it is crisp at every
- * size and can be drawn in any colour the interface needs.
- */
+/* Concentric echoes, with a bright centre even at menu-bar size. */
 static void draw_mark(struct gfx_surface *surface, int32_t cx, int32_t cy,
                       int32_t size, uint32_t rgb) {
     int32_t radius = size / 2;
-    int32_t thickness = size / 7;
-    if (thickness < 1) {
-        thickness = 1;
-    }
-    gfx_ring(surface, cx, cy, radius, thickness, rgb, 1);
-    gfx_disc(surface, cx, cy, size / 5, rgb);
-    /* The notch's two ends are squared off by the ring's exclusion, so a
-     * small accent dot marks the opening instead of a gap with soft ends. */
-    gfx_disc(surface, cx, cy - radius, thickness / 2 + 1, rgb);
+    gfx_ring(surface, cx, cy, radius, size / 14, rgb, 0);
+    gfx_ring(surface, cx, cy, radius * 2 / 3, size / 12, rgb, 1);
+    gfx_disc(surface, cx, cy - radius / 6, radius / 4, rgb);
 }
 
 /* ---- notifications ------------------------------------------------------ */
@@ -396,7 +366,7 @@ static void notify(enum gx_icon_kind icon, const char *title,
     copy_text(toast_body, sizeof(toast_body), body);
     toast_icon = icon;
 
-    toast = gx_open("Notification", DS_TOAST_W, DS_TOAST_H);
+    toast = gx_open_chrome("Notification", DS_TOAST_W, DS_TOAST_H);
     if (toast == NULL) {
         printf("Desktop    : could not create the notification card\n");
         toast_deadline = 0;
@@ -426,7 +396,6 @@ static void layout_dock(void) {
 }
 
 static const struct dock_slot *dock_at(int32_t x) {
-    x -= DOCK_PAD;
     for (int32_t index = 0; index < slot_count; index++) {
         if (x >= slots[index].x &&
             x < slots[index].x + slots[index].width) {
@@ -461,23 +430,23 @@ static void draw_menubar(void) {
 
     gx_wallpaper_under(menubar, gx_screen_width(), gx_screen_height());
     gfx_fill_rect_alpha(surface, (struct gfx_rect){0, 0, width, MENUBAR_H},
-                        DS_MENU_BG, 216);
+                        DS_MENU_BG, 110);
     gfx_fill_rect_alpha(surface, (struct gfx_rect){0, MENUBAR_H - 1, width, 1},
                         DS_GLASS_EDGE, 44);
 
-    draw_mark(surface, 20, MENUBAR_H / 2, 18, theme->accent_bright);
+    draw_mark(surface, 20, MENUBAR_H / 2, 18, 0xFFFFFF);
 
     /* The menu titles, laid out from the mark. */
     int32_t x = 44;
     if (active_title[0] != '\0') {
-        text_bold(surface, x, (MENUBAR_H - 8) / 2, active_title, DS_TEXT);
-        x += gfx_text_width(active_title, 1) + 22;
+        gx_bold(surface, x, (MENUBAR_H - 8) / 2, active_title, DS_TEXT);
+        x += gx_bold_width(active_title) + 22;
     } else {
-        text_bold(surface, x, (MENUBAR_H - 8) / 2, "EchOS", DS_TEXT);
-        x += gfx_text_width("EchOS", 1) + 22;
+        gx_bold(surface, x, (MENUBAR_H - 8) / 2, "EchOS", DS_TEXT);
+        x += gx_bold_width("EchOS") + 22;
     }
     for (int32_t index = 1; index < MENU_COUNT; index++) {
-        int32_t room = gfx_text_width(menus[index].title, 1);
+        int32_t room = gx_text_width(menus[index].title, 1);
         menubar_menu_rect[index] =
             (struct gfx_rect){x - 10, 0, room + 20, MENUBAR_H};
         if (menu_open == menus[index].kind) {
@@ -485,21 +454,21 @@ static void draw_menubar(void) {
                                                 MENUBAR_H - 8},
                      7, DS_MENU_HOVER);
         }
-        gfx_text(surface, x, (MENUBAR_H - 8) / 2, menus[index].title, 1,
+        gx_text(surface, x, (MENUBAR_H - 8) / 2, menus[index].title, 1,
                  DS_MENU_TEXT);
         x += room + 24;
     }
     menubar_menu_rect[0] = (struct gfx_rect){8, 0, 28, MENUBAR_H};
 
-    /* The right side: network, memory, Control Centre and the clock. */
+    /* The right side: network, app search, Control Centre and session uptime. */
     int32_t right = width - 14;
     char clock[8];
     format_uptime(clock, sizeof(clock));
-    int32_t clock_width = gfx_text_width(clock, 1);
+    int32_t clock_width = gx_text_width(clock, 1);
     right -= clock_width;
-    gfx_text(surface, right, (MENUBAR_H - 8) / 2, clock, 1, DS_MENU_TEXT);
-    gfx_text(surface, right - 4, (MENUBAR_H - 6) / 2, "", 1, DS_TEXT_MUTED);
-    right -= 22;
+    gx_text(surface, right, (MENUBAR_H - 8) / 2, clock, 1, DS_MENU_TEXT);
+    gx_icon(surface, right - 23, 7, 16, GX_ICON_CLOCK, DS_MENU_TEXT);
+    right -= 42;
 
     menubar_cc_rect = (struct gfx_rect){right - 20, 3, 24, MENUBAR_H - 6};
     if (control_open) {
@@ -509,33 +478,16 @@ static void draw_menubar(void) {
             control_open ? theme->accent_bright : DS_MENU_TEXT);
     right -= 28;
 
-    char memory[16];
-    format_number(memory, sizeof(memory), memory_percent());
-    int32_t at = text_length(memory);
-    memory[at] = '%';
-    memory[at + 1] = '\0';
-    int32_t memory_width = gfx_text_width(memory, 1);
-    right -= memory_width;
-    gfx_text(surface, right, (MENUBAR_H - 8) / 2, memory, 1, DS_TEXT_MUTED);
-    right -= 24;
-    /* Three small bars stand for the memory figure: the proportion of
-     * physical frames in use, not a battery and not a decoration. */
-    uint32_t used = memory_percent();
-    for (int32_t bar = 0; bar < 3; bar++) {
-        int32_t bar_h = 4 + bar * 3;
-        bool on = used >= (uint32_t)(40 + bar * 30);
-        gfx_fill_rect(surface,
-                      (struct gfx_rect){right + bar * 4,
-                                        MENUBAR_H - 8 - bar_h, 2, bar_h},
-                      on ? theme->accent_bright : DS_TEXT_MUTED);
-    }
-    right -= 22;
+    menubar_search_rect = (struct gfx_rect){right - 26, 3, 26, MENUBAR_H - 6};
+    if (launcher_open) gx_round(surface, menubar_search_rect, 6, DS_MENU_HOVER);
+    gx_icon(surface, right - 21, 7, 16, GX_ICON_SEARCH, DS_MENU_TEXT);
+    right -= 46;
 
     bool configured = false;
     char address[24];
     uint32_t state = network_state(&configured, address, sizeof(address));
     gx_icon(surface, right - 16, (MENUBAR_H - 16) / 2, 16, GX_ICON_WIFI,
-            state == DS_TEXT_MUTED ? DS_TEXT_MUTED : state);
+            state == DS_TEXT_MUTED ? DS_MENU_TEXT : state);
     gx_present(menubar);
 }
 
@@ -549,9 +501,10 @@ static void draw_tooltip(void) {
     gx_wallpaper_under(tooltip, gx_screen_width(), gx_screen_height());
     gx_glass(surface, (struct gfx_rect){0, 0, tooltip->width, tooltip->height},
              8, 225, theme);
-    int32_t width = gfx_text_width(tip_text, 1);
-    gfx_text(surface, (tooltip->width - width) / 2,
+    int32_t width = gx_text_width(tip_text, 1);
+    gx_text(surface, (tooltip->width - width) / 2,
              (tooltip->height - 8) / 2, tip_text, 1, theme->text);
+    tooltip->corner_radius = 8;
     gx_present(tooltip);
 }
 
@@ -568,7 +521,7 @@ static void set_tooltip(const char *text) {
         return;
     }
     if (tip_visible && text_length(text) == text_length(tip_text) &&
-        gfx_text_width(text, 1) == gfx_text_width(tip_text, 1)) {
+        gx_text_width(text, 1) == gx_text_width(tip_text, 1)) {
         bool same = true;
         for (int32_t index = 0; text[index] != '\0'; index++) {
             if (text[index] != tip_text[index]) {
@@ -581,14 +534,7 @@ static void set_tooltip(const char *text) {
         }
     }
     copy_text(tip_text, sizeof(tip_text), text);
-    int32_t width = gfx_text_width(tip_text, 1) + 24;
-    if (width < 56) {
-        width = 56;
-    }
-    if (width > tooltip->width) {
-        gx_resize(tooltip, width, TIP_H);
-    }
-    gx_move(tooltip, dock_x + dock_width / 2 - width / 2,
+    gx_move(tooltip, dock_x + slots[dock_hot].x + (ITEM - tooltip->width) / 2,
             dock_y - TIP_H - 8);
     draw_tooltip();
     if (!tip_visible) {
@@ -600,19 +546,14 @@ static void set_tooltip(const char *text) {
 }
 
 static void draw_dock(void) {
-    struct gfx_surface *surface = &dock->surface;
-    int32_t width = dock->width - 2 * DOCK_PAD;
-    int32_t height = dock->height - 2 * DOCK_PAD;
-
+    int32_t width = dock->width, height = dock->height;
     gx_wallpaper_under(dock, gx_screen_width(), gx_screen_height());
-    /* Everything below is drawn in panel coordinates one padding step inside
-     * the surface, so the glass shadow has somewhere to fall. */
-    struct gfx_surface panel = *surface;
-    panel.pixels = surface->pixels + (uint64_t)DOCK_PAD * (uint64_t)surface->stride + DOCK_PAD;
-    panel.width = width;
-    panel.height = height;
-    gx_glass(&panel, (struct gfx_rect){0, 0, width, height}, DS_DOCK_RADIUS, 232,
-             theme);
+    struct gfx_surface panel = dock->surface;
+    struct gfx_rect bar = {0, 0, width, height};
+    gx_round_alpha(&panel, bar, DS_DOCK_RADIUS,
+                   prefs.light ? 0xECF3FF : 0x454457, prefs.light ? 112 : 193);
+    gx_round_outline(&panel, bar, DS_DOCK_RADIUS,
+                     prefs.light ? 0xAEC1E9 : 0x71768B);
 
     for (int32_t index = 0; index < slot_count; index++) {
         const struct dock_slot *slot = &slots[index];
@@ -623,35 +564,19 @@ static void draw_dock(void) {
             continue;
         }
         bool hot = dock_hot == index;
-        int32_t size = hot ? HOVER : ITEM;
-        int32_t top = (height - size) / 2 - (hot ? 5 : 0);
-
-        if (slot->kind == DOCK_LOGO) {
-            if (hot) {
-                gx_round_alpha(&panel,
-                               (struct gfx_rect){slot->x - 4, top - 4,
-                                                 size + 8, size + 8},
-                               12, DS_GLASS_EDGE, 40);
-            }
-            draw_mark(&panel, slot->x + ITEM / 2, top + size / 2, size - 6,
-                      hot ? theme->accent_bright : theme->accent);
-            continue;
-        }
-        if (slot->kind == DOCK_APP) {
-            int32_t left = slot->x - (size - ITEM) / 2;
-            if (hot) {
-                gx_round_alpha(&panel,
-                               (struct gfx_rect){left - 3, top - 3, size + 6,
-                                                 size + 6},
-                               13, DS_GLASS_EDGE, 40);
-            }
-            gx_app_icon(&panel, left, top, size, apps[slot->app].icon);
-            if (apps[slot->app].pid > 0) {
-                gfx_disc(&panel, slot->x + ITEM / 2, height - 8, 2,
-                         theme->accent_bright);
-            }
+        bool near = dock_hot >= 0 && (dock_hot == index - 1 || dock_hot == index + 1);
+        int32_t size = hot ? HOVER : near ? ITEM + 4 : ITEM;
+        int32_t top = (height - size) / 2 - (hot ? 6 : near ? 3 : 1);
+        int32_t left = slot->x - (size - ITEM) / 2;
+        gx_round_alpha(&panel, (struct gfx_rect){left, top + 2, size, size},
+                       size / 4, 0x030D22, 60);
+        bool app = slot->kind == DOCK_APP;
+        gx_app_icon(&panel, left, top, size, app ? apps[slot->app].icon : GX_ICON_APPS);
+        if (app && apps[slot->app].pid > 0) {
+            gfx_disc(&panel, slot->x + ITEM / 2, height - 7, 2, theme->text);
         }
     }
+    dock->corner_radius = DS_DOCK_RADIUS;
     gx_present(dock);
 }
 
@@ -709,27 +634,6 @@ static int32_t row_app(int32_t row) {
     return -1;
 }
 
-static int32_t launcher_height(void) {
-    int32_t rows = visible_rows();
-    if (rows < 1) {
-        rows = 1;
-    }
-    return LAUNCHER_HEAD + rows * ROW_H + LAUNCHER_FOOT;
-}
-
-/* The panel grows and shrinks with the number of matches, anchored to the
- * dock: a search that finds one application leaves a small panel, not a tall
- * one with a hole in it. */
-static void launcher_resize(void) {
-    if (launcher == NULL) {
-        return;
-    }
-    int32_t height = launcher_height();
-    gx_resize(launcher, LAUNCHER_W, height);
-    gx_move(launcher, dock_x + (dock_width - LAUNCHER_W) / 2,
-            dock_y - DS_LAUNCHER_GAP - height);
-}
-
 static void draw_launcher(void) {
     struct gfx_surface *surface = &launcher->surface;
     int32_t width = launcher->width;
@@ -743,13 +647,12 @@ static void draw_launcher(void) {
     gx_glass(surface, (struct gfx_rect){0, 0, width, height},
              DS_RADIUS_PANEL, (uint8_t)(220 * reveal / 255), theme);
 
-    draw_mark(surface, 26, 26, 18, theme->accent_bright);
-    text_bold(surface, 44, 18, "EchOS", DS_TEXT);
-    gfx_text_tracked(surface, 44, 34, "APPLICATIONS", 1, 2, DS_TEXT_MUTED);
-
-    gx_search_field(surface,
-                    (struct gfx_rect){16, 52, width - 32, SEARCH_H},
-                    search, true, theme);
+    gx_icon(surface, 22, 15, 32, GX_ICON_SEARCH, theme->dim);
+    gx_text_fit(surface, 66, 23, width - 185, search_length ? search : "Search applications",
+            2, search_length ? theme->text : theme->dim);
+    gx_text(surface, width - 105, 27, "Ctrl + Space", 1, theme->dim);
+    gfx_fill_rect(surface, (struct gfx_rect){0, 61, width, 1}, theme->border);
+    gx_bold(surface, 24, 78, search_length ? "Results" : "Applications", theme->dim);
 
     int32_t rows = visible_rows();
     int32_t y = LAUNCHER_HEAD;
@@ -762,32 +665,33 @@ static void draw_launcher(void) {
         bool selected = row == selected_row;
         if (selected) {
             gx_round(surface, area, 10,
-                     gfx_blend(theme->accent, theme->glass, 70));
+                     theme->accent);
         } else if (row == launcher_hot) {
             gx_round(surface, area, 10, theme->hot);
         }
         gx_app_icon(surface, area.x + 10, area.y + 6, 36, apps[app].icon);
-        text_bold(surface, area.x + 58, area.y + 13, apps[app].title,
-                  theme->text);
-        gfx_text(surface, area.x + 58, area.y + 27, apps[app].path, 1,
-                 DS_TEXT_MUTED);
+        gx_bold(surface, area.x + 58, area.y + 11, apps[app].title,
+                selected ? 0xFFFFFF : theme->text);
+        gx_text(surface, area.x + 58, area.y + 29, apps[app].description, 1,
+                selected ? 0xEDF4FF : theme->dim);
         if (apps[app].pid > 0) {
-            gfx_text(surface, area.x + area.w - 62, area.y + 19, "running", 1,
-                     theme->accent_bright);
+            gx_text(surface, area.x + area.w - 76, area.y + 20, "Running", 1,
+                    selected ? 0xFFFFFF : theme->mint);
         }
         y += ROW_H;
     }
     if (rows == 0) {
-        gfx_text(surface, 24, LAUNCHER_HEAD + 16,
+        gx_text(surface, 24, LAUNCHER_HEAD + 16,
                  "No application matches that name", 1, theme->bad);
     }
 
     gfx_fill_rect(surface,
                   (struct gfx_rect){16, height - LAUNCHER_FOOT, width - 32, 1},
                   gfx_blend(theme->border, theme->glass, 90));
-    gfx_text(surface, 22, height - 24,
-             "Enter to open    Esc to close    Type to search", 1,
-             DS_TEXT_MUTED);
+    gx_text(surface, 22, height - 24,
+             "Arrow keys to select      Enter to open      Esc to close", 1,
+             theme->dim);
+    launcher->corner_radius = DS_RADIUS_PANEL;
     gx_present(launcher);
 }
 
@@ -795,15 +699,17 @@ static void open_launcher(void) {
     if (launcher_open) {
         return;
     }
+    (void)gx_prefs_load(&prefs);
+    palette = gx_theme_for(&prefs);
     launcher_open = true;
     launcher_hot = -1;
     selected_row = 0;
     launcher_reveal = 0;
     search_length = 0;
     search[0] = '\0';
-    launcher_resize();
     gx_show(launcher, true);
     gx_raise(launcher);
+    draw_menubar();
     printf("Desktop    : launcher opened\n");
 }
 
@@ -813,6 +719,7 @@ static void close_launcher(void) {
     }
     launcher_open = false;
     gx_show(launcher, false);
+    draw_menubar();
     printf("Desktop    : launcher closed\n");
 }
 
@@ -855,7 +762,7 @@ static void draw_control(void) {
     gx_glass(surface, (struct gfx_rect){0, 0, width, height},
              DS_CC_RADIUS, (uint8_t)(226 * reveal / 255), theme);
 
-    text_bold(surface, 20, 18, "Control Centre", DS_TEXT);
+    gx_bold(surface, 20, 18, "Control Centre", theme->text);
     gx_icon(surface, width - 36, 16, 18, GX_ICON_SLIDERS,
              theme->accent_bright);
 
@@ -867,27 +774,27 @@ static void draw_control(void) {
     char address[24];
     uint32_t state = network_state(&configured, address, sizeof(address));
     gx_icon(surface, net.x + 14, net.y + 12, 20, GX_ICON_WIFI, state);
-    text_bold(surface, net.x + 44, net.y + 12, "Ethernet (VirtIO)", DS_TEXT);
-    gfx_text(surface, net.x + 44, net.y + 28,
+    gx_bold(surface, net.x + 44, net.y + 12, "Ethernet (VirtIO)", theme->text);
+    gx_text(surface, net.x + 44, net.y + 28,
              configured ? "Connected" : "No link", 1,
              state == DS_SUCCESS ? theme->good : theme->dim);
     gx_text_fit(surface, net.x + 44, net.y + 42, net.w - 60, address, 1,
-                 DS_TEXT_MUTED);
+                 theme->dim);
     gfx_disc(surface, net.x + net.w - 18, net.y + 20, 4,
              configured ? theme->good : theme->dim);
 
     /* Appearance: a real switch, applied and persisted. */
-    gfx_text_tracked(surface, 20, 124, "APPEARANCE", 1, 2, DS_TEXT_MUTED);
+    gx_bold(surface, 20, 124, "APPEARANCE", theme->dim);
     struct gfx_rect light = {16, 142, 104, 34};
     struct gfx_rect dark = {126, 142, 104, 34};
-    gx_segment(surface, light, "Light", !prefs.light, false, theme);
-    gx_segment(surface, dark, "Dark", prefs.light, false, theme);
+    gx_segment(surface, light, "Light", prefs.light, false, theme);
+    gx_segment(surface, dark, "Dark", !prefs.light, false, theme);
 
-    gfx_text_tracked(surface, 20, 190, "ACCENT", 1, 2, DS_TEXT_MUTED);
+    gx_bold(surface, 20, 190, "ACCENT", theme->dim);
     static const uint32_t accent_values[3] = {DS_ACCENT, DS_CYAN, DS_VIOLET};
     static const char *accent_names[3] = {"Azure", "Cyan", "Violet"};
     for (int32_t index = 0; index < 3; index++) {
-        struct gfx_rect swatch = {16 + index * 44, 208, 34, 34};
+        struct gfx_rect swatch = {24 + index * 88, 208, 34, 34};
         gx_round(surface, swatch, 10, accent_values[index]);
         if (prefs.accent == accent_values[index]) {
             gx_round_outline(surface,
@@ -895,15 +802,15 @@ static void draw_control(void) {
                                                swatch.w + 6, swatch.h + 6},
                              12, theme->text);
         }
-        gfx_text(surface, swatch.x, swatch.y + 40, accent_names[index], 1,
-                 DS_TEXT_MUTED);
+        gx_text(surface, swatch.x, swatch.y + 40, accent_names[index], 1,
+                 theme->dim);
     }
 
     /* Display: read from the server's screen information. */
     struct echos_screeninfo display;
     zero(&display, sizeof(display));
     (void)screen_info(&display);
-    gfx_text_tracked(surface, 20, 266, "DISPLAY", 1, 2, DS_TEXT_MUTED);
+    gx_bold(surface, 20, 266, "DISPLAY", theme->dim);
     struct gfx_rect disp = {16, 282, width - 32, 52};
     gx_round(surface, disp, DS_RADIUS_CARD, gfx_blend(theme->glass,
                                                       0xFFFFFFu, 18));
@@ -919,14 +826,14 @@ static void draw_control(void) {
         resolution[at++] = height_text[index];
     }
     resolution[at] = '\0';
-    gfx_text(surface, disp.x + 14, disp.y + 10, resolution, 1, theme->text);
-    gfx_text(surface, disp.x + 14, disp.y + 26, "32-bit direct colour", 1,
-             DS_TEXT_MUTED);
-    gfx_text(surface, disp.x + disp.w - 118, disp.y + 18, "not adjustable",
-             1, DS_TEXT_MUTED);
+    gx_text(surface, disp.x + 14, disp.y + 10, resolution, 1, theme->text);
+    gx_text(surface, disp.x + 14, disp.y + 26, "32-bit direct colour", 1,
+             theme->dim);
+    gx_text(surface, disp.x + disp.w - 118, disp.y + 18, "not adjustable",
+             1, theme->dim);
 
     /* System: real memory and the session clock. */
-    gfx_text_tracked(surface, 20, 350, "SYSTEM", 1, 2, DS_TEXT_MUTED);
+    gx_bold(surface, 20, 350, "SYSTEM", theme->dim);
     struct echos_meminfo memory;
     zero(&memory, sizeof(memory));
     (void)meminfo(&memory);
@@ -946,24 +853,24 @@ static void draw_control(void) {
     memory_text[at++] = 'A';
     memory_text[at++] = 'M';
     memory_text[at] = '\0';
-    gfx_text(surface, 20, 368, memory_text, 1, theme->text);
+    gx_text(surface, 20, 368, memory_text, 1, theme->text);
     gx_progress(surface, (struct gfx_rect){20, 388, width - 40, 6}, used * 10,
                 theme);
 
     char uptime[16];
     format_uptime_long(uptime, sizeof(uptime));
-    gfx_text(surface, 20, 404, "Session uptime", 1, DS_TEXT_MUTED);
-    gfx_text(surface, width - 20 - gfx_text_width(uptime, 1), 404, uptime, 1,
+    gx_text(surface, 20, 404, "Session uptime", 1, theme->dim);
+    gx_text(surface, width - 20 - gx_text_width(uptime, 1), 404, uptime, 1,
              theme->text);
 
     /* What this machine cannot do is stated, not simulated. */
     gfx_fill_rect(surface,
                   (struct gfx_rect){16, 428, width - 32, 1},
                   gfx_blend(theme->border, theme->glass, 100));
-    gx_icon(surface, 18, 438, 14, GX_ICON_VOLUME, DS_TEXT_MUTED);
-    gfx_text(surface, 40, 441, "Audio: no driver", 1, DS_TEXT_MUTED);
-    gx_icon(surface, 190, 438, 14, GX_ICON_BRIGHTNESS, DS_TEXT_MUTED);
-    gfx_text(surface, 212, 441, "Brightness: none", 1, DS_TEXT_MUTED);
+    gx_icon(surface, 18, 438, 14, GX_ICON_VOLUME, theme->dim);
+    gx_text(surface, 40, 441, "Audio: no driver", 1, theme->dim);
+    gx_icon(surface, 190, 438, 14, GX_ICON_BRIGHTNESS, theme->dim);
+    gx_text(surface, 212, 441, "Brightness: none", 1, theme->dim);
 
     for (int32_t row = 0; row < height; row++) {
         uint32_t *target = control->surface.pixels +
@@ -973,15 +880,20 @@ static void draw_control(void) {
             target[column] = source[column];
         }
     }
+    control->corner_radius = DS_CC_RADIUS;
     gx_present(control);
 }
 
 static void open_control(void) {
+    /* Settings may have changed the theme since the last visit. */
+    (void)gx_prefs_load(&prefs);
+    palette = gx_theme_for(&prefs);
     control_open = true;
     control_reveal = 0;
     control_settle = 0;
     gx_show(control, true);
     gx_raise(control);
+    draw_menubar();
     printf("Desktop    : control centre opened at (%d,%d) %dx%d\n",
            control->x, control->y, control->width, control->height);
 }
@@ -992,6 +904,7 @@ static void close_control(void) {
     }
     control_open = false;
     gx_show(control, false);
+    draw_menubar();
     printf("Desktop    : control centre closed\n");
 }
 
@@ -1042,6 +955,7 @@ static void draw_menu(void) {
                     menu_hot == index, theme);
         y += MENU_ITEM_H;
     }
+    menu_window->corner_radius = DS_RADIUS_CARD;
     gx_present(menu_window);
 }
 
@@ -1087,6 +1001,7 @@ static void draw_toast(void) {
                     (struct gfx_rect){0, 0, toast->width, toast->height},
                     toast_icon, toast_title, toast_body, theme);
     gx_raise(toast);
+    toast->corner_radius = DS_RADIUS_CARD;
     gx_present(toast);
 }
 
@@ -1107,6 +1022,7 @@ static void launch(int32_t index) {
         return;
     }
     close_launcher();
+    close_control();
     if (apps[index].pid > 0) {
         activate(index);
         return;
@@ -1126,12 +1042,8 @@ static void launch(int32_t index) {
     active_pid = (uint32_t)child;
     copy_text(active_title, sizeof(active_title), apps[index].title);
     printf("Desktop    : started '%s' pid %d\n", apps[index].title, child);
-    notify(apps[index].icon, apps[index].title, "started");
     draw_dock();
     draw_menubar();
-    if (toast != NULL) {
-        draw_toast();
-    }
 }
 
 static void force_quit(int32_t index) {
@@ -1187,7 +1099,10 @@ static void reap(void) {
             }
             body[at] = '\0';
             printf("Desktop    : '%s' %s\n", apps[index].title, body);
-            notify(apps[index].icon, apps[index].title, body);
+            /* An ordinary close only needs to clear the running dot. */
+            if (!ECHOS_WEXITED(status) || ECHOS_WEXITSTATUS(status) != 0) {
+                notify(apps[index].icon, apps[index].title, body);
+            }
             apps[index].pid = 0;
             if (active_pid == (uint32_t)reaped) {
                 active_pid = 0;
@@ -1203,7 +1118,7 @@ static void reap(void) {
 
 static void set_appearance(void) {
     prefs.light = !prefs.light;
-    theme = prefs.light ? &gx_light : &gx_dark;
+    palette = gx_theme_for(&prefs);
     (void)gx_prefs_save(&prefs);
     printf("Desktop    : appearance %s saved\n", prefs.light ? "light" : "dark");
     draw_menubar();
@@ -1257,7 +1172,6 @@ static void run_action(enum action action) {
             break;
         case ACT_LAUNCHER:
             open_launcher();
-            launcher_resize();
             draw_launcher();
             break;
         case ACT_APPEARANCE:
@@ -1303,12 +1217,11 @@ static void run_action(enum action action) {
             }
             break;
         }
-        case ACT_UNAVAILABLE_CLIPBOARD:
-            notify(GX_ICON_INFO, "Clipboard",
-                   "no clipboard service in this build");
+        case ACT_TERMINAL:
+            launch(3);
             break;
-        case ACT_UNAVAILABLE_UNDO:
-            notify(GX_ICON_INFO, "Undo", "applications keep no undo history");
+        case ACT_EDITOR:
+            launch(5);
             break;
         case ACT_NONE:
         default:
@@ -1316,6 +1229,17 @@ static void run_action(enum action action) {
     }
     if (toast != NULL) {
         draw_toast();
+    }
+}
+
+static void toggle_search(void) {
+    close_menu();
+    close_control();
+    if (launcher_open) {
+        close_launcher();
+    } else {
+        open_launcher();
+        draw_launcher();
     }
 }
 
@@ -1348,6 +1272,10 @@ static void handle_menubar_event(const struct gx_event *event) {
         } else {
             open_menu(menus[index].kind, menubar_menu_rect[index].x);
         }
+        return;
+    }
+    if (gfx_rect_contains(menubar_search_rect, event->x, event->y)) {
+        toggle_search();
         return;
     }
     if (gfx_rect_contains(menubar_cc_rect, event->x, event->y)) {
@@ -1384,7 +1312,7 @@ static void handle_dock_event(const struct gx_event *event) {
             if (hot >= 0 && slots[hot].kind == DOCK_APP) {
                 set_tooltip(apps[slots[hot].app].title);
             } else if (hot >= 0 && slots[hot].kind == DOCK_LOGO) {
-                set_tooltip("Launchpad");
+                set_tooltip("Applications");
             } else {
                 set_tooltip(NULL);
             }
@@ -1401,17 +1329,12 @@ static void handle_dock_event(const struct gx_event *event) {
     if (slot == NULL) {
         return;
     }
+    set_tooltip(NULL);
+    dock_hot = -1;
+    draw_dock();
     bool right = event->key == 2;
     if (slot->kind == DOCK_LOGO) {
-        if (launcher_open) {
-            close_launcher();
-        } else {
-            close_menu();
-            close_control();
-            open_launcher();
-            launcher_resize();
-            draw_launcher();
-        }
+        toggle_search();
         return;
     }
     if (slot->kind == DOCK_APP) {
@@ -1455,7 +1378,7 @@ static void handle_launcher_event(const struct gx_event *event) {
     }
 
     if (event->type == ECHOS_GFX_EV_BUTTON && event->pressed) {
-        if (event->y >= 52 && event->y < 52 + SEARCH_H) {
+        if (event->y < LAUNCHER_HEAD) {
             return;
         }
         int32_t rows = visible_rows();
@@ -1482,7 +1405,6 @@ static void handle_launcher_event(const struct gx_event *event) {
     if (event->key == 0x0E) {
         search_backspace();
         selected_row = 0;
-        launcher_resize();
         draw_launcher();
         return;
     }
@@ -1527,7 +1449,6 @@ static void handle_launcher_event(const struct gx_event *event) {
             launcher_hot = -1;
             printf("Desktop    : launcher search '%s', %d of %d applications\n",
                    search, visible_rows(), APP_COUNT);
-            launcher_resize();
             draw_launcher();
         }
     }
@@ -1572,28 +1493,15 @@ static void handle_control_event(const struct gx_event *event) {
     if (event->type != ECHOS_GFX_EV_BUTTON || !event->pressed) {
         return;
     }
-    if (event->x >= 16 && event->x < 120 && event->y >= 142 &&
-        event->y < 176) {
-        if (prefs.light) {
-            prefs.light = false;
-            theme = &gx_dark;
+    if (event->y >= 142 && event->y < 176) {
+        bool light = event->x >= 16 && event->x < 120;
+        bool dark = event->x >= 126 && event->x < 230;
+        if ((light || dark) && prefs.light != light) {
+            prefs.light = light;
+            palette = gx_theme_for(&prefs);
             (void)gx_prefs_save(&prefs);
-            printf("Desktop    : appearance dark, accent %06x saved\n",
-                   prefs.accent);
-            draw_menubar();
-            draw_dock();
-            draw_control();
-        }
-        return;
-    }
-    if (event->x >= 126 && event->x < 230 && event->y >= 142 &&
-        event->y < 176) {
-        if (!prefs.light) {
-            prefs.light = true;
-            theme = &gx_light;
-            (void)gx_prefs_save(&prefs);
-            printf("Desktop    : appearance light, accent %06x saved\n",
-                   prefs.accent);
+            printf("Desktop    : appearance %s, accent %x saved\n",
+                   light ? "light" : "dark", prefs.accent);
             draw_menubar();
             draw_dock();
             draw_control();
@@ -1602,11 +1510,12 @@ static void handle_control_event(const struct gx_event *event) {
     }
     static const uint32_t accent_values[3] = {DS_ACCENT, DS_CYAN, DS_VIOLET};
     for (int32_t index = 0; index < 3; index++) {
-        if (event->x >= 16 + index * 44 && event->x < 46 + index * 44 &&
+        if (event->x >= 24 + index * 88 && event->x < 58 + index * 88 &&
             event->y >= 208 && event->y < 242) {
             prefs.accent = accent_values[index];
+            palette = gx_theme_for(&prefs);
             (void)gx_prefs_save(&prefs);
-            printf("Desktop    : accent %06x saved\n", prefs.accent);
+            printf("Desktop    : accent %x saved\n", prefs.accent);
             draw_control();
             draw_dock();
             notify(GX_ICON_LEAF, "Appearance",
@@ -1631,9 +1540,7 @@ int main(int argc, char **argv, char **envp) {
     }
 
     (void)gx_prefs_load(&prefs);
-    if (prefs.light) {
-        theme = &gx_light;
-    }
+    palette = gx_theme_for(&prefs);
 
     int32_t screen_width = gx_screen_width();
     int32_t screen_height = gx_screen_height();
@@ -1652,12 +1559,12 @@ int main(int argc, char **argv, char **envp) {
     }
     gx_move(menubar, 0, 0);
 
-    dock = gx_open_chrome("Dock", dock_width + 2 * DOCK_PAD, DOCK_H + 2 * DOCK_PAD);
+    dock = gx_open_chrome("Dock", dock_width, DOCK_H);
     if (dock == NULL) {
         printf("Desktop    : could not create the dock\n");
         return 1;
     }
-    gx_move(dock, dock_x - DOCK_PAD, dock_y - DOCK_PAD);
+    gx_move(dock, dock_x, dock_y);
 
     launcher = gx_open("Launcher", LAUNCHER_W,
                        LAUNCHER_HEAD + APP_COUNT * ROW_H + LAUNCHER_FOOT);
@@ -1665,11 +1572,13 @@ int main(int argc, char **argv, char **envp) {
         printf("Desktop    : could not create the launcher\n");
         return 1;
     }
-    launcher_resize();
+    /* Keep the search field stationary and the shared surface at 1:1. */
+    gx_move(launcher, (screen_width - LAUNCHER_W) / 2,
+            (screen_height - launcher->height) / 2 - 28);
     gx_show(launcher, false);
     launcher_open = false;
 
-    tooltip = gx_open("ToolTip", 180, TIP_H);
+    tooltip = gx_open_chrome("ToolTip", 128, TIP_H);
     if (tooltip == NULL) {
         printf("Desktop    : could not create the tooltip\n");
         return 1;
@@ -1689,7 +1598,7 @@ int main(int argc, char **argv, char **envp) {
 
     printf("Desktop    : user-space shell pid %d on a %dx%d screen\n", getpid(),
            gx_screen_width(), gx_screen_height());
-    printf("Desktop    : menubar at (0,0) %dx%d, File/Edit/View/Window\n",
+    printf("Desktop    : menubar at (0,0) %dx%d, File/Go/View/Window\n",
            screen_width, MENUBAR_H);
     printf("Desktop    : dock at (%d,%d) %dx%d, %d applications\n", dock_x,
            dock_y, dock_width, DOCK_H, APP_COUNT);
@@ -1741,6 +1650,16 @@ int main(int argc, char **argv, char **envp) {
 
         struct gx_event background;
         while (gx_background_poll(&background) > 0) {
+            if (background.type == ECHOS_GFX_EV_KEY && background.pressed) {
+                if (background.key == 0x39) toggle_search();
+                if (background.key == 0x11) run_action(ACT_CLOSE);
+                if (background.key == 0x32) run_action(ACT_MINIMISE);
+            }
+            if (background.type == ECHOS_GFX_EV_MOVE && dock_hot >= 0) {
+                dock_hot = -1;
+                set_tooltip(NULL);
+                draw_dock();
+            }
             if (background.type == ECHOS_GFX_EV_BUTTON && background.pressed) {
                 close_launcher();
                 close_menu();

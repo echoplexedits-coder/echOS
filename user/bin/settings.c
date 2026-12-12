@@ -47,7 +47,6 @@ enum settings_page {
     PAGE_ABOUT,
 };
 
-static const struct gx_theme *base = &gx_dark;
 static struct gx_theme theme;
 static struct gx_prefs prefs;
 static struct gx_window *window;
@@ -84,14 +83,7 @@ static void zero(void *data, uint64_t length) {
 }
 
 static void apply(void) {
-    theme = *base;
-    theme.accent = prefs.accent;
-    theme.accent_bright = gfx_blend(prefs.accent, 0xFFFFFFu, 56);
-    theme.cyan = DS_CYAN;
-    theme.violet = DS_VIOLET;
-    theme.glass = base->glass;
-    theme.glass_edge = base->glass_edge;
-    theme.mint = base->mint;
+    theme = gx_theme_for(&prefs);
 }
 
 static int32_t text_length(const char *text) {
@@ -140,15 +132,9 @@ static void format_hex(char *out, uint32_t capacity, uint32_t value,
     out[digits] = '\0';
 }
 
-static void text_bold(struct gfx_surface *surface, int32_t x, int32_t y,
-                      const char *text, uint32_t rgb) {
-    gfx_text(surface, x, y, text, 1, rgb);
-    gfx_text(surface, x + 1, y, text, 1, rgb);
-}
-
 static void save(const char *what) {
     (void)gx_prefs_save(&prefs);
-    printf("Settings   : %s, saved to /SETTINGS.CFG (%s, accent %06x)\n", what,
+    printf("Settings   : %s, saved to /SETTINGS.CFG (%s, accent %x)\n", what,
            prefs.light ? "light" : "dark", prefs.accent);
 }
 
@@ -161,9 +147,9 @@ static void card(struct gfx_surface *surface, struct gfx_rect r) {
 
 static void card_title(struct gfx_surface *surface, struct gfx_rect r,
                        const char *title, const char *value) {
-    text_bold(surface, r.x + 18, r.y + 16, title, theme.text);
+    gx_bold(surface, r.x + 18, r.y + 16, title, theme.text);
     if (value != NULL) {
-        gfx_text(surface, r.x + r.w - gfx_text_width(value, 1) - 18,
+        gx_text(surface, r.x + r.w - gx_text_width(value, 1) - 18,
                  r.y + 16, value, 1, theme.dim);
     }
     gfx_fill_rect(surface, (struct gfx_rect){r.x + 18, r.y + 36, r.w - 36, 1},
@@ -173,7 +159,7 @@ static void card_title(struct gfx_surface *surface, struct gfx_rect r,
 static void row_value(struct gfx_surface *surface, struct gfx_rect card_rect,
                       int32_t row, const char *label, const char *value) {
     int32_t y = card_rect.y + 50 + row * 24;
-    gfx_text(surface, card_rect.x + 18, y, label, 1, theme.dim);
+    gx_text(surface, card_rect.x + 18, y, label, 1, theme.dim);
     if (value != NULL) {
         gx_text_fit(surface, card_rect.x + 160, y,
                      card_rect.w - 178, value, 1, theme.text);
@@ -184,25 +170,28 @@ static void row_value(struct gfx_surface *surface, struct gfx_rect card_rect,
 
 static void draw_appearance(struct gfx_surface *surface, int32_t x, int32_t y,
                             int32_t width) {
-    gfx_text_tracked(surface, x, y, "APPEARANCE", 1, 2, theme.dim);
+    gx_bold(surface, x, y, "APPEARANCE", theme.dim);
     struct gfx_rect l = {x, y + 20, 120, 36};
     struct gfx_rect d = {x + 128, y + 20, 120, 36};
-    gx_segment(surface, l, "Light", !prefs.light, false, &theme);
-    gx_segment(surface, d, "Dark", prefs.light, false, &theme);
+    gx_segment(surface, l, "Light", prefs.light, false, &theme);
+    gx_segment(surface, d, "Dark", !prefs.light, false, &theme);
 
-    gfx_text_tracked(surface, x, y + 88, "ACCENT COLOUR", 1, 2, theme.dim);
+    gx_bold(surface, x, y + 88, "ACCENT COLOUR", theme.dim);
     for (int32_t index = 0; index < 3; index++) {
-        struct gfx_rect swatch = {x + index * 150, y + 110, 44, 44};
+        struct gfx_rect swatch = {x + index * 180, y + 110, 44, 44};
         gx_round(surface, swatch, 12, accents[index]);
+        if (hot_accent == index) {
+            gx_round_outline(surface, swatch, 12, theme.text);
+        }
         if (prefs.accent == accents[index]) {
             gx_round_outline(surface,
                              (struct gfx_rect){swatch.x - 3, swatch.y - 3,
                                                swatch.w + 6, swatch.h + 6},
                              14, theme.text);
         }
-        gfx_text(surface, swatch.x + 54, swatch.y + 10, accent_names[index],
+        gx_text(surface, swatch.x + 54, swatch.y + 10, accent_names[index],
                  1, theme.text);
-        gfx_text(surface, swatch.x + 54, swatch.y + 26,
+        gx_text(surface, swatch.x + 54, swatch.y + 26,
                  prefs.accent == accents[index] ? "selected" : "click to use",
                  1, theme.dim);
     }
@@ -210,20 +199,23 @@ static void draw_appearance(struct gfx_surface *surface, int32_t x, int32_t y,
     /* A preview of an EchOS window in the chosen appearance: the same
      * tokens the compositor uses, so the preview is not a drawing of a
      * different system. */
-    gfx_text_tracked(surface, x, y + 184, "PREVIEW", 1, 2, theme.dim);
+    gx_bold(surface, x, y + 184, "PREVIEW", theme.dim);
     struct gfx_rect sample = {x, y + 206, width - 40, 168};
     gx_round(surface, sample, DS_RADIUS_CARD,
              prefs.light ? 0xDCE3EDu : 0x0C1420u);
     struct gfx_rect win = {sample.x + 22, sample.y + 22, sample.w - 44, 122};
-    gx_shadow(surface, win, DS_RADIUS_WINDOW, 12, 90);
-    gx_round(surface, win, DS_RADIUS_WINDOW, theme.window);
-    gfx_fill_rect(surface,
-                  (struct gfx_rect){win.x + 1, win.y + 1, win.w - 2, 27},
-                  gfx_blend(theme.accent, theme.window, 34));
+    gx_shadow(surface, win, DS_RADIUS_WINDOW, 8, 25);
+    gx_round(surface, win, DS_RADIUS_WINDOW, theme.header);
+    gx_round(surface, (struct gfx_rect){win.x, win.y + 28, win.w, win.h - 28},
+             DS_RADIUS_WINDOW, theme.window);
+    gfx_fill_rect(surface, (struct gfx_rect){win.x, win.y + 28, win.w, DS_RADIUS_WINDOW},
+                  theme.window);
+    gx_round_outline(surface, win, DS_RADIUS_WINDOW, theme.border);
     gfx_disc(surface, win.x + 18, win.y + 14, 4, 0xFF5F57u);
     gfx_disc(surface, win.x + 32, win.y + 14, 4, 0xFEBF2Eu);
     gfx_disc(surface, win.x + 46, win.y + 14, 4, 0x2ACB57u);
-    gfx_text(surface, win.x + 60, win.y + 10, "Preview", 1, theme.text);
+    gx_text(surface, win.x + (win.w - gx_text_width("Preview", 1)) / 2,
+            win.y + 10, "Preview", 1, theme.text);
     gx_round(surface, (struct gfx_rect){win.x + 18, win.y + 44, 120, 12},
              6, theme.surface);
     gx_round(surface, (struct gfx_rect){win.x + 18, win.y + 64,
@@ -259,14 +251,14 @@ static void draw_display(struct gfx_surface *surface, int32_t x, int32_t y,
     card(surface, b);
     card_title(surface, b, "Window decorations", NULL);
     row_value(surface, b, 0, "Corner radius", "12 px, soft shadow");
-    row_value(surface, b, 1, "Title bar", "32 px, translucent");
+    row_value(surface, b, 1, "Title bar", "32 px, matches appearance");
     row_value(surface, b, 2, "Controls", "close, minimise, zoom");
     row_value(surface, b, 3, "Menu bar", "30 px, reserved");
 
-    gfx_text(surface, x, y + 376,
+    gx_text(surface, x, y + 376,
              "Resolution and refresh rate are fixed by the boot framebuffer.",
              1, theme.dim);
-    gfx_text(surface, x, y + 394,
+    gx_text(surface, x, y + 394,
              "This build exposes no display-mode control to ring 3.",
              1, theme.dim);
 }
@@ -350,10 +342,10 @@ static void draw_network(struct gfx_surface *surface, int32_t x, int32_t y,
         row_value(surface, b, 3, "DHCP / DNS", value);
     }
 
-    gfx_text(surface, x, y + 370,
+    gx_text(surface, x, y + 370,
              "Wi-Fi is not offered: this kernel has no wireless driver.", 1,
              theme.dim);
-    gfx_text(surface, x, y + 388,
+    gx_text(surface, x, y + 388,
              "The network cannot be reconfigured from Settings in this build.",
              1, theme.dim);
 }
@@ -387,10 +379,10 @@ static void draw_input(struct gfx_surface *surface, int32_t x, int32_t y,
     row_value(surface, b, 0, "State", value);
     row_value(surface, b, 1, "Layout", "US, no layout service in this build");
 
-    gfx_text(surface, x, y + 346,
+    gx_text(surface, x, y + 346,
              "Pointer acceleration and key repeat are hardware defaults; the",
              1, theme.dim);
-    gfx_text(surface, x, y + 364,
+    gx_text(surface, x, y + 364,
              "kernel exposes no setting for either, so none is offered here.",
              1, theme.dim);
 }
@@ -462,40 +454,25 @@ static void draw_about(struct gfx_surface *surface, int32_t x, int32_t y,
     gfx_disc(surface, x + 40, y + 40, 7, theme.accent);
     gfx_disc(surface, x + 40, y + 14, 3, theme.accent);
 
-    text_bold(surface, x + 84, y + 18, "EchOS", theme.text);
-    gfx_text(surface, x + 84, y + 36, "Aurora desktop environment", 1,
+    gx_bold(surface, x + 84, y + 18, "EchOS", theme.text);
+    gx_text(surface, x + 84, y + 36, "Aurora desktop environment", 1,
              theme.dim);
-    gfx_text(surface, x + 84, y + 52,
+    gx_text(surface, x + 84, y + 52,
              "Ring 3 compositor, native applications, no libc.", 1,
              theme.dim);
 
     gfx_fill_rect(surface, (struct gfx_rect){x, y + 96, width - 40, 1},
                   theme.border);
 
-    gfx_text_tracked(surface, x, y + 116, "DESIGN", 1, 2, theme.dim);
-    gfx_text(surface, x, y + 136,
-             "The Aurora design system: layered translucent surfaces, one", 1,
-             theme.text);
-    gfx_text(surface, x, y + 154,
-             "azure accent family, a 12 px corner radius and a small type", 1,
-             theme.text);
-    gfx_text(surface, x, y + 172,
-             "scale defined once in user/include/echos/design.h.", 1,
-             theme.text);
+    gx_bold(surface, x, y + 116, "DESKTOP", theme.dim);
+    gx_text(surface, x, y + 140, "Pacific wallpaper and six native applications", 1, theme.text);
+    gx_text(surface, x, y + 160, "Liberation Sans and Mono fonts under the SIL Open Font License",
+            1, theme.text);
 
-    gfx_text_tracked(surface, x, y + 204, "INDEPENDENCE", 1, 2, theme.dim);
-    gfx_text(surface, x, y + 224,
-             "EchOS is an original operating system. Its desktop borrows the", 1,
-             theme.text);
-    gfx_text(surface, x, y + 242,
-             "comfortable ideas of modern desktop environments -- a menu bar,", 1,
-             theme.text);
-    gfx_text(surface, x, y + 260,
-             "a floating dock and windows that feel physical -- but it is not", 1,
-             theme.text);
-    gfx_text(surface, x, y + 278,
-             "affiliated with Apple, and contains no Apple code or branding.", 1,
-             theme.text);
+    gx_bold(surface, x, y + 204, "KEYBOARD SHORTCUTS", theme.dim);
+    gx_text(surface, x, y + 228, "Ctrl+Space     Search applications", 1, theme.text);
+    gx_text(surface, x, y + 248, "Alt+M              Minimise window", 1, theme.text);
+    gx_text(surface, x, y + 268, "Alt+W              Close window", 1, theme.text);
 
     struct echos_utsname name;
     zero(&name, sizeof(name));
@@ -505,9 +482,9 @@ static void draw_about(struct gfx_surface *surface, int32_t x, int32_t y,
     append(line, sizeof(line), name.sysname);
     append(line, sizeof(line), " ");
     append(line, sizeof(line), name.release);
-    append(line, sizeof(line), "  ·  ");
+    append(line, sizeof(line), "  /  ");
     append(line, sizeof(line), name.version);
-    gfx_text(surface, x, y + 320, line, 1, theme.dim);
+    gx_text(surface, x, y + 320, line, 1, theme.dim);
 }
 
 static void draw_page(struct gfx_surface *surface, int32_t x, int32_t y,
@@ -546,9 +523,9 @@ static void redraw(void) {
     gfx_fill_rect(surface, (struct gfx_rect){0, 0, width, HEAD}, theme.header);
     gfx_fill_rect(surface, (struct gfx_rect){0, HEAD - 1, width, 1},
                   theme.border);
-    gx_icon(surface, 20, 18, 22, GX_ICON_GEAR, theme.accent_bright);
-    text_bold(surface, 50, 14, "Settings", theme.text);
-    gfx_text(surface, 50, 32, page_subtitles[page], 1, theme.dim);
+    gx_app_icon(surface, 18, 13, 32, GX_ICON_GEAR);
+    gx_bold(surface, 62, 14, "Settings", theme.text);
+    gx_text(surface, 62, 32, page_subtitles[page], 1, theme.dim);
 
     /* Sidebar. */
     gfx_fill_rect(surface,
@@ -558,7 +535,7 @@ static void redraw(void) {
                   (struct gfx_rect){SIDEBAR_W - 1, HEAD, 1,
                                     height - HEAD},
                   theme.border);
-    gfx_text_tracked(surface, 18, HEAD + 14, "SETTINGS", 1, 2, theme.dim);
+    gx_bold(surface, 18, HEAD + 14, "SETTINGS", theme.dim);
     int32_t y = HEAD + 38;
     for (int32_t index = 0; index < PAGE_COUNT; index++) {
         struct gfx_rect row = {10, y, SIDEBAR_W - 20, 34};
@@ -569,10 +546,7 @@ static void redraw(void) {
 
     int32_t content_x = SIDEBAR_W + 28;
     int32_t content_w = width - content_x - 28;
-    gfx_text_tracked(surface, content_x, HEAD + 18, "EchOS", 1, 2,
-                     theme.dim);
-    text_bold(surface, content_x, HEAD + 34, page_names[page],
-              theme.text);
+    gx_text(surface, content_x, HEAD + 26, page_names[page], 2, theme.text);
     draw_page(surface, content_x, HEAD + 74, content_w);
 
     /* Footer. */
@@ -581,10 +555,10 @@ static void redraw(void) {
                   theme.header);
     gfx_fill_rect(surface, (struct gfx_rect){0, height - FOOTER, width, 1},
                   theme.border);
-    gfx_text(surface, 18, height - 20,
+    gx_text(surface, 18, height - 20,
              "Changes are written to /SETTINGS.CFG and apply to new windows",
              1, theme.dim);
-    gfx_text(surface, width - 132, height - 20, "EchOS  ·  Aurora", 1,
+    gx_text(surface, width - 132, height - 20, "EchOS / Aurora", 1,
              theme.dim);
 
     gx_present(window);
@@ -605,7 +579,6 @@ static void choose_page(int32_t target) {
 
 static void toggle_theme(void) {
     prefs.light = !prefs.light;
-    base = prefs.light ? &gx_light : &gx_dark;
     apply();
     save("theme toggled");
 }
@@ -636,8 +609,6 @@ static void handle_event(const struct gx_event *event) {
         char ch = (char)event->character;
         if (ch == 'q') {
             exit(0);
-        } else if (ch == ' ') {
-            toggle_theme();
         } else if (ch >= '1' && ch <= '3') {
             choose_accent(ch - '1');
         }
@@ -658,9 +629,9 @@ static void handle_event(const struct gx_event *event) {
             event->y < HEAD + 74 + 154) {
             int32_t x = event->x - (SIDEBAR_W + 28);
             if (x >= 0) {
-                int32_t index = x / 150;
+                int32_t index = x / 180;
                 if (index >= 0 && index < 3 &&
-                    x - index * 150 < 44) {
+                    x - index * 180 < 44) {
                     accent = index;
                 }
             }
@@ -695,18 +666,18 @@ static void handle_event(const struct gx_event *event) {
         int32_t x = event->x - (SIDEBAR_W + 28);
         int32_t y = event->y - (HEAD + 74);
         if (y >= 20 && y < 56) {
-            if (x >= 0 && x < 120 && prefs.light) {
+            if (x >= 0 && x < 120 && !prefs.light) {
                 toggle_theme();
                 redraw();
-            } else if (x >= 128 && x < 248 && !prefs.light) {
+            } else if (x >= 128 && x < 248 && prefs.light) {
                 toggle_theme();
                 redraw();
             }
             return;
         }
         if (y >= 110 && y < 154 && x >= 0) {
-            int32_t index = x / 150;
-            if (index >= 0 && index < 3 && x - index * 150 < 44) {
+            int32_t index = x / 180;
+            if (index >= 0 && index < 3 && x - index * 180 < 44) {
                 choose_accent(index);
                 redraw();
             }
@@ -724,7 +695,6 @@ int main(int argc, char **argv, char **envp) {
         return 1;
     }
     (void)gx_prefs_load(&prefs);
-    base = prefs.light ? &gx_light : &gx_dark;
     apply();
 
     window = gx_open("Settings", SETTINGS_W, SETTINGS_H);
@@ -732,7 +702,7 @@ int main(int argc, char **argv, char **envp) {
         printf("Settings   : could not create its window (%d)\n", errno);
         return 1;
     }
-    printf("Settings   : window %ux%u, %d pages, %s mode, accent %06x\n",
+    printf("Settings   : window %ux%u, %d pages, %s mode, accent %x\n",
            SETTINGS_W, SETTINGS_H, PAGE_COUNT, prefs.light ? "light" : "dark",
            prefs.accent);
     redraw();
