@@ -1889,7 +1889,7 @@ void kmain(void) {
          * stage reports its own NETTEST verdict; nothing here can panic, so a
          * network-less or service-less environment still boots normally.
          */
-        net_runtime_test();
+        if (!live) net_runtime_test();
     }
 
     /*

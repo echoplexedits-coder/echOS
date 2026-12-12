@@ -82,6 +82,7 @@ static struct desktop_app apps[] = {
     {"System Monitor", "/BIN/MONITOR.ELF", "Inspect memory and processes", GX_ICON_ACTIVITY, 0},
     {"Terminal", "/BIN/TERMINAL.ELF", "Run shell commands", GX_ICON_TERMINAL, 0},
     {"Calculator", "/BIN/CALCULATOR.ELF", "Work with numbers", GX_ICON_CALC, 0},
+    {"Browser", "/BIN/BROWSER.ELF", "Read HTTP pages and local documents", GX_ICON_NETWORK, 0},
     {"Text Editor", "/BIN/EDITOR.ELF", "Read and edit text files", GX_ICON_EDITOR, 0},
 };
 
@@ -113,6 +114,7 @@ enum action {
     ACT_MONITOR,
     ACT_RAISE_ALL,
     ACT_TERMINAL,
+    ACT_BROWSER,
     ACT_EDITOR,
 };
 
@@ -139,6 +141,7 @@ static const struct menu_item menu_file[] = {
 static const struct menu_item menu_go[] = {
     {"Files", "", ACT_NEW_FILES, true},
     {"Terminal", "", ACT_TERMINAL, true},
+    {"Browser", "", ACT_BROWSER, true},
     {"Text Editor", "", ACT_EDITOR, true},
 };
 
@@ -168,7 +171,7 @@ struct menu_def {
 static struct menu_def menus[] = {
     {MENU_LOGO, "", menu_logo, 4, 0, 0},
     {MENU_FILE, "File", menu_file, 3, 0, 0},
-    {MENU_GO, "Go", menu_go, 3, 0, 0},
+    {MENU_GO, "Go", menu_go, 4, 0, 0},
     {MENU_VIEW, "View", menu_view, 4, 0, 0},
     {MENU_WINDOW, "Window", menu_window_items, 4, 0, 0},
 };
@@ -1220,8 +1223,11 @@ static void run_action(enum action action) {
         case ACT_TERMINAL:
             launch(3);
             break;
-        case ACT_EDITOR:
+        case ACT_BROWSER:
             launch(5);
+            break;
+        case ACT_EDITOR:
+            launch(6);
             break;
         case ACT_NONE:
         default:

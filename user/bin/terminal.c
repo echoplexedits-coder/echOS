@@ -730,6 +730,6 @@ int main(int argc, char **argv, char **envp) {
             }
             handle_event(&event);
         }
-        sleep_ms(25);
+        sleep_ms(10);
     }
 }

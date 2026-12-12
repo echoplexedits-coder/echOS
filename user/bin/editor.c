@@ -494,6 +494,6 @@ int main(int argc, char **argv, char **envp) {
             }
             handle_event(&event);
         }
-        sleep_ms(20);
+        sleep_ms(10);
     }
 }

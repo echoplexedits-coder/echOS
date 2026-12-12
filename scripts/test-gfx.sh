@@ -280,7 +280,7 @@ check("menu bar is 30 px tall", menubar is not None and int(menubar.group(2)) ==
 
 dock = find(r"dock at \((\d+),(\d+)\) (\d+)x(\d+)")
 check("dock is a floating panel", dock is not None and int(dock.group(3)) > 400)
-check("six dock tiles", log_text().count("Desktop    : tile ") >= 6)
+check("seven dock tiles", log_text().count("Desktop    : tile ") >= 7)
 
 if dock:
     dock_x, dock_y, dock_w, dock_h = (int(v) for v in dock.groups())
@@ -492,7 +492,7 @@ for query, title, shot in [
     for key in query:
         run("sendkey " + key, 0.25)
     check("Ctrl+Space finds " + title,
-          await_log(r"launcher search '%s', 1 of 6 applications" % query))
+          await_log(r"launcher search '%s', 1 of 7 applications" % query))
     run("sendkey ret", 0.6)
     check("Enter opens " + title, await_log(r"window \d+ '%s' from pid" % title))
     if title == "Terminal":

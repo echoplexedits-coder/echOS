@@ -102,3 +102,24 @@ Open, Rename, Copy and Delete. Paste refuses to overwrite an existing file.
 EchOS supports renaming within one folder. To move a file between folders,
 copy it, verify the destination and then delete the original. Only empty
 folders can be removed.
+
+## Browser
+
+Press **Ctrl+Space**, type **Browser**, then press **Enter**. Use **Ctrl+L**
+to enter a new address such as `/hello.txt`, `about:home` or an
+`http://` URL. Press **Enter** to load it. Use **Alt+Left** and
+**Alt+Right** for history, and **Page Up** and **Page Down** to scroll.
+
+For a networked live session, build with `make live-iso` and run
+
+```sh
+ECHOS_NET=1 ECHOS_ISO=build/echOS-Live.iso ECHOS_DISK=none scripts/run-qemu.sh bios
+```
+
+Use `uefi` instead of `bios` for UEFI. The live system requests a DHCP
+lease on VirtIO Ethernet. Local files work offline.
+
+Browser displays text and basic HTML links. HTTP uses port 80 and is
+unencrypted. Avoid sensitive data. HTTPS, redirects, JavaScript, CSS,
+images and forms are unsupported. Responses are limited to 32 KiB
+including headers. The browser may pause while waiting for a server.

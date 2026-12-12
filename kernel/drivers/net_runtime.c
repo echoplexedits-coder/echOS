@@ -223,7 +223,7 @@ static void test_tcp(const struct net_config *cfg) {
         return;
     }
 
-    struct net_tcp_conn conn;
+    static struct net_tcp_conn conn;
     if (!net_tcp_connect(&conn, cfg->gateway, SERVICE_TCP_PORT,
                          TIMEOUT_SERVICE_TICKS)) {
         verdict("tcp", "connect to host service", "BLOCKED");

@@ -119,12 +119,8 @@ static bool setup_queue(uint16_t queue_index, struct vring *vq, uint8_t *memory)
                 (unsigned)queue_index);
         return false;
     }
-    if (num > 256) {
-        /* The legacy queue size field is a u16 but the toolchain rings are
-         * sized for at most 256; refuse rather than overflow the ring area. */
-        num = 256;
-    }
-
+    /* Legacy queue size is read-only. The available and used ring offsets
+     * must match the device even when we publish just eight buffers. */
     if (!ring_init(vq, memory, num)) {
         kprintf("VirtIO-net: queue %u needs more ring memory than reserved\n",
                 (unsigned)queue_index);
@@ -201,6 +197,10 @@ bool virtio_net_init(void) {
         kprintf("VirtIO-net: BAR0 is not a usable I/O window\n");
         return false;
     }
+    /* Firmware may leave bus mastering disabled when booting from CD. */
+    struct pci_address address = {dev->bus, dev->slot, dev->function};
+    uint16_t command = pci_config_read16(address, 4);
+    pci_config_write32(address, 4, command | 5u);
     io_base = (uint16_t)dev->bars[0].base;
 
     /* Reset, then bring the device up through the required status ladder. */

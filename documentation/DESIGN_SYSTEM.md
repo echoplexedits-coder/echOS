@@ -116,7 +116,7 @@ all parameterised by a `struct gx_theme`:
 ## Animation
 
 There is no animation clock: the shell's loop is the clock. The launcher fades
-in over `DS_ANIM_FRAMES` (10) draws, and every panel is redrawn only when
+in over `DS_ANIM_FRAMES` (2) draws, and every panel is redrawn only when
 something changed. The compositor keeps a damage list, so a frame repaints the
 rectangles that changed, and it only rescans the whole screen when the list is
 full.

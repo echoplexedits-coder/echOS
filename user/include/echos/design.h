@@ -144,7 +144,7 @@
  * `DS_ANIM_STEP_MS` the pause between steps.
  */
 #define DS_ANIM_STEP_MS    16
-#define DS_ANIM_FRAMES     10
+#define DS_ANIM_FRAMES      2
 #define DS_ANIM_DOCK_MS   140
 #define DS_ANIM_PANEL_MS  180
 

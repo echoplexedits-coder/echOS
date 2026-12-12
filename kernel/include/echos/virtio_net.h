@@ -83,10 +83,8 @@ struct virtio_net_hdr {
  * larger; unused descriptors are simply never published. */
 #define VIRTIO_NET_QUEUE_SIZE 8
 
-/* Ring memory per queue. A 256-entry queue needs 4 KiB of descriptors plus
- * ~2.6 KiB of rings, so 16 KiB is enough for the largest legacy queue and
- * leaves the used ring page-aligned-safe. */
-#define VIRTIO_NET_RING_BYTES 16384ULL
+/* Space for 1024 legacy descriptors, both rings and page alignment. */
+#define VIRTIO_NET_RING_BYTES 32768ULL
 
 /* Driver statistics. */
 struct virtio_net_stats {

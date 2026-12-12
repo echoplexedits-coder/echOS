@@ -958,7 +958,7 @@ static void handle_tcp(const uint8_t *frame, uint64_t length, uint32_t src_ip,
             uint16_t take = payload > room ? (uint16_t)room : payload;
             kcopy(c->rx + c->rx_length, (const uint8_t *)tcp + data_offset, take);
             c->rx_length = (uint16_t)(c->rx_length + take);
-            c->rcv_nxt = seq + payload;
+            c->rcv_nxt = seq + take;
             tcp_send_segment(c, TCP_FLAG_ACK, NULL, 0, c->snd_nxt);
         } else if ((int32_t)(seq - c->rcv_nxt) < 0) {
             /* Already delivered: re-acknowledge so the peer stops retrying. */
@@ -966,7 +966,7 @@ static void handle_tcp(const uint8_t *frame, uint64_t length, uint32_t src_ip,
         }
     }
 
-    if ((flags & TCP_FLAG_FIN) != 0) {
+    if ((flags & TCP_FLAG_FIN) != 0 && seq + payload == c->rcv_nxt) {
         c->rcv_nxt = seq + payload + 1;
         c->fin = true;
         tcp_send_segment(c, TCP_FLAG_ACK, NULL, 0, c->snd_nxt);
@@ -1147,7 +1147,9 @@ bool net_udp_exchange(uint32_t dst_ip, uint16_t dst_port, uint16_t src_port,
                       void *in, uint64_t in_max, uint64_t *in_length,
                       uint32_t timeout_ticks) {
     if (!config.configured || in == NULL || in_max == 0) return false;
-    if (!net_arp_resolve(dst_ip, NULL, timeout_ticks)) return false;
+    uint32_t hop;
+    if (!net_next_hop(dst_ip, &hop) || !net_arp_resolve(hop, NULL, timeout_ticks))
+        return false;
 
     udp_rx_active = true;
     udp_rx_ready = false;
@@ -1193,10 +1195,10 @@ const char *net_tcp_state_name(enum net_tcp_state state) {
 
 static int tcp_send_segment(struct net_tcp_conn *connection, uint8_t flags,
                             const void *data, uint16_t length, uint32_t seq) {
-    if (connection == NULL || length > NET_TCP_RX_CAPACITY) return -1;
+    if (connection == NULL || length > NET_TCP_TX_CAPACITY) return -1;
 
     uint16_t seg_len = (uint16_t)(TCP_HEADER_SIZE + length);
-    uint8_t segment[TCP_HEADER_SIZE + NET_TCP_RX_CAPACITY];
+    uint8_t segment[TCP_HEADER_SIZE + NET_TCP_TX_CAPACITY];
     kzero(segment, TCP_HEADER_SIZE);
 
     struct tcp_header *tcp = (struct tcp_header *)segment;
@@ -1206,7 +1208,7 @@ static int tcp_send_segment(struct net_tcp_conn *connection, uint8_t flags,
     tcp->ack_num = (flags & TCP_FLAG_ACK) ? net_htonl(connection->rcv_nxt) : 0;
     tcp->data_offset = (uint8_t)((TCP_HEADER_SIZE / 4) << 4);
     tcp->flags = flags;
-    tcp->window = net_htons((uint16_t)NET_TCP_RX_CAPACITY);
+    tcp->window = net_htons((uint16_t)(NET_TCP_RX_CAPACITY - connection->rx_length));
     tcp->checksum = 0;
     tcp->urgent = 0;
     if (length > 0) {
@@ -1215,7 +1217,7 @@ static int tcp_send_segment(struct net_tcp_conn *connection, uint8_t flags,
     tcp->checksum = net_checksum_pseudo(config.ip, connection->remote_ip,
                                         IP_PROTO_TCP, seg_len, segment, seg_len);
 
-    uint8_t packet[IP_HEADER_SIZE + TCP_HEADER_SIZE + NET_TCP_RX_CAPACITY];
+    uint8_t packet[IP_HEADER_SIZE + TCP_HEADER_SIZE + NET_TCP_TX_CAPACITY];
     uint16_t len = ip_build(packet, connection->remote_ip, IP_PROTO_TCP,
                             segment, seg_len);
     int sent = net_send_l3(connection->remote_ip, packet, len);
@@ -1225,7 +1227,9 @@ static int tcp_send_segment(struct net_tcp_conn *connection, uint8_t flags,
 bool net_tcp_connect(struct net_tcp_conn *conn, uint32_t dst_ip,
                      uint16_t dst_port, uint32_t timeout_ticks) {
     if (!config.configured || conn == NULL) return false;
-    if (!net_arp_resolve(dst_ip, NULL, timeout_ticks)) return false;
+    uint32_t hop;
+    if (!net_next_hop(dst_ip, &hop) || !net_arp_resolve(hop, NULL, timeout_ticks))
+        return false;
 
     kzero(conn, sizeof(*conn));
     conn->state = NET_TCP_SYN_SENT;
@@ -1265,7 +1269,7 @@ bool net_tcp_connect(struct net_tcp_conn *conn, uint32_t dst_ip,
 int net_tcp_send(struct net_tcp_conn *conn, const void *data, uint64_t length,
                  uint32_t timeout_ticks) {
     if (conn == NULL || data == NULL || length == 0 ||
-        length > NET_TCP_RX_CAPACITY) {
+        length > NET_TCP_TX_CAPACITY) {
         return -1;
     }
     if (conn->state != NET_TCP_ESTABLISHED && conn->state != NET_TCP_CLOSE_WAIT) {

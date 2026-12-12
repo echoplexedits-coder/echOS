@@ -691,4 +691,12 @@ struct echos_gfx_msg {
 /* Largest payload SYS_NETUDP exchanges, including the echoed reply. */
 #define ECHOS_NETUDP_MAX 512
 
+/* Plain HTTP/1.0, one bounded GET per call. */
+#define ECHOS_HTTP_LIMIT 32768
+struct echos_http_request {
+    uint32_t ip;
+    char host[254];
+    char path[512];
+};
+
 #endif /* ECHOS_ABI_H */

@@ -92,7 +92,7 @@ static int32_t order[SERVER_WINDOWS]; /* slot indexes, bottom to top */
 static uint32_t order_count;
 static uint32_t next_id = 1;
 static uint32_t desktop_pid;
-static struct gfx_surface screen;
+static struct gfx_surface screen, wallpaper;
 static struct echos_screeninfo display;
 static bool gpu_active = false;
 /* Damage region forwarded to the GPU present path (bounding box of the last
@@ -421,21 +421,46 @@ static void paint_window(const struct server_window *w) {
     bool focused = is_focused(w);
     const struct gx_theme *theme = w->light ? &gx_light : &gx_dark;
 
+    /* A repaint entirely inside opaque content needs no frame or shadow. */
+    struct gfx_rect clip = screen.clip;
+    if (clip.x >= w->x && clip.y >= w->y && clip.x + clip.w <= w->x + w->width &&
+        clip.y + clip.h <= w->y + w->height - RADIUS) {
+        blit_client(w);
+        return;
+    }
+
     /* The drop shadow: four blended rounded rectangles, offset downwards,
      * so the window floats above the wallpaper instead of being glued to
      * it. A focused window casts a deeper shadow than a quiet one. */
     uint8_t depth = focused ? 40 : 26;
-    for (int32_t layer = 0; layer < 4; layer++) {
-        int32_t grow = SHADOW_SPREAD * (4 - layer) / 4;
-        gfx_round_rect_alpha(&screen,
-                             (struct gfx_rect){frame.x - grow,
-                                               frame.y - grow +
-                                                   SHADOW_OFFSET,
-                                               frame.w + 2 * grow,
-                                               frame.h + 2 * grow},
-                             RADIUS + grow, 0x000000u,
-                             (uint8_t)(depth * (layer + 1) / 4));
+    /* Blend only around the frame. Its opaque interior would immediately
+     * cover every layer, making most framebuffer reads unnecessary. */
+    int pad = SHADOW_SPREAD + SHADOW_OFFSET;
+    int right = frame.x + frame.w - RADIUS;
+    int edge_top = frame.y + RADIUS, edge_bottom = frame.y + frame.h - RADIUS;
+    struct gfx_rect strips[] = {
+        {frame.x-pad, frame.y-pad, frame.w+2*pad, pad+RADIUS},
+        {frame.x-pad, edge_bottom, frame.w+2*pad, pad+RADIUS},
+        {frame.x-pad, edge_top, pad+RADIUS, edge_bottom-edge_top},
+        {right, edge_top, pad+RADIUS, edge_bottom-edge_top},
+    };
+    for (int side=0; side<4; side++) {
+        struct gfx_rect edge = gfx_intersect(clip, strips[side]);
+        if (gfx_rect_empty(edge)) continue;
+        gfx_set_clip(&screen, edge);
+        for (int32_t layer = 0; layer < 4; layer++) {
+            int32_t grow = SHADOW_SPREAD * (4 - layer) / 4;
+            gfx_round_rect_alpha(&screen,
+                                 (struct gfx_rect){frame.x - grow,
+                                                   frame.y - grow +
+                                                       SHADOW_OFFSET,
+                                                   frame.w + 2 * grow,
+                                                   frame.h + 2 * grow},
+                                 RADIUS + grow, 0x000000u,
+                                 (uint8_t)(depth * (layer + 1) / 4));
+        }
     }
+    gfx_set_clip(&screen, clip);
 
     /* The body: one rounded rectangle, then the title bar painted row by
      * row so its two top corners follow the same circle. */
@@ -504,7 +529,10 @@ static void paint_window(const struct server_window *w) {
  * the damage region, or overwrite an overlapping window in another region. */
 static void paint_rect(struct gfx_rect r) {
     gfx_set_clip(&screen, r);
-    wallpaper_fill(&screen, r, screen.width, screen.height);
+    if (wallpaper.pixels)
+        gfx_blit_region(&screen, r.x, r.y, &wallpaper, r.x, r.y, r.w, r.h);
+    else
+        wallpaper_fill(&screen, r, screen.width, screen.height);
     for (uint32_t index = 0; index < order_count; index++) {
         struct server_window *w = &windows[order[index]];
         if (!w->used || !w->visible) continue;
@@ -1221,7 +1249,11 @@ static void handle_message(uint32_t pid, const struct echos_gfx_msg *message) {
                 break;
             }
             bool light = (message->flags & ECHOS_GFX_PRESENT_LIGHT) != 0;
-            add_damage(w->light == light ? client_rect(w) : frame_rect(w));
+            if (w->visible) {
+                if (w->light != light) add_damage(frame_rect(w));
+                else damage_add(&damage, client_rect(w),
+                                (struct gfx_rect){0,0,screen.width,screen.height}, 0);
+            }
             w->light = light;
             if (!decorated(w)) {
                 uint8_t radius = (uint8_t)(message->flags >> ECHOS_GFX_PRESENT_RADIUS_SHIFT);
@@ -1408,8 +1440,9 @@ static void clamp_cursor(void) {
 }
 
 static void add_cursor_damage(void) {
-    add_damage((struct gfx_rect){cursor_x - 1, cursor_y - 1, CURSOR_W + 2,
-                                 CURSOR_H + 2});
+    damage_add(&damage, (struct gfx_rect){cursor_x - 1, cursor_y - 1,
+                                          CURSOR_W + 2, CURSOR_H + 2},
+               (struct gfx_rect){0, 0, screen.width, screen.height}, 0);
 }
 
 static struct server_window *drag_window;
@@ -1520,6 +1553,11 @@ static void focus_next(void) {
 }
 
 static void handle_move(int32_t dx, int32_t dy) {
+    /* Clear the hover glyphs when leaving the title bar. */
+    struct server_window *old = hit_test(cursor_x, cursor_y);
+    if (old && decorated(old) && cursor_y < old->y && cursor_x < old->x + 84)
+        damage_add(&damage, (struct gfx_rect){old->x, old->y - TITLE_HEIGHT, 84, TITLE_HEIGHT},
+                   (struct gfx_rect){0,0,screen.width,screen.height}, 0);
     add_cursor_damage();
     cursor_x += dx;
     cursor_y -= dy; /* the hardware reports positive up */
@@ -1547,9 +1585,9 @@ static void handle_move(int32_t dx, int32_t dy) {
         int32_t client_x = cursor_x - under->x;
         int32_t client_y = cursor_y - under->y;
         bool title = cursor_y < under->y;
-        if (title) {
-            add_damage(frame_rect(under));
-        }
+        if (title && client_x < 84)
+            damage_add(&damage, (struct gfx_rect){under->x, under->y - TITLE_HEIGHT,
+                       84, TITLE_HEIGHT}, (struct gfx_rect){0,0,screen.width,screen.height}, 0);
         if (client_x >= 0 && client_y >= 0 && client_x < under->width &&
             client_y < under->height) {
             post_event(under, ECHOS_GFX_EV_MOVE, 0, buttons, 0, client_x,
@@ -1581,7 +1619,7 @@ static void handle_button(uint32_t code, bool pressed) {
             }
             return;
         }
-        focus_window(hit);
+        if (focused_window() != hit && !hit->chrome) focus_window(hit);
 
         if (decorated(hit) &&
             gfx_rect_contains(close_rect(hit), cursor_x, cursor_y)) {
@@ -1734,6 +1772,15 @@ static bool start(void) {
     gfx_wrap(&screen, (void *)ECHOS_SCREEN_BASE, (int32_t)display.width,
              (int32_t)display.height, (int32_t)display.stride);
 
+    /* Compute the static gradients once. Retain the low-memory fallback. */
+    size_t bytes = (size_t)screen.width * screen.height * sizeof(uint32_t);
+    void *cache = mmap(NULL, bytes, ECHOS_PROT_READ | ECHOS_PROT_WRITE,
+                       ECHOS_MAP_PRIVATE | ECHOS_MAP_ANONYMOUS);
+    if (cache != MAP_FAILED && cache) {
+        gfx_wrap(&wallpaper, cache, screen.width, screen.height, screen.width);
+        wallpaper_fill(&wallpaper, (struct gfx_rect){0,0,screen.width,screen.height},
+                       screen.width, screen.height);
+    }
     cursor_x = screen.width / 2;
     cursor_y = screen.height / 2;
 

@@ -226,7 +226,8 @@ bool net_udp_exchange(uint32_t dst_ip, uint16_t dst_port, uint16_t src_port,
 
 /* ---- minimal TCP client ----------------------------------------------- */
 
-#define NET_TCP_RX_CAPACITY 1400
+#define NET_TCP_TX_CAPACITY 1400
+#define NET_TCP_RX_CAPACITY 32768
 
 enum net_tcp_state {
     NET_TCP_CLOSED = 0,

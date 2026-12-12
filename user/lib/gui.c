@@ -297,6 +297,12 @@ static int send(struct echos_gfx_msg *message) {
 }
 
 static void queue_event(const struct echos_gfx_msg *message) {
+    /* Positions are absolute. Keep the newest consecutive move without
+     * collapsing across clicks, keyboard input or a change of target. */
+    if (inbox_count && (message->flags & 0xffu) == ECHOS_GFX_EV_MOVE &&
+        inbox[inbox_count-1].window == message->window &&
+        inbox[inbox_count-1].event.type == ECHOS_GFX_EV_MOVE)
+        inbox_count--;
     if (inbox_count >= GX_INBOX) {
         /* A full inbox drops the event rather than overwriting one the
          * application has not read yet. */

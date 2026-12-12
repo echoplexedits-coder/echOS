@@ -1206,6 +1206,7 @@ static void handle_click(const struct gx_event *e) {
     }
 }
 
+static bool dirty;
 static void handle_event(const struct gx_event *e) {
     if (e->type == ECHOS_GFX_EV_KEY && e->pressed) {
         handle_key(e);
@@ -1236,7 +1237,7 @@ static void handle_event(const struct gx_event *e) {
     } else {
         return;
     }
-    redraw();
+    dirty = true;
 }
 
 int main(int argc, char **argv, char **envp) {
@@ -1271,6 +1272,7 @@ int main(int argc, char **argv, char **envp) {
             }
             handle_event(&event);
         }
+        if (dirty) { redraw(); dirty = false; }
         sleep_ms(6);
     }
 }

@@ -100,6 +100,7 @@ sources="user/bin/hello.c \
          user/bin/settings.c \
          user/bin/calculator.c \
          user/bin/editor.c \
+         user/bin/browser.c \
          user/bin/terminal.c"
 
 # Link the toolkit and its font atlas only into the graphics programs.
@@ -141,7 +142,7 @@ for source in $sources; do
         *)                  "$CC" $CFLAGS -c "$source" -o "$object" ;;
     esac
     case "$name" in
-        GFXSERVER|DESKTOP|MONITOR|STRESSTEST|FILES|SETTINGS|CALCULATOR|EDITOR|TERMINAL)
+        GFXSERVER|DESKTOP|MONITOR|STRESSTEST|FILES|SETTINGS|CALCULATOR|EDITOR|TERMINAL|BROWSER)
             extra="$gui_objects" ;;
         *) extra="" ;;
     esac

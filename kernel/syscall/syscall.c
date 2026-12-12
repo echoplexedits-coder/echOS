@@ -1738,6 +1738,55 @@ void syscall_dispatch(struct interrupt_frame *frame) {
             break;
         }
 
+        case SYS_HTTPGET: {
+            /* The network stack has one TCP endpoint. Keep the buffers off
+             * the kernel stack and guard them across timer preemption. */
+            static struct net_tcp_conn conn;
+            static char response[ECHOS_HTTP_LIMIT];
+            static bool busy;
+            struct echos_http_request req;
+            if (busy) { result = -ECHOS_EAGAIN; break; }
+            if (!net_ready()) { result = -ECHOS_ENODEV; break; }
+            if (!copy_from_user(space, frame->rdi, &req, sizeof(req)) ||
+                !user_range(space, frame->rsi, sizeof(response))) {
+                result = -ECHOS_EFAULT;
+                break;
+            }
+            req.host[sizeof(req.host)-1] = req.path[sizeof(req.path)-1] = 0;
+            const char *parts[] = {"GET ", req.path, " HTTP/1.0\r\nHost: ",
+                                   req.host, "\r\nConnection: close\r\n\r\n"};
+            char request[896];
+            int len = 0;
+            bool valid = req.ip && req.host[0] && req.path[0] == '/';
+            for (int i = 0; i < 5; i++) {
+                for (const char *p = parts[i]; *p; p++) {
+                    if ((i & 1) && (*p < 33 || *p > 126)) valid = false;
+                    request[len++] = *p;
+                }
+            }
+            if (!valid) { result = -ECHOS_EINVAL; break; }
+            busy = true;
+            net_set_wait_hook(net_syscall_relax);
+            int total = 0;
+            if (net_tcp_connect(&conn, req.ip, 80, 100)) {
+                if (net_tcp_send(&conn, request, len, 100) == len) {
+                    uint64_t deadline = timer_ticks() + 500;
+                    while (total < ECHOS_HTTP_LIMIT && timer_ticks() < deadline) {
+                        int got = net_tcp_recv(&conn, response + total,
+                                               ECHOS_HTTP_LIMIT - total, 150);
+                        if (got <= 0) break;
+                        total += got;
+                    }
+                }
+                net_tcp_close(&conn, 20);
+            }
+            net_set_wait_hook(NULL);
+            result = !total ? -ECHOS_EAGAIN :
+                copy_to_user(space, frame->rsi, response, total) ? total : -ECHOS_EFAULT;
+            busy = false;
+            break;
+        }
+
         case SYS_NETDNS: {
             if (!user_range(space, frame->rsi, sizeof(uint32_t))) {
                 result = -ECHOS_EFAULT;
