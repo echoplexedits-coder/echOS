@@ -1274,9 +1274,214 @@ static void net_syscall_relax(void) {
     if ((flags & 0x200) == 0) interrupts_disable();
 }
 
+/* Wait loops may be preempted by another network caller. Keep the hook
+ * installed until the last waiter returns, or its timer would stop. */
+static unsigned net_waiters;
+static void begin_net_wait(void) {
+    if (!net_waiters++) net_set_wait_hook(net_syscall_relax);
+}
+static void end_net_wait(void) {
+    if (!--net_waiters) net_set_wait_hook(NULL);
+}
+
+/* One TCP endpoint exists in net.c. Ownership lives across syscalls and
+ * is released on reap, even after a fault or a cancelled download. */
+static struct net_tcp_conn stream;
+static struct process *stream_owner;
+static bool http_busy;
+
+void syscall_stream_release(struct process *p) {
+    if (p && stream_owner == p) {
+        net_tcp_close(&stream, 0);
+        stream_owner = NULL;
+    }
+}
+
+static int64_t stream_io(struct process *p, uint64_t op, uint64_t arg, uint64_t n) {
+    uint64_t space = process_space(p);
+    uint8_t *data = process_io_buffer(p);
+    if (op == TCP_OPEN) {
+        if (!net_ready()) return -ECHOS_ENODEV;
+        if (stream_owner || http_busy) return -ECHOS_EAGAIN;
+        if (!arg || (n != 80 && n != 443)) return -ECHOS_EINVAL;
+        stream_owner = p;
+        begin_net_wait();
+        bool ok = net_tcp_connect(&stream, arg, n, 75);
+        end_net_wait();
+        if (!ok) stream_owner = NULL;
+        return ok ? 0 : -ECHOS_EIO;
+    }
+    if (stream_owner != p) return -ECHOS_EBADF;
+    if (op == TCP_CLOSE) {
+        syscall_stream_release(p);
+        return 0;
+    }
+    if (!n || n > SYS_IO_MAX) return -ECHOS_EINVAL;
+    if (op == TCP_SEND) {
+        if (n > NET_TCP_TX_CAPACITY) n = NET_TCP_TX_CAPACITY;
+        if (!copy_from_user(space, arg, data, n)) return -ECHOS_EFAULT;
+        begin_net_wait();
+        int sent = net_tcp_send(&stream, data, n, 75);
+        end_net_wait();
+        return sent < 0 ? -ECHOS_EIO : sent;
+    }
+    if (op != TCP_RECV) return -ECHOS_EINVAL;
+    net_poll();
+    if (!stream.rx_length && !stream.fin && !stream.reset) return -ECHOS_EAGAIN;
+    if (!user_prepare_write(space, arg, n)) return -ECHOS_EFAULT;
+    int got = net_tcp_recv(&stream, data, n, 0);
+    if (got < 0) return -ECHOS_EIO;
+    return !got || copy_to_user(space, arg, data, got) ? got : -ECHOS_EFAULT;
+}
+
+static int64_t poll_events(struct process *p, uint64_t mask, uint64_t fd, uint64_t ticks) {
+    if (!mask || (mask & ~(uint64_t)(POLL_TCP | POLL_WINDOW | POLL_PIPE)) ||
+        ticks > SYS_SLEEP_MAX) return -ECHOS_EINVAL;
+    struct file_descriptor *file = NULL;
+    if (mask & POLL_PIPE) {
+        file = fd_lookup(process_fd_table(p), fd);
+        if (!file || file->kind != FD_PIPE_READ) return -ECHOS_EBADF;
+    }
+    if ((mask & POLL_TCP) && stream_owner != p) return -ECHOS_EBADF;
+    uint64_t end = timer_ticks() + ticks;
+    for (;;) {
+        int ready = 0;
+        if (mask & POLL_TCP) {
+            net_poll();
+            if (stream.rx_length || stream.reset || stream.fin) ready |= POLL_TCP;
+        }
+        if (file && pipe_read_ready(file->pipe)) ready |= POLL_PIPE;
+        if ((mask & POLL_WINDOW) && gfxipc_msg_pending(p)) ready |= POLL_WINDOW;
+        if (ready || timer_ticks() >= end) return ready;
+        thread_sleep_ticks(1);
+    }
+}
+
+static int64_t random_bytes(uint64_t space, uint64_t address, uint64_t size) {
+    if (!size || size > 64) return -ECHOS_EINVAL;
+    uint32_t features, leaf=1;
+    __asm__ volatile("cpuid" : "=c"(features), "+a"(leaf) : : "rbx", "rdx");
+    if (!(features & (1u << 30))) return -ECHOS_ENODEV;
+    uint64_t words[8];
+    for (unsigned i = 0; i < (size + 7) / 8; i++) {
+        unsigned char ok = 0;
+        for (int j = 0; j < 10 && !ok; j++)
+            __asm__ volatile("rdrand %0; setc %1" : "=r"(words[i]), "=qm"(ok) :: "cc");
+        if (!ok) return -ECHOS_EIO;
+    }
+    return copy_to_user(space, address, words, size) ? (int64_t)size : -ECHOS_EFAULT;
+}
+
+static unsigned cmos(unsigned reg) {
+    outb(0x70, reg);
+    return inb(0x71);
+}
+
+/* PC RTC in UTC. Reject inconsistent snapshots and invalid dates. */
+static int64_t rtc_seconds(void) {
+    const unsigned regs[] = {0, 2, 4, 7, 8, 9};
+    const unsigned days[] = {31,28,31,30,31,30,31,31,30,31,30,31};
+    unsigned mode = cmos(11), t[6];
+    if (cmos(10) & 128) return -ECHOS_EAGAIN;
+    for (int i = 0; i < 6; i++) t[i] = cmos(regs[i]);
+    if ((cmos(10) & 128) || t[0] != cmos(0)) return -ECHOS_EAGAIN;
+    bool pm = t[2] & 128;
+    t[2] &= 127;
+    if (!(mode & 4)) for (int i = 0; i < 6; i++) t[i] = t[i]/16*10 + t[i]%16;
+    if (!(mode & 2)) t[2] = t[2]%12 + (pm ? 12 : 0);
+    if (t[0] > 59 || t[1] > 59 || t[2] > 23 || !t[4] || t[4] > 12 ||
+        !t[3] || t[3] > days[t[4]-1] + (t[4] == 2 && !(t[5]%4)) ||
+        t[5] > 99) return -ECHOS_EIO;
+    unsigned d = 10957 + t[5]*365 + (t[5]+3)/4 + t[3]-1;
+    for (unsigned m = 1; m < t[4]; m++)
+        d += days[m-1] + (m == 2 && !(t[5]%4));
+    return (int64_t)d*86400 + t[2]*3600 + t[1]*60 + t[0];
+}
+
+/* Private file snapshots for Linux readers. Populate a fresh, non-executable
+ * mapping, then apply final permissions. The file cursor stays untouched. */
+static int64_t linux_file_map(struct process *process, struct interrupt_frame *f) {
+    uint64_t len = f->rsi, offset = f->r9, prot = f->rdx;
+    if (f->r10 != ECHOS_MAP_PRIVATE || !len || len > 2 * 1024 * 1024 ||
+        (offset & (PAGE - 1)) || !(prot & ECHOS_PROT_READ) ||
+        (prot & ~7ULL) || (prot & 6) == 6) return -ECHOS_EINVAL;
+    struct file_descriptor *fd = fd_lookup(process_fd_table(process), f->r8);
+    if (!fd || fd->kind != FD_FILE || !fd_readable(fd)) return -ECHOS_EBADF;
+    if (offset >= fd->node.size ||
+        (len - 1) / PAGE > (fd->node.size - offset - 1) / PAGE)
+        return -ECHOS_EINVAL;
+    int64_t base = sys_mmap(process, f->rdi, len, ECHOS_PROT_READ | ECHOS_PROT_WRITE,
+                            ECHOS_MAP_PRIVATE | ECHOS_MAP_ANONYMOUS);
+    if (base < 0) return base;
+    struct file_descriptor cursor = *fd;
+    cursor.offset = offset;
+    int64_t error = -ECHOS_ENOMEM;
+    for (uint64_t i = 0; i < len; i += PAGE) {
+        if (!process_handle_fault(process, 0x6, base + i)) goto fail;
+        uint64_t bytes = fd->node.size - cursor.offset;
+        if (bytes > PAGE) bytes = PAGE;
+        int64_t got = fd_read(&cursor, process_io_buffer(process), bytes);
+        if (got != (int64_t)bytes) {
+            error = -ECHOS_EIO;
+            goto fail;
+        }
+        uint8_t *dest = (uint8_t *)(uintptr_t)(base + i);
+        uint8_t *data = process_io_buffer(process);
+        for (uint64_t j = 0; j < bytes; j++) dest[j] = data[j];
+    }
+    error = sys_mprotect(process, base, len, prot);
+    if (!error) return base;
+fail:
+    process_unmap(process, base, len);
+    return error;
+}
+
+static int64_t linux_pread(struct process *process, struct interrupt_frame *f) {
+    struct file_descriptor *fd = fd_lookup(process_fd_table(process), f->rdi);
+    if (!fd || fd->kind != FD_FILE || !fd_readable(fd)) return -ECHOS_EBADF;
+    if ((int64_t)f->r10 < 0 || f->rdx > SYS_READ_MAX) return -ECHOS_EINVAL;
+    if (!f->rdx || f->r10 >= fd->node.size) return 0;
+    struct file_descriptor cursor = *fd;
+    cursor.offset = f->r10;
+    uint8_t *data = process_io_buffer(process);
+    int64_t bytes = fd_read(&cursor, data, f->rdx);
+    if (bytes > 0 && !copy_to_user(process_space(process), f->rsi, data, bytes))
+        return -ECHOS_EFAULT;
+    return bytes;
+}
+
+/* Linux x86-64 SYSCALL numbers. Translate only compatible argument
+ * layouts. Unknown calls must never fall through to the native table. */
+static int linux_number(struct interrupt_frame *frame) {
+    switch (frame->rax) {
+        case 0: return SYS_READ;
+        case 1: return SYS_WRITE;
+        case 2: return SYS_OPEN;
+        case 257: /* openat with AT_FDCWD and an absolute path */
+            if ((int32_t)frame->rdi != -100) return -1;
+            frame->rdi = frame->rsi;
+            frame->rsi = frame->rdx;
+            return SYS_OPEN;
+        case 3: return SYS_CLOSE;
+        case 9: return SYS_MMAP; /* anonymous private mappings only */
+        case 10: return SYS_MPROTECT;
+        case 11: return SYS_MUNMAP;
+        case 24: return SYS_YIELD;
+        case 35: return SYS_NANOSLEEP;
+        case 39: case 186: return SYS_GETPID;
+        case 60: case 231: return SYS_EXIT;
+        case 110: return SYS_GETPPID;
+        case 228:
+            if (frame->rdi != 1) return -1;
+            frame->rdi = ECHOS_CLOCK_MONOTONIC;
+            return SYS_CLOCKGETTIME;
+        default: return -1;
+    }
+}
+
 void syscall_dispatch(struct interrupt_frame *frame) {
     /*
-     * Vector 0x80 is ring 3's only door into the kernel. A frame claiming CPL 0
+     * Both syscall paths use a ring 3 interrupt frame. A frame claiming CPL 0
      * means the kernel called itself through the user ABI, which would skip
      * every check below, so refuse to guess what was intended.
      */
@@ -1308,7 +1513,24 @@ void syscall_dispatch(struct interrupt_frame *frame) {
 
     syscalls++;
 
-    switch (frame->rax) {
+    uint64_t number = frame->rax;
+    if (frame->error == 1) {
+        if (frame->rax == 17 ||
+            (frame->rax == 9 && !(frame->r10 & ECHOS_MAP_ANONYMOUS))) {
+            frame->rax = frame->rax == 17 ? linux_pread(process, frame)
+                                          : linux_file_map(process, frame);
+            signal_deliver_pending(frame);
+            return;
+        }
+        int translated = linux_number(frame);
+        if (translated < 0) {
+            frame->rax = (uint64_t)-ECHOS_ENOSYS;
+            signal_deliver_pending(frame);
+            return;
+        }
+        number = (uint64_t)translated;
+    }
+    switch (number) {
         case SYS_EXIT:
             syscall_exits++;
             /*
@@ -1718,9 +1940,9 @@ void syscall_dispatch(struct interrupt_frame *frame) {
             }
 
             struct net_ping_result outcome;
-            net_set_wait_hook(net_syscall_relax);
+            begin_net_wait();
             (void)net_ping(target, (uint16_t)count, 50, &outcome);
-            net_set_wait_hook(NULL);
+            end_net_wait();
 
             uint32_t hz = timer_frequency() ? timer_frequency() : 100;
             struct echos_netping report;
@@ -1738,14 +1960,25 @@ void syscall_dispatch(struct interrupt_frame *frame) {
             break;
         }
 
+        case SYS_RANDOM:
+            result = random_bytes(space, frame->rdi, frame->rsi);
+            break;
+        case SYS_RTC:
+            result = rtc_seconds();
+            break;
+        case SYS_TCP:
+            result = stream_io(process, frame->rdi, frame->rsi, frame->rdx);
+            break;
+        case SYS_POLL:
+            result = poll_events(process, frame->rdi, frame->rsi, frame->rdx);
+            break;
         case SYS_HTTPGET: {
             /* The network stack has one TCP endpoint. Keep the buffers off
              * the kernel stack and guard them across timer preemption. */
             static struct net_tcp_conn conn;
             static char response[ECHOS_HTTP_LIMIT];
-            static bool busy;
             struct echos_http_request req;
-            if (busy) { result = -ECHOS_EAGAIN; break; }
+            if (http_busy || stream_owner) { result = -ECHOS_EAGAIN; break; }
             if (!net_ready()) { result = -ECHOS_ENODEV; break; }
             if (!copy_from_user(space, frame->rdi, &req, sizeof(req)) ||
                 !user_range(space, frame->rsi, sizeof(response))) {
@@ -1765,8 +1998,8 @@ void syscall_dispatch(struct interrupt_frame *frame) {
                 }
             }
             if (!valid) { result = -ECHOS_EINVAL; break; }
-            busy = true;
-            net_set_wait_hook(net_syscall_relax);
+            http_busy = true;
+            begin_net_wait();
             int total = 0;
             if (net_tcp_connect(&conn, req.ip, 80, 100)) {
                 if (net_tcp_send(&conn, request, len, 100) == len) {
@@ -1780,10 +2013,10 @@ void syscall_dispatch(struct interrupt_frame *frame) {
                 }
                 net_tcp_close(&conn, 20);
             }
-            net_set_wait_hook(NULL);
+            end_net_wait();
             result = !total ? -ECHOS_EAGAIN :
                 copy_to_user(space, frame->rsi, response, total) ? total : -ECHOS_EFAULT;
-            busy = false;
+            http_busy = false;
             break;
         }
 
@@ -1817,9 +2050,9 @@ void syscall_dispatch(struct interrupt_frame *frame) {
             }
 
             uint32_t resolved = 0;
-            net_set_wait_hook(net_syscall_relax);
+            begin_net_wait();
             bool found = net_dns_lookup(name, &resolved, 100);
-            net_set_wait_hook(NULL);
+            end_net_wait();
 
             if (!found) {
                 result = -ECHOS_EAGAIN;
@@ -1861,11 +2094,11 @@ void syscall_dispatch(struct interrupt_frame *frame) {
             }
 
             uint64_t reply_length = 0;
-            net_set_wait_hook(net_syscall_relax);
+            begin_net_wait();
             bool exchanged = net_udp_exchange(gateway, (uint16_t)port, 47001,
                                               request, length, reply,
                                               sizeof(reply), &reply_length, 100);
-            net_set_wait_hook(NULL);
+            end_net_wait();
 
             if (!exchanged) {
                 result = -ECHOS_EAGAIN;

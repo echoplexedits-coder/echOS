@@ -245,3 +245,7 @@ uint64_t pipe_pending(const struct pipe *pipe) {
     }
     return pipe->size;
 }
+
+bool pipe_read_ready(const struct pipe *pipe) {
+    return pipe && (pipe_pending(pipe) || !pipe->writers);
+}

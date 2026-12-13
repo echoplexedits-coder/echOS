@@ -55,7 +55,24 @@ struct tss {
 } __attribute__((packed));
 
 static uint64_t gdt[GDT_ENTRY_COUNT];
-static struct tss tss;
+struct tss tss;
+_Static_assert(__builtin_offsetof(struct tss, rsp0) == 4, "SYSCALL stack offset");
+
+extern void linux_entry(void);
+
+static void set_msr(uint32_t index, uint64_t value) {
+    __asm__ volatile("wrmsr" :: "c"(index), "a"((uint32_t)value),
+                     "d"((uint32_t)(value >> 32)) : "memory");
+}
+
+static void init_linux_entry(void) {
+    uint32_t lo, hi;
+    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0xc0000080));
+    set_msr(0xc0000081, (uint64_t)GDT_KERNEL_CODE << 32); /* STAR */
+    set_msr(0xc0000082, (uint64_t)linux_entry);           /* LSTAR */
+    set_msr(0xc0000084, 0x47700); /* clear TF, IF, DF, IOPL, NT, AC */
+    set_msr(0xc0000080, ((uint64_t)hi << 32) | lo | 1); /* EFER.SCE */
+}
 
 /* Dedicated double-fault stack, and the stack used after a ring change. */
 static uint8_t double_fault_stack[16384] __attribute__((aligned(16)));
@@ -142,6 +159,7 @@ void gdt_init(void) {
     __asm__ volatile("lgdt %0" : : "m"(descriptor) : "memory");
     gdt_reload_cs();
     gdt_reload_data_segments();
+    init_linux_entry();
     __asm__ volatile("ltr %0" : : "rm"((uint16_t)GDT_TSS));
 }
 

@@ -280,7 +280,7 @@ check("menu bar is 30 px tall", menubar is not None and int(menubar.group(2)) ==
 
 dock = find(r"dock at \((\d+),(\d+)\) (\d+)x(\d+)")
 check("dock is a floating panel", dock is not None and int(dock.group(3)) > 400)
-check("seven dock tiles", log_text().count("Desktop    : tile ") >= 7)
+check("eight dock tiles", log_text().count("Desktop    : tile ") >= 8)
 
 if dock:
     dock_x, dock_y, dock_w, dock_h = (int(v) for v in dock.groups())
@@ -487,18 +487,33 @@ for query, title, shot in [
     ("cal", "Calculator", "calculator"),
     ("edi", "Text Editor", "editor"),
     ("mon", "System Monitor", "app"),
+    ("fra", "Fractal", "fractal"),
 ]:
     run("sendkey ctrl-spc", 0.7)
     for key in query:
         run("sendkey " + key, 0.25)
     check("Ctrl+Space finds " + title,
-          await_log(r"launcher search '%s', 1 of 7 applications" % query))
+          await_log(r"launcher search '%s', 1 of 8 applications" % query))
     run("sendkey ret", 0.6)
     check("Enter opens " + title, await_log(r"window \d+ '%s' from pid" % title))
+    if title == "Fractal":
+        check("module issues Linux syscalls",
+              await_log(r"Fractal +: Linux getpid, yield and ENOSYS passed"))
+        check("both cooperative workers completed",
+              await_log(r"Fractal +: zoom 1, workers rendered 200 \+ 200 rows"))
     if title == "Terminal":
         run("sendkey l", 0.25)
         run("sendkey s", 0.25)
         run("sendkey ret", 0.5)
+        for key in "linux":
+            run("sendkey " + key, 0.2)
+        run("sendkey ret", 0.6)
+        check("Linux PIE resolves a shared function",
+              await_log(r"Terminal +: Linux PIE passed"))
+        run("sendkey up", 0.25)
+        run("sendkey ret", 0.6)
+        check("Terminal history repeats the linked program",
+              log_text().count("Terminal   : Linux PIE passed") >= 2)
     screendump("frame-" + shot + ".ppm")
     run("sendkey alt-w", 0.5)
     check("Alt+W closes " + title, await_log(r"window \d+ \('%s'\) closed" % title))

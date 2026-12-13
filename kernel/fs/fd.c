@@ -277,6 +277,8 @@ int fd_close(struct fd_table *table, int64_t fd) {
     return 0;
 }
 
+static void flush_prompt(void);
+
 int64_t fd_read(struct file_descriptor *descriptor, void *buffer,
                 uint64_t length) {
     if (descriptor == NULL || buffer == NULL) {
@@ -288,6 +290,7 @@ int64_t fd_read(struct file_descriptor *descriptor, void *buffer,
 
     switch (descriptor->kind) {
         case FD_CONSOLE_IN:
+            flush_prompt();
             return console_input_read(buffer, length);
         case FD_PIPE_READ:
             return pipe_read(descriptor->pipe, buffer, length);
@@ -353,6 +356,13 @@ static void console_line_flush(struct console_line *line) {
     kprintf("%s", line->text);
     irq_restore(flags);
     line->length = 0;
+}
+
+/* Interactive prompts usually omit the newline. Publish the current
+ * process's partial line before it blocks waiting for keyboard input. */
+static void flush_prompt(void) {
+    struct process *p = process_current();
+    console_line_flush(console_line_for(p ? process_pid(p) : 0));
 }
 
 static void console_line_char(uint32_t pid, char c) {

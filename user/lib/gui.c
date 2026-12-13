@@ -537,12 +537,20 @@ void gx_close(struct gx_window *window) {
 }
 
 void gx_present(struct gx_window *window) {
+    gx_present_rect(window,(struct gfx_rect){0});
+}
+
+void gx_present_rect(struct gx_window *window, struct gfx_rect area) {
     if (window == NULL || !window->used) {
         return;
     }
     struct echos_gfx_msg request;
     zero(&request, sizeof(request));
     request.type = ECHOS_GFX_PRESENT;
+    request.x = area.x;
+    request.y = area.y;
+    request.width = area.w;
+    request.height = area.h;
     request.flags = light_frames ? ECHOS_GFX_PRESENT_LIGHT : 0;
     request.flags |= (uint32_t)window->corner_radius << ECHOS_GFX_PRESENT_RADIUS_SHIFT;
     request.window = window->id;

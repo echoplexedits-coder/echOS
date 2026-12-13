@@ -21,10 +21,17 @@ set -eu
 cd "$(dirname "$0")/.."
 . scripts/toolenv.sh
 
+size=${ECHOS_DISK_MIB:-64}
+case "$size" in 64|128|256|512|1024|2048) ;; *) echo "Unsupported disk size in MiB" >&2; exit 1;; esac
+
 IMAGE="build/testdisk.img"
 if [ "${1:-}" = live ]; then IMAGE="build/live.img"; fi
 CONTENT="build/testdisk-hello.txt"
 BIN="build/user/bin"
+if [ "${1:-}" = web-test ]; then
+    BIN=build/web-test/user/bin
+    IMAGE=build/web-test/live.img
+fi
 PROGRAMS="HELLO ARGVTEST FILETEST FAULTTEST PROCESS SPINNER FORKTEST \
          WAITTEST EXECTEST PIPETEST SLEEPTEST PROCESSTEST DIRTEST \
          INPUTTEST ORPHANTEST MMAPTEST FPUTEST BADCALL STORAGETEST \
@@ -33,7 +40,7 @@ PROGRAMS="HELLO ARGVTEST FILETEST FAULTTEST PROCESS SPINNER FORKTEST \
          SIGNALSTRESS LOOPER SHELL TOUCH MKDIR RM CP MV \
          LSPCI IP PING NSLOOKUP NETSTAT UDPTEST \
          GFXSERVER DESKTOP STRESSTEST MONITOR FILES SETTINGS CALCULATOR \
-         EDITOR TERMINAL BROWSER"
+         EDITOR TERMINAL BROWSER FETCH"
 
 if ! command -v mformat >/dev/null 2>&1 ||
    ! command -v mcopy >/dev/null 2>&1; then
@@ -43,7 +50,7 @@ fi
 
 # Always rebuild: the disk image is a build product, and a stale image would
 # test a program that no longer exists in the tree.
-scripts/build-user.sh >/dev/null
+scripts/build-user.sh "${1:-}" >/dev/null
 
 for program in $PROGRAMS; do
     if [ ! -s "$BIN/$program.ELF" ]; then
@@ -107,11 +114,12 @@ struct.pack_into('<Q', data, chosen + 8, len(data) + 0x1000)
 open(target, 'wb').write(data)
 PY
 
-truncate -s 64M "$IMAGE"
+truncate -s "${size}M" "$IMAGE"
 
 export MTOOLS_SKIP_CHECK=1
 mformat -i "$IMAGE" -F -v ECHOS ::
 mcopy -i "$IMAGE" "$CONTENT" ::HELLO.TXT
+mcopy -i "$IMAGE" "$BIN/MANDEL.SO" ::MANDEL.SO
 
 # Directory tree for the enumeration test: a nested path, an empty directory
 # and a name that does not fit in 8.3 (so it can only be found through a real
@@ -126,6 +134,7 @@ mcopy -i "$IMAGE" build/testdisk-deep.txt ::LEVEL1/LEVEL2/DEEP.TXT
 mcopy -i "$IMAGE" build/testdisk-long.txt ::LONG-FILENAME-DEMO.TXT
 
 mmd -i "$IMAGE" ::BIN
+mcopy -i "$IMAGE" "$BIN/LD.SO" "$BIN/LINUX.PIE" "$BIN/FRACTAL.PIE" ::BIN/
 mcopy -i "$IMAGE" build/testdisk-notelf.txt ::BIN/NOTELF.TXT
 mcopy -i "$IMAGE" build/testdisk-badtrunc.elf ::BIN/BADTRUNC.ELF
 mcopy -i "$IMAGE" build/testdisk-badseg.elf ::BIN/BADSEG.ELF
@@ -133,4 +142,4 @@ for program in $PROGRAMS; do
     mcopy -i "$IMAGE" "$BIN/$program.ELF" "::BIN/$program.ELF"
 done
 
-echo "built $IMAGE (64 MiB FAT32, /HELLO.TXT, /BIN with $(ls "$BIN"/*.ELF | wc -l) programs)"
+echo "built $IMAGE (${size} MiB FAT32, /HELLO.TXT, /BIN with $(ls "$BIN"/*.ELF | wc -l) programs)"

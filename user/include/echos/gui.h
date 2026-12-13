@@ -140,6 +140,7 @@ void gx_close(struct gx_window *window);
 /* Tell the server the buffer changed (a full present; the server composes it
  * exactly once per message). */
 void gx_present(struct gx_window *window);
+void gx_present_rect(struct gx_window *window, struct gfx_rect area);
 void gx_set_title(struct gx_window *window, const char *title);
 void gx_move(struct gx_window *window, int32_t x, int32_t y);
 void gx_resize(struct gx_window *window, int32_t width, int32_t height);

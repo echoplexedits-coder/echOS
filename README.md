@@ -9,8 +9,8 @@ bootloader under both legacy BIOS and UEFI, from the same kernel image.
 
 The latest desktop caches the wallpaper, combines pointer events and
 shortens window animations. Press **Ctrl+Space**, type **Browser** and
-press **Enter** to read local files or simple unencrypted HTTP pages.
-See the [desktop guide](DESKTOP_USER_GUIDE.md#browser) for network setup.
+press **Enter** to read local files and simple HTTP or HTTPS pages.
+See the [desktop guide](DESKTOP_USER_GUIDE.md#browser) for network setup and the [web milestone](documentation/WEB.md) for TLS limits and tests.
 
 ![Browser start page on echOS Live](documentation/screenshots/gfx-browser.png)
 
@@ -37,7 +37,7 @@ See the [desktop guide](DESKTOP_USER_GUIDE.md#browser) for network setup.
 | 15 / 16 | Writable storage (AHCI write path, FAT32 mutation, shell `>`/`>>`) and storage reliability (atomic append, failure-safe truncation, mount validation, LBA28/48) | implemented; the storage suites were not re-run in the session that added Milestone 19 |
 | 18 | Signals, TTY, process groups, sessions and shell job control | implemented; its suites were not re-run in the session that added Milestone 19 |
 | 19 | Graphics engine, window manager and desktop shell: surfaces, rasterisers, alpha blending, bitmap text, a software compositor (z-order, focus, decorations, damage, partial present), a panel with launcher and live counters, three applications and a save-under cursor | implemented and **tested in QEMU (BIOS)**: 72 pixel-exact boot checks on both firmwares, plus `make test-desktop`, which injects real mouse/keyboard input and compares real 1280x800 screendumps |
-| 20 | [User-space desktop](#the-user-space-desktop) with a floating Dock, searchable launcher, menu bar, Control Centre and seven native apps. The compositor and clients run in ring 3 using shared surfaces and message queues. | Tested in QEMU on BIOS and UEFI. See the [graphics checks](documentation/GRAPHICS_TESTING.md). |
+| 20 | [User-space desktop](#the-user-space-desktop) with a floating Dock, searchable launcher, menu bar, Control Centre and eight native apps. The compositor and clients run in ring 3 using shared surfaces and message queues. | Tested in QEMU on BIOS and UEFI. See the [graphics checks](documentation/GRAPHICS_TESTING.md). |
 | 21 | Project AURORA rendering performance: multi-rectangle damage tracking (disjoint regions painted independently instead of their bounding box), row-based text/blit/alpha primitives with single clip computation, graphics diagnostics (worst-frame pixels, region count) | implemented in ring 3 only; **tested in QEMU (BIOS)** with `make test-gfx`: the original 33 checks passed alongside `make test-desktop`. No visual regression. Benchmark report in documentation/performance/ |
 
 | 10 | multiprocessor scheduling and USB are still not started |
@@ -220,7 +220,7 @@ QEMU running `make test-gfx`.
 
 ![Pacific wallpaper and floating Dock](documentation/screenshots/gfx-boot.png)
 
-Press **Ctrl+Space** to search the seven installed apps. Click a running
+Press **Ctrl+Space** to search the eight installed apps. Click a running
 app in the Dock to bring its window back. **Alt+M** minimises the active
 window and **Alt+W** requests that it close.
 

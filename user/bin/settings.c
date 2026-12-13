@@ -465,7 +465,7 @@ static void draw_about(struct gfx_surface *surface, int32_t x, int32_t y,
                   theme.border);
 
     gx_bold(surface, x, y + 116, "DESKTOP", theme.dim);
-    gx_text(surface, x, y + 140, "Pacific wallpaper and seven native applications", 1, theme.text);
+    gx_text(surface, x, y + 140, "Pacific wallpaper and eight native applications", 1, theme.text);
     gx_text(surface, x, y + 160, "Liberation Sans and Mono fonts under the SIL Open Font License",
             1, theme.text);
 

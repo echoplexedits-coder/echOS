@@ -582,7 +582,54 @@ static void load_tests(void) {
           "an ELF test leaked an address space");
 }
 
+#ifdef ECHOS_FIREFOX_TEST
+__asm__(".pushsection .rodata\n"
+        "ff_start: .incbin \"build/firefox-test/firefox\"\n"
+        "ff_end:\n"
+        "ld_start: .incbin \"build/firefox-test/ld.so\"\n"
+        "ld_end:\n"
+        ".popsection\n");
+extern const uint8_t ff_start[], ff_end[], ld_start[], ld_end[];
+
+static void firefox_mapping_test(void) {
+    struct elf_source program, linker;
+    struct elf_memory_source main_mem, ld_mem;
+    elf_memory_source_init(&program, &main_mem, ff_start,
+                           (uintptr_t)ff_end - (uintptr_t)ff_start);
+    elf_memory_source_init(&linker, &ld_mem, ld_start,
+                           (uintptr_t)ld_end - (uintptr_t)ld_start);
+    uint64_t frames = vmm_user_frame_count();
+    uint64_t spaces = vmm_user_space_count();
+    struct elf_image unused;
+    check(elf_validate(&program, &unused) == ELF_ERR_TYPE,
+          "normal exec accepted a Linux binary");
+    struct elf_pair pair;
+    uint64_t space = vmm_create_space();
+    check(space != 0, "Firefox test space");
+    enum elf_status result = elf_map_pair(space, &program, &linker, &pair);
+    if (result != ELF_OK) kprintf("Firefox mapping: %s\n", elf_status_name(result));
+    check(result == ELF_OK, "Firefox ELF pair");
+    check(pair.program.phdr_address && pair.interpreter.phdr_address &&
+          pair.program.entry < pair.interpreter_base &&
+          pair.interpreter.entry >= pair.interpreter_base,
+          "Firefox entry points or program headers");
+    kprintf("Firefox mapping: %llu program pages, %llu linker pages\n",
+            pair.program.pages, pair.interpreter.pages);
+    vmm_space_destroy(space);
+    space = vmm_create_space();
+    check(space != 0 && elf_map_pair(space, &program, &program, &pair) == ELF_ERR_DYNAMIC,
+          "accepted nested interpreter");
+    vmm_space_destroy(space);
+    check(frames == vmm_user_frame_count() && spaces == vmm_user_space_count(),
+          "Firefox mapping leak");
+    kprintf("Firefox mapping: PASS (no code executed)\n");
+}
+#endif
+
 void elf_self_test(void) {
+#ifdef ECHOS_FIREFOX_TEST
+    firefox_mapping_test();
+#endif
     invalid_cases = 0;
     valid_cases = 0;
     validation_tests();

@@ -16,6 +16,7 @@ cd "$(dirname "$0")/.."
 CC="${CC:-cc}"
 LD="${LD:-ld}"
 OUT="build/user"
+if [ "${1:-}" = web-test ]; then OUT="build/web-test/user"; fi
 BIN="$OUT/bin"
 
 # Freestanding, static, position-dependent (ET_EXEC), no red zone: an
@@ -142,7 +143,14 @@ for source in $sources; do
         *)                  "$CC" $CFLAGS -c "$source" -o "$object" ;;
     esac
     case "$name" in
-        GFXSERVER|DESKTOP|MONITOR|STRESSTEST|FILES|SETTINGS|CALCULATOR|EDITOR|TERMINAL|BROWSER)
+        BROWSER)
+            "$CC" $CFLAGS -c user/web/page.c -o "$OUT/obj/page.o"
+            "$CC" $CFLAGS -c user/web/font.S -o "$OUT/obj/webfont.o"
+            "$CC" -O2 -ffreestanding -fno-stack-protector -fno-pie -mno-red-zone \
+                -ffunction-sections -fdata-sections -fno-math-errno -DNDEBUG \
+                -Iuser/include -Iinclude -Ithird_party -c user/web/raster.c -o "$OUT/obj/raster.o"
+            extra="$gui_objects $OUT/obj/page.o $OUT/obj/webfont.o $OUT/obj/raster.o --gc-sections" ;;
+        GFXSERVER|DESKTOP|MONITOR|STRESSTEST|FILES|SETTINGS|CALCULATOR|EDITOR|TERMINAL)
             extra="$gui_objects" ;;
         *) extra="" ;;
     esac
@@ -170,3 +178,44 @@ for image in "$BIN"/*.ELF; do
 done
 
 echo "built $(ls "$BIN"/*.ELF | wc -l) user programs in $BIN"
+
+"$CC" $CFLAGS -fPIC -c user/modules/mandel.c -o "$OUT/obj/mandel.o"
+"$LD" -shared --hash-style=sysv -z noexecstack -z max-page-size=4096 \
+    -o "$BIN/MANDEL.SO" "$OUT/obj/mandel.o"
+
+# Build a self-contained interpreter and a Linux ABI client of MANDEL.SO.
+interp_objects=""
+for src in user/runtime/interp.S user/runtime/interp.c user/runtime/syscall.S \
+           user/runtime/unistd.c user/runtime/string.c user/lib/module.c; do
+    obj="$OUT/obj/ld-$(basename "$src").o"
+    "$CC" $CFLAGS -fPIC -ffunction-sections -fdata-sections -c "$src" -o "$obj"
+    interp_objects="$interp_objects $obj"
+done
+"$LD" -shared -Bsymbolic --gc-sections -e _start -z noexecstack -z max-page-size=4096 \
+    -o "$BIN/LD.SO" $interp_objects
+if readelf -r "$BIN/LD.SO" | grep -q R_X86_64; then
+    echo "error: LD.SO requires self-relocation" >&2
+    exit 1
+fi
+"$CC" -c user/modules/linux-demo.S -o "$OUT/obj/linux-demo.o"
+"$LD" -pie --dynamic-linker /lib64/ld-linux-x86-64.so.2 -z noexecstack \
+    -o "$BIN/LINUX.PIE" "$OUT/obj/linux-demo.o" -L"$BIN" -l:MANDEL.SO
+
+# The desktop client imports render_row and the syscall probes at startup.
+pie_objects=""
+for src in $runtime $gui user/lib/threads.c user/lib/fiber.S user/bin/fractal.c; do
+    obj="$OUT/obj/pie-$(basename "$src").o"
+    "$CC" $CFLAGS -fPIE -ffunction-sections -fdata-sections -c "$src" -o "$obj"
+    pie_objects="$pie_objects $obj"
+done
+"$LD" -pie --gc-sections --dynamic-linker /lib64/ld-linux-x86-64.so.2 \
+    -z noexecstack -o "$BIN/FRACTAL.PIE" $pie_objects -L"$BIN" -l:MANDEL.SO
+
+scripts/build-tls.sh
+tlsflags=""
+if [ "${1:-}" = web-test ]; then
+    python3 scripts/web-roots.py "$ECHOS_WEB_TEST_CA" > "$OUT/test-root.inc"
+    tlsflags="-DWEB_TEST -I$OUT"
+fi
+"$CC" $CFLAGS -Ibuild/bearssl/inc -Iuser/web/freestanding $tlsflags -c user/web/fetch.c -o "$OUT/obj/fetch.o"
+"$LD" $LDFLAGS --gc-sections -o "$BIN/FETCH.ELF" "$OUT/obj/fetch.o" $objects build/bearssl/lib.a

@@ -29,7 +29,11 @@ typedef _Bool bool;
 #define NULL ((void *)0)
 #endif
 
+#ifndef UINT64_MAX
 #define UINT64_MAX 0xFFFFFFFFFFFFFFFFULL
+#endif
+#ifndef INT64_MAX
 #define INT64_MAX 0x7FFFFFFFFFFFFFFFLL
+#endif
 
 #endif /* ECHOS_USER_TYPES_H */

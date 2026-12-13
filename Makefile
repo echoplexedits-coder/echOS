@@ -243,3 +243,13 @@ clean:
 	rm -rf $(BUILD_DIR)
 
 -include $(shell find $(BUILD_DIR) -name '*.d' 2>/dev/null)
+
+# Isolate the optional binary fixtures from all distributable kernels.
+ifeq ($(BUILD_DIR),build/firefox-test)
+$(OBJ_DIR)/kernel/proc/elf_test.o: CFLAGS += -DECHOS_FIREFOX_TEST
+$(OBJ_DIR)/kernel/proc/elf_test.o: $(BUILD_DIR)/firefox $(BUILD_DIR)/ld.so
+endif
+
+.PHONY: test-web
+test-web: kernel tools
+	@python3 scripts/test-web.py

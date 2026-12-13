@@ -30,6 +30,8 @@
 void syscall_init(void);
 
 /* Called by the interrupt dispatcher for vector 0x80. */
+struct process;
+void syscall_stream_release(struct process *p);
 void syscall_dispatch(struct interrupt_frame *frame);
 
 struct process;

@@ -8,7 +8,15 @@ Files and settings reset on reboot. Physical hardware compatibility remains unte
 
 Verify the download using SHA256SUMS. Rebuild with `make live-iso`.
 
-This build includes shorter desktop animations, cached wallpaper and a
-native text browser. Press **Ctrl+Space**, search for **Browser** and
-press **Enter**. Use a VirtIO network adapter for plain HTTP. HTTPS and
-JavaScript are unsupported. See the [browser guide](../DESKTOP_USER_GUIDE.md#browser).
+Press **Ctrl+Space**, search for **Browser** and press **Enter**.
+Enable VirtIO Ethernet and RDRAND for HTTPS. See the
+[browser guide](../DESKTOP_USER_GUIDE.md#browser) for requirements and limits.
+
+## VMware Workstation Pro
+
+[Download the VMware package](https://raw.githubusercontent.com/echoplexedits-coder/echOS/main/downloads/echOS-VMware.zip).
+Extract all files together, open `echOS.vmx` and power on the VM.
+The package includes the same live ISO under the name `echOS-Web.iso`.
+The configuration uses BIOS, one CPU and 1 GiB RAM. Networking is
+disabled because echOS requires VirtIO Ethernet. This configuration
+has not been boot-tested in VMware.

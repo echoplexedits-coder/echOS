@@ -107,7 +107,7 @@ folders can be removed.
 
 Press **Ctrl+Space**, type **Browser**, then press **Enter**. Use **Ctrl+L**
 to enter a new address such as `/hello.txt`, `about:home` or an
-`http://` URL. Press **Enter** to load it. Use **Alt+Left** and
+`https://` URL. Press **Enter** to load it. Use **Alt+Left** and
 **Alt+Right** for history, and **Page Up** and **Page Down** to scroll.
 
 For a networked live session, build with `make live-iso` and run
@@ -119,7 +119,46 @@ ECHOS_NET=1 ECHOS_ISO=build/echOS-Live.iso ECHOS_DISK=none scripts/run-qemu.sh b
 Use `uefi` instead of `bios` for UEFI. The live system requests a DHCP
 lease on VirtIO Ethernet. Local files work offline.
 
-Browser displays text and basic HTML links. HTTP uses port 80 and is
-unencrypted. Avoid sensitive data. HTTPS, redirects, JavaScript, CSS,
-images and forms are unsupported. Responses are limited to 32 KiB
-including headers. The browser may pause while waiting for a server.
+Bare names use HTTPS. Type `http://` explicitly for an unencrypted
+page. For HTTPS, use a hostname and enable RDRAND in the VM. The
+browser verifies certificates against a small root set and needs a
+correct UTC clock. **Escape** leaves the address field or cancels a
+download. Scroll with the mouse wheel or arrow keys.
+
+The browser supports simple inline styles, links, lists, PNG and JPEG
+images. It has a 128 KiB network response limit and no JavaScript or
+forms. See [the browser implementation and tests](documentation/WEB.md).
+
+## Fractal and the expanded live disk
+
+Press **Ctrl+Space**, type **Fractal** and press **Enter**. Click inside
+the image to double the magnification. Press **Space** to reset.
+The application loads `/MANDEL.SO` from FAT32 and uses two cooperative
+workers to draw alternating rows.
+
+![Fractal in the echOS desktop](documentation/screenshots/gfx-fractal.png)
+
+To build the larger live image and boot it with 1 GiB of guest RAM, run
+
+```sh
+ECHOS_DISK_MIB=256 make live-iso
+ECHOS_MEMORY=1G ECHOS_DISK=none ECHOS_ISO=build/echOS-Live.iso scripts/run-qemu.sh bios
+```
+
+The default remains 64 MiB. The image builder accepts 64, 128, 256,
+512, 1024 or 2048 MiB for either the live filesystem or the separate
+test disk. The live filesystem occupies guest memory and resets on reboot.
+Larger disk images need additional RAM. Only 64 and 256 MiB have been
+tested here. See [compatibility status](documentation/FIREFOX.md).
+
+## Terminal history and Linux compatibility test
+
+Open **Terminal**, type `linux` and press **Enter** to run the bundled
+dynamically linked executable. A successful result verifies shared
+function calls, file reads and private memory mapping. This command
+runs a single test program. Firefox is still unavailable.
+
+**Up** and **Down** browse the last 32 commands in the current session.
+Press **Down** past the newest entry to restore your unfinished input.
+
+![Linux compatibility test in Terminal](documentation/screenshots/gfx-linux.png)

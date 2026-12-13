@@ -16,9 +16,12 @@ cd "$(dirname "$0")/.."
 . scripts/toolenv.sh
 
 BUILD_DIR="build"
+if [ "${1:-}" = firefox-test ]; then BUILD_DIR=build/firefox-test; fi
+if [ "${1:-}" = web-test ]; then BUILD_DIR=build/web-test; set -- live; fi
 ISO="$BUILD_DIR/echos.iso"
 ISO_ROOT="$BUILD_DIR/iso_root"
 KERNEL="$BUILD_DIR/echos.elf"
+if [ "$BUILD_DIR" = build/web-test ]; then KERNEL=build/echos.elf; fi
 if [ "${1:-}" = live ]; then
     ISO="$BUILD_DIR/echOS-Live.iso"
     ISO_ROOT="$BUILD_DIR/live_root"
@@ -41,7 +44,7 @@ rm -rf "$ISO_ROOT"
 mkdir -p "$ISO_ROOT/boot/limine" "$ISO_ROOT/EFI/BOOT"
 
 if [ "${1:-}" = live ]; then
-    cp build/live.img "$ISO_ROOT/boot/live.img"
+    cp "$BUILD_DIR/live.img" "$ISO_ROOT/boot/live.img"
     cat > "$ISO_ROOT/boot/limine.conf" <<'CONF'
 timeout: 1
 

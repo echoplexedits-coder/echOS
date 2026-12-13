@@ -75,9 +75,9 @@ qemu_pid=$!
 
 waited=0
 # The boot self-tests run before the shell entry and take well over 90 s of
-    # wall time under TCG, so this wait covers the whole run plus startup.
-    while [ "$waited" -lt 660 ]; do
-    if [ -f "$LOG" ] && grep -q "echos:/> " "$LOG" 2>/dev/null; then
+# wall time under TCG, so this wait covers the whole run plus startup.
+while [ "$waited" -lt 660 ]; do
+    if [ -f "$LOG" ] && grep -Fq "echos:/> " "$LOG" 2>/dev/null; then
         break
     fi
     if ! kill -0 "$qemu_pid" 2>/dev/null; then
@@ -86,7 +86,7 @@ waited=0
     sleep 0.5
     waited=$((waited + 1))
 done
-if ! grep -q "echos:/> " "$LOG" 2>/dev/null; then
+if ! grep -Fq "echos:/> " "$LOG" 2>/dev/null; then
     echo "FAIL: the shell never reached a prompt"
     tail -n 25 "$LOG" 2>/dev/null || true
     exit 1
@@ -133,8 +133,8 @@ def send(connection, text):
         name = key_name(character)
         if name is None:
             sys.exit("no QEMU key name for %r" % character)
-        connection.sendall(("sendkey %s\n" % name).encode())
-        time.sleep(0.035)
+        connection.sendall(("sendkey %s 20\n" % name).encode())
+        time.sleep(0.12)
     time.sleep(0.25)
 
 def log_text():

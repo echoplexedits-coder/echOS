@@ -5,7 +5,7 @@
 #include <echos/types.h>
 
 /*
- * What this loader supports, and nothing else:
+ * Normal process execution supports:
  *
  *   - ELF64, little-endian, x86_64 (EM_X86_64), ET_EXEC, statically linked
  *   - PT_LOAD segments only; a PT_INTERP or PT_DYNAMIC means the file needs a
@@ -34,6 +34,7 @@
 #define ELF_OSABI_LINUX 3
 
 #define ELF_TYPE_EXEC 2
+#define ELF_TYPE_DYN 3
 #define ELF_MACHINE_X86_64 62
 #define ELF_HEADER_SIZE 64
 #define ELF_PROGRAM_HEADER_SIZE 56
@@ -109,6 +110,18 @@ struct elf_image {
     uint64_t phdr_count;   /* e_phnum (0 when the phdrs are not mapped)      */
     uint64_t phdr_size;    /* e_phentsize (0 when the phdrs are not mapped)  */
 };
+
+/* Mapping only. The caller supplies the Linux x86-64 interpreter, owns
+ * the fresh space and must destroy it on any failure. No relocation or
+ * transfer of control takes place here. */
+struct elf_pair {
+    struct elf_image program;
+    struct elf_image interpreter;
+    uint64_t interpreter_base;
+};
+enum elf_status elf_map_pair(uint64_t space, const struct elf_source *program,
+                             const struct elf_source *interpreter,
+                             struct elf_pair *pair);
 
 /*
  * Load `source` into the (freshly created, user-half-empty) address space

@@ -1,25 +1,23 @@
-/* A bounded, text-only HTTP and local document reader. */
+/* Ring 3 browser. Only the worker touches the network. */
+#include "../web/page.h"
 #include <echos/gui.h>
 #include <echos/unistd.h>
-#include <echos/netutil.h>
+#include <echos/web.h>
 #include <echos/string.h>
 #include <echos/runtime.h>
 
 #define URL 512
-#define ROWS 18
-#define MAX_LINES 640
+#define ROWS 410
 #define HISTORY 24
 static struct gx_window *win;
 static struct gx_theme theme;
 static char addresses[HISTORY][URL], input[URL], body[ECHOS_HTTP_LIMIT+1];
-static struct line { char text[128], link[URL]; bool heading; } lines[MAX_LINES];
-static int count, first, current, last;
+static int first, current, last;
 static bool editing;
 static const char *status;
 
-static void paint(void) {
+static void toolbar(void) {
     struct gfx_surface *s = &win->surface;
-    gfx_fill(s, theme.window);
     gfx_fill_rect(s,(struct gfx_rect){0,0,840,60},theme.header);
     const char *buttons[] = {"<",">","Home","Reload"};
     for (int i=0;i<4;i++)
@@ -31,133 +29,27 @@ static void paint(void) {
     gx_text_fit(s,286,26,460,field,1,theme.text);
     if (editing) gfx_fill_rect(s,(struct gfx_rect){287+gx_text_width(field,1),22,1,16},theme.accent);
     gx_button(s,(struct gfx_rect){770,13,58,34},"Go",false,true,&theme);
-    for (int i=0;i<ROWS && i+first<count;i++) {
-        struct line *l = &lines[i+first];
-        gx_text_fit(s,38,83+i*24,760,l->text,l->heading?2:1,l->link[0]?theme.accent:theme.text);
-    }
-    if (count>ROWS)
-        gx_round(s,(struct gfx_rect){826,70+first*432/count,5,ROWS*432/count},2,theme.border);
+}
+
+static void paint(void) {
+    struct gfx_surface *s=&win->surface;
+    toolbar();
+    page_draw(s,first);
     gfx_fill_rect(s,(struct gfx_rect){0,510,840,34},theme.header);
     gx_text_fit(s,18,523,570,status,1,theme.dim);
     gx_text(s,611,523,"Ctrl+L   Address      PgUp / PgDn",1,theme.dim);
     gx_present(win);
 }
 
-static bool starts(const char *p,const char *s) {
-    while (*s) {
-        char c=*p++;
-        if (c>='A' && c<='Z') c+=32;
-        if (c!=*s++) return false;
-    }
-    return true;
-}
-
-static void resolve(char *out,const char *href) {
-    const char *base=addresses[current];
-    int n=0;
-    if (!*href || *href=='#') return;
-    if (starts(href,"//")) { base="http:"; n=5; }
-    else if (!starts(href,"http:") && !starts(href,"https:")) {
-        if (starts(base,"http://") && *href=='/') {
-            n=7;
-            while (base[n] && base[n]!='/') n++;
-        } else if (*href!='/') {
-            n=strlen(base);
-            while (n && base[n-1]!='/') n--;
-            if (n==7 && starts(base,"http://")) {
-                n=strlen(base);
-                if (n+1+strlen(href)>=URL) return;
-                memcpy(out,base,n);
-                out[n++]='/';
-                strlcpy(out+n,href,URL-n);
-                return;
-            }
-        }
-    }
-    if (n+strlen(href)>=URL) return;
-    memcpy(out,base,n);
-    strlcpy(out+n,href,URL-n);
-}
-
-/* Split at block boundaries and links. Hidden content never executes. */
-static void layout(const char *p,bool html) {
-    char link[URL]="";
-    int used=0, width=0;
-    bool heading=false;
-    memset(lines,0,sizeof(lines));
-    count=first=0;
-    while (*p && count<MAX_LINES) {
-        if (html && *p=='<') {
-            const char *tag=++p;
-            while (*p && *p!='>') p++;
-            if (!*p) break;
-            p++;
-            if (starts(tag,"script") || starts(tag,"style") || starts(tag,"head>")) {
-                const char *end=starts(tag,"script")?"</script>":starts(tag,"style")?"</style>":"</head>";
-                while (*p && !starts(p,end)) p++;
-                if (*p) p+=strlen(end);
-                continue;
-            }
-            bool anchor=starts(tag,"a ");
-            if (anchor || starts(tag,"/a>") || starts(tag,"h1") || starts(tag,"h2") ||
-                starts(tag,"/h") || starts(tag,"p>") || starts(tag,"/p") ||
-                starts(tag,"br") || starts(tag,"li") || starts(tag,"div")) {
-                if (used) count++;
-                used=width=0;
-                heading=starts(tag,"h1") || starts(tag,"h2");
-            }
-            if (starts(tag,"/a>")) link[0]=0;
-            if (anchor) {
-                link[0]=0;
-                while (tag<p && !starts(tag,"href=")) tag++;
-                if (p-tag>5) {
-                    tag+=5;
-                    char quote=(*tag=='"' || *tag==39)?*tag++:' ';
-                    char href[URL];
-                    int n=0;
-                    while (tag<p && *tag!=quote && *tag!='>' && n<URL-1) href[n++]=*tag++;
-                    href[n]=0;
-                    resolve(link,href);
-                }
-            }
-            continue;
-        }
-        char c=*p++;
-        if (!html && c=='\n') { count++; used=width=0; continue; }
-        if (html && c=='&') {
-            if (starts(p,"amp;")) { c='&'; p+=4; }
-            else if (starts(p,"lt;")) { c='<'; p+=3; }
-            else if (starts(p,"gt;")) { c='>'; p+=3; }
-            else if (starts(p,"nbsp;")) { c=' '; p+=5; }
-        }
-        if (c<32 || c>126) c=' ';
-        if (html && c==' ' && (!used || lines[count].text[used-1]==' ')) continue;
-        char glyph[]={c,0};
-        int advance=gx_text_width(glyph,heading?2:1);
-        if (used==127 || width+advance>752) {
-            if (++count==MAX_LINES) break;
-            used=width=0;
-        }
-        if (!used) {
-            strlcpy(lines[count].link,link,URL);
-            lines[count].heading=heading;
-        }
-        lines[count].text[used++]=c;
-        width+=advance;
-    }
-    if (used && count<MAX_LINES) count++;
-    if (count==MAX_LINES) status="Display limit reached";
-}
-
 static const char *fetch(void) {
     const char *url=addresses[current];
     if (!strcmp(url,"about:home")) {
-        status="Start page   /   Text browser";
-        return "<h1>Explore echOS</h1><p>Choose a page or press Ctrl+L to enter an address.</p>"
+        status="Start page   /   echOS Browser";
+        return "<h1 style='background-color:#eaf2ff;color:#184790;padding:14px'>Explore echOS</h1><p>Choose a page or press Ctrl+L to enter an address.</p>"
                "<h2>On this computer</h2><a href='/HELLO.TXT'>Welcome document</a>"
                "<a href='/LONG-FILENAME-DEMO.TXT'>Long filename example</a>"
-               "<h2>On the web</h2><a href='http://example.com/'>Example Domain</a>"
-               "<p>Connect a VirtIO network adapter for HTTP. HTTPS and scripts are unsupported.</p>";
+               "<h2>On the web</h2><a href='https://example.com/'>Example Domain</a>"
+               "<p>HTTPS requires VirtIO networking and RDRAND. Scripts are disabled.</p>";
     }
     if (*url=='/') {
         int fd=open(url,O_RDONLY);
@@ -178,48 +70,133 @@ static const char *fetch(void) {
         status=n==ECHOS_HTTP_LIMIT?"Local file limit reached":"Local document";
         return body;
     }
-    if (!starts(url,"http://")) return "Use http://, a local path or about:home. HTTPS is unavailable.";
-    struct echos_http_request req={0};
-    url+=7;
-    int n=0;
-    while (*url && *url!='/') {
-        if (n==253 || *url==':' || *url==' ') return "Enter a hostname without a port.";
-        req.host[n++]=*url++;
+    return "Use https://, http://, a local path or about:home.";
+}
+
+static struct web_reply reply;
+static int worker, channel=-1, received;
+static bool queued;
+static int pending_image=-1, next_image;
+
+static void cancel_download(void) {
+    queued=false;
+    pending_image=-1;
+    next_image=0;
+    page_clear();
+    if (channel>=0) close(channel);
+    channel=-1;
+    if (worker>0) kill(worker,SIGKILL);
+}
+
+static bool download(const char *url, bool image) {
+    /* One atomic request fits the 1 KiB pipe. Avoid exposing the unused
+     * tail of an address when forking a new fetch process. */
+    struct web_request request={.image=image};
+    strlcpy(request.url,url,sizeof(request.url));
+    int in[2], out[2];
+    if (pipe(in)) return false;
+    if (pipe(out)) { close(in[0]); close(in[1]); return false; }
+    int pid=fork();
+    if (!pid) {
+        if (dup2(in[0],0)<0 || dup2(out[1],1)<0) exit(126);
+        close(in[0]); close(in[1]); close(out[0]); close(out[1]);
+        char *args[]={"/BIN/FETCH.ELF",NULL};
+        execv(args[0],args);
+        exit(127);
     }
-    if (!n) return "Missing hostname.";
-    strlcpy(req.path,*url?url:"/",sizeof(req.path));
-    req.ip=echos_parse_ip(req.host);
-    if (!req.ip && echos_syscall3(SYS_NETDNS,(long)req.host,(long)&req.ip,0))
-        return "No DNS answer. Check the VirtIO network adapter and address.";
-    long size=echos_syscall3(SYS_HTTPGET,(long)&req,(long)body,0);
-    if (size<=0) return "No HTTP response. Check the network and address.";
-    body[size]=0;
-    char *p=body;
-    while (*p && !starts(p,"\r\n\r\n")) p++;
-    if (!*p || !starts(body,"http/")) return "Incomplete HTTP response.";
-    status=size==ECHOS_HTTP_LIMIT?"HTTP   /   First 32 KiB only":"HTTP   /   Unencrypted";
-    return p+4;
+    close(in[0]); close(out[1]);
+    bool ok=pid>0 && write(in[1],&request,sizeof(request))==sizeof(request);
+    close(in[1]);
+    if (pid>0) worker=pid;
+    if (!ok) { close(out[0]); return false; }
+    channel=out[0];
+    received=0;
+    return true;
+}
+
+static void show(const char *page, bool html) {
+    int count=page_layout(page,addresses[current],html);
+    paint();
+    printf("Browser    : rendered %d lines, %s\n",count,status);
 }
 
 static void load(void) {
+    cancel_download();
     editing=false;
-    count=first=0;
+    first=0;
     status="Loading...";
     paint();
+    const char *url=addresses[current];
+    if (starts(url,"https://") || starts(url,"http://")) {
+        if (worker) { queued=true; return; }
+        if (download(url,false)) return;
+        status="Page unavailable";
+        show("Could not start download.",false);
+        return;
+    }
     status="Page unavailable";
     const char *page=fetch();
-    layout(page,*addresses[current]!='/' || *page=='<');
-    paint();
-    printf("Browser    : rendered %d lines, %s\n",count,status);
+    show(page,*url!='/' || *page=='<');
+}
+
+static void complete(void) {
+    close(channel);
+    channel=-1;
+    bool bad=received < (int)__builtin_offsetof(struct web_reply,bytes)+1 ||
+        reply.length<0 || reply.length>WEB_LIMIT ||
+        received!=(int)__builtin_offsetof(struct web_reply,bytes)+reply.length+1;
+    if (pending_image>=0) {
+        struct picture *pic=&resources[pending_image].image;
+        pending_image=-1;
+        if (!bad && !reply.error[0] && picture_load(pic,reply.bytes,reply.length)) {
+            first=page_scroll(first);
+            page_draw(&win->surface,first);
+            gx_present_rect(win,(struct gfx_rect){0,60,840,PAGE_HEIGHT});
+            printf("Browser    : inline image %dx%d decoded\n",pic->width,pic->height);
+        }
+        return;
+    }
+    status="Page unavailable";
+    if (bad) {
+        show("Download interrupted.",false);
+    } else if (reply.error[0]) show(reply.error,false);
+    else {
+        strlcpy(addresses[current],reply.url,URL);
+        status=reply.tls?"HTTPS   /   TLS 1.2 verified":"HTTP   /   Unencrypted";
+        show(reply.bytes,true);
+    }
+}
+
+static void pump(void) {
+    if (worker) {
+        uint64_t code;
+        int done=waitpid_flags(worker,&code,ECHOS_WNOHANG);
+        if (done==worker || (done<0 && errno==ECHOS_ECHILD)) {
+            worker=0;
+            if (queued) load();
+        }
+    }
+    if (!worker && channel<0 && next_image<image_count) {
+        int i=next_image++;
+        if (download(resources[i].url,true)) pending_image=i;
+    }
+    int events=POLL_WINDOW | (channel>=0?POLL_PIPE:0);
+    int ready=poll(events,channel,1);
+    if (ready>0 && (ready&POLL_PIPE)) {
+        int room=sizeof(reply)-received;
+        int got=read(channel,(char *)&reply+received,room>1024?1024:room);
+        if (got>0) received+=got;
+        else complete();
+    }
 }
 
 static void visit(const char *url) {
     if (!*url) return;
     char normalized[URL];
     if (!starts(url,"about:") && !starts(url,"http:") && !starts(url,"https:") && *url!='/') {
-        if (strlen(url)+7 >= URL) return;
-        strlcpy(normalized,"http://",URL);
-        strlcpy(normalized+7,url,URL-7);
+        if (strlen(url)+8 >= URL) return;
+        strlcpy(normalized,"https://",URL);
+        strlcpy(normalized+8,url,URL-8);
         url=normalized;
     }
     if (current==HISTORY-1) {
@@ -243,7 +220,7 @@ static void action(int button) {
 
 int main(int argc,char **argv,char **envp) {
     (void)argc; (void)argv; (void)envp;
-    if (gx_connect()) return 1;
+    if (!raster_init() || gx_connect()) return 1;
     struct gx_prefs prefs;
     gx_prefs_load(&prefs);
     theme=gx_theme_for(&prefs);
@@ -254,27 +231,35 @@ int main(int argc,char **argv,char **envp) {
     for (;;) {
         struct gx_event e;
         while (gx_poll(win,&e)>0) {
-            if (e.type==ECHOS_GFX_EV_CLOSE) { gx_close(win); return 0; }
-            if (e.type==ECHOS_GFX_EV_WHEEL) first+=e.pressed?3:-3;
+            if (e.type==ECHOS_GFX_EV_CLOSE) { cancel_download(); raster_close(); gx_close(win); return 0; }
+            int before=first;
+            if (e.type==ECHOS_GFX_EV_WHEEL) first+=e.pressed?72:-72;
             else if (e.type==ECHOS_GFX_EV_BUTTON && e.pressed && e.key==1) {
                 if (e.y>=13 && e.y<47) {
                     if (e.x>=274 && e.x<762) { editing=true; input[0]=0; }
                     else if (e.x>=770) action(4);
                     else if (e.x>=10 && e.x<266) action((e.x-10)/64);
-                } else if (e.y>=76 && e.y<508) {
-                    int row=first+(e.y-76)/24;
-                    if (row<count && lines[row].link[0]) visit(lines[row].link);
+                } else if (e.y>=60 && e.y<510) {
+                    const char *link=page_link(e.x,e.y,first);
+                    if (link) visit(link);
                 }
             } else if (e.type==ECHOS_GFX_EV_KEY && e.pressed) {
                 int len=strlen(input);
                 if ((e.mods&4) && e.key==0x26) { editing=true; input[0]=0; }
-                else if (e.key==1) editing=false;
+                else if (e.key==1) {
+                    if (!editing && (worker || channel>=0)) {
+                        cancel_download();
+                        status="Cancelled";
+                        paint();
+                    }
+                    editing=false;
+                }
                 else if (e.key==0x1c && editing) visit(input);
                 else if (e.key==0x0e && editing && len) input[len-1]=0;
                 else if (e.key==0x49) first-=ROWS;
                 else if (e.key==0x51) first+=ROWS;
-                else if (e.key==0x48) first--;
-                else if (e.key==0x50) first++;
+                else if (e.key==0x48) first-=32;
+                else if (e.key==0x50) first+=32;
                 else if ((e.mods&8) && e.key==0x4b) action(0);
                 else if ((e.mods&8) && e.key==0x4d) action(1);
                 else if (editing && e.character>=32 && e.character<127 && len<URL-1) {
@@ -282,10 +267,15 @@ int main(int argc,char **argv,char **envp) {
                     input[len+1]=0;
                 }
             } else continue;
-            if (first>count-ROWS) first=count-ROWS;
-            if (first<0) first=0;
-            paint();
+            first=page_scroll(first);
+            if (before!=first) {
+                page_draw(&win->surface,first);
+                gx_present_rect(win,(struct gfx_rect){0,60,840,PAGE_HEIGHT});
+            } else {
+                toolbar();
+                gx_present_rect(win,(struct gfx_rect){0,0,840,60});
+            }
         }
-        sleep_ms(10);
+        pump();
     }
 }

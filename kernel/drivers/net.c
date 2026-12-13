@@ -1310,6 +1310,8 @@ int net_tcp_recv(struct net_tcp_conn *conn, void *buffer, uint64_t max,
                 conn->rx[i - take] = conn->rx[i];
             }
             conn->rx_length = (uint16_t)(conn->rx_length - take);
+            if (!conn->fin && !conn->reset && take >= 512)
+                tcp_send_segment(conn, TCP_FLAG_ACK, NULL, 0, conn->snd_nxt);
             return (int)take;
         }
         if (conn->reset) return -1;

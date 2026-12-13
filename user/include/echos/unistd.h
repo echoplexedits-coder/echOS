@@ -139,6 +139,10 @@ int screen_map(void);
 /* One PS/2 event for the graphics server: 1 stored, 0 when none is waiting. */
 int input_poll(struct echos_input_event *event);
 
+/* Non-consuming echOS readiness mask. pipe_fd is ignored unless POLL_PIPE
+ * is set. A zero timeout probes once. Returns ready bits, zero, or -1. */
+int poll(unsigned events, int pipe_fd, uint64_t timeout_ticks);
+
 /*
  * Wait until an event is queued instead of polling for one. Returns 1 with the
  * event, 0 when `ticks` passed or one of the caller's own messages is waiting

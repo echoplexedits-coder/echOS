@@ -167,7 +167,7 @@
 #define AT_PHENT  4 /* size of one program header entry                  */
 #define AT_PHNUM  5 /* number of program header entries                  */
 #define AT_PAGESZ 6 /* page size (4096)                                  */
-#define AT_BASE   7 /* interpreter base: 0, there is no dynamic linker   */
+#define AT_BASE   7 /* interpreter base, zero for a static image   */
 #define AT_ENTRY  9 /* entry point of the program                        */
 
 /* ------------------------------------------------------------------------- */
@@ -693,6 +693,8 @@ struct echos_gfx_msg {
 
 /* Plain HTTP/1.0, one bounded GET per call. */
 #define ECHOS_HTTP_LIMIT 32768
+enum { TCP_OPEN, TCP_SEND, TCP_RECV, TCP_CLOSE };
+enum { POLL_WINDOW = 1, POLL_TCP = 2, POLL_PIPE = 4 };
 struct echos_http_request {
     uint32_t ip;
     char host[254];

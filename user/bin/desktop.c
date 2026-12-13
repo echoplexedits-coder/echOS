@@ -84,6 +84,7 @@ static struct desktop_app apps[] = {
     {"Calculator", "/BIN/CALCULATOR.ELF", "Work with numbers", GX_ICON_CALC, 0},
     {"Browser", "/BIN/BROWSER.ELF", "Read HTTP pages and local documents", GX_ICON_NETWORK, 0},
     {"Text Editor", "/BIN/EDITOR.ELF", "Read and edit text files", GX_ICON_EDITOR, 0},
+    {"Fractal", "/BIN/FRACTAL.PIE", "Explore the Mandelbrot set", GX_ICON_LEAF, 0},
 };
 
 #define APP_COUNT ((int32_t)(sizeof(apps) / sizeof(apps[0])))
@@ -116,6 +117,7 @@ enum action {
     ACT_TERMINAL,
     ACT_BROWSER,
     ACT_EDITOR,
+    ACT_FRACTAL,
 };
 
 struct menu_item {
@@ -143,6 +145,7 @@ static const struct menu_item menu_go[] = {
     {"Terminal", "", ACT_TERMINAL, true},
     {"Browser", "", ACT_BROWSER, true},
     {"Text Editor", "", ACT_EDITOR, true},
+    {"Fractal", "", ACT_FRACTAL, true},
 };
 
 static const struct menu_item menu_view[] = {
@@ -1225,6 +1228,9 @@ static void run_action(enum action action) {
             break;
         case ACT_BROWSER:
             launch(5);
+            break;
+        case ACT_FRACTAL:
+            launch(7);
             break;
         case ACT_EDITOR:
             launch(6);

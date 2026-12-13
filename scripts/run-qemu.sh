@@ -53,7 +53,7 @@ case "$RESOLUTION" in
         exit 1 ;;
 esac
 
-set -- -M q35 -m "$MEMORY" -cdrom "$ISO" -boot d -serial "$SERIAL"
+set -- -cpu "${ECHOS_CPU:-qemu64,+rdrand}" -M q35 -m "$MEMORY" -cdrom "$ISO" -boot d -serial "$SERIAL"
 # QEMU's standard VGA comes up at 1280 x 800 with a 32-bit framebuffer the
 # kernel can hand to the graphics server. Asking for another size is a global
 # property on the device, which only the non-default case needs: some initial

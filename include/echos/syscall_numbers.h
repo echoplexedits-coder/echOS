@@ -104,6 +104,10 @@
 #define SYS_GPUAVAILABLE 65 /* gpuavailable()           - 1 or 0                */
 #define SYS_GPUPRESENT  66 /* gpupresent()             - 0 or -errno           */
 #define SYS_HTTPGET 67
-#define SYS_SYSCALL_COUNT 68
+#define SYS_RANDOM 68
+#define SYS_RTC 69
+#define SYS_TCP 70
+#define SYS_POLL 71
+#define SYS_SYSCALL_COUNT 72
 
 #endif /* ECHOS_SYSCALL_NUMBERS_H */

@@ -117,6 +117,26 @@ ISR_UNUSED %unused_vector
  */
 ISR_NOERR 255
 
+/* SYSCALL does not switch stacks. This scratch slot, like tss, is
+ * single-CPU only. Interrupts stay masked until RSP is on the frame.
+ * Return through the common IRETQ path. Error 1 tags the Linux ABI. */
+.local linux_user_rsp
+.comm linux_user_rsp,8,8
+.global linux_entry
+.type linux_entry,@function
+linux_entry:
+    movq %rsp, linux_user_rsp(%rip)
+    movq tss+4(%rip), %rsp
+    pushq $0x1b
+    pushq linux_user_rsp(%rip)
+    pushq %r11
+    pushq $0x23
+    pushq %rcx
+    pushq $1
+    pushq $0x80
+    jmp isr_common
+.size linux_entry, .-linux_entry
+
 .global isr_common
 .type isr_common, @function
 isr_common:

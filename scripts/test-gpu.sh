@@ -57,6 +57,8 @@ check "build/serial-gpu-gpu.log" "GPU         : VirtIO-GPU detected and initiali
 check "build/serial-gpu-gpu.log" "GPU         : accelerated backend active" "accelerated backend active"
 check "build/serial-gpu-gpu.log" "GPU selftest: present OK" "present path OK"
 
+check "build/serial-gpu-gpu.log" "GPU selftest: reset OK" "resource reset"
+check "build/serial-gpu-gpu.log" "GPU selftest: recreate OK" "resource recreation"
 echo
 if [ "$status" -eq 0 ]; then
     echo "RESULT: GPU discovery and fallback tests passed"

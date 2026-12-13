@@ -22,6 +22,7 @@
 #include <echos/unistd.h>
 #include <echos/errno.h>
 #include <echos/runtime.h>
+#include <echos/string.h>
 
 #define TERM_W     760
 #define TERM_H     500
@@ -43,6 +44,9 @@ static char lines[MAX_LINES][LINE_MAX];
 static int32_t line_count;
 static char input[INPUT_MAX + 1];
 static int32_t input_length;
+#define HISTORY_SIZE 32
+static char history[HISTORY_SIZE][INPUT_MAX + 1], draft[INPUT_MAX + 1];
+static int history_count, history_pos;
 static char cwd[PATH_MAX_LEN] = "/";
 static char status[LINE_MAX];
 
@@ -494,8 +498,27 @@ static void command_uname(void) {
     screen_line(line);
 }
 
+static void command_linux(void) {
+    int pid = fork();
+    if (!pid) {
+        char *const args[] = {"/BIN/LINUX.PIE", NULL};
+        execv(args[0], args);
+        exit(127);
+    }
+    uint64_t status = 0;
+    if (pid < 0 || waitpid(pid, &status) != pid || !ECHOS_WEXITED(status)) {
+        screen_line("Linux demo could not run.");
+    } else if (ECHOS_WEXITSTATUS(status) == 0) {
+        screen_line("Linux PIE passed. Shared function, file reads and private mapping verified.");
+        printf("Terminal   : Linux PIE passed\n");
+    } else {
+        screen_line("Linux demo failed. Check LINUX.PIE, LD.SO and MANDEL.SO.");
+    }
+}
+
 static void command_help(void) {
     screen_line("EchOS terminal commands");
+    screen_line("  linux          run the Linux dynamic linker demo");
     screen_line("  ls [path]      list a directory through the VFS");
     screen_line("  cd [path]      change directory      pwd   print it");
     screen_line("  cat <file>     read a text file      echo <text>");
@@ -541,7 +564,9 @@ static void run_command(const char *line) {
         return;
     }
     const char *command = argv[0];
-    if (command[0] == 'l' && command[1] == 's' && command[2] == '\0') {
+    if (!strcmp(command, "linux")) {
+        command_linux();
+    } else if (command[0] == 'l' && command[1] == 's' && command[2] == '\0') {
         command_ls(argc > 1 ? argv[1] : NULL);
     } else if (command[0] == 'c' && command[1] == 'd' && command[2] == '\0') {
         command_cd(argc > 1 ? argv[1] : NULL);
@@ -662,7 +687,7 @@ static void redraw(void) {
     gfx_fill_rect(surface, (struct gfx_rect){0, height - FOOTER, width, 1},
                   theme->border);
     gx_text_fit(surface, 16, height - 19, width - 240, status, 1, theme->dim);
-    const char *hint = "Type help for commands";
+    const char *hint = "Up / Down   History";
     gx_text(surface, width - gx_text_width(hint, 1) - 16, height - 19, hint, 1, theme->dim);
 
     gx_present(window);
@@ -670,18 +695,39 @@ static void redraw(void) {
 
 /* ---- input -------------------------------------------------------------- */
 
+static void remember(void) {
+    if (!history_count || strcmp(input, history[history_count - 1])) {
+        if (history_count == HISTORY_SIZE) {
+            memmove(history, history + 1, sizeof(history) - sizeof(history[0]));
+            history_count--;
+        }
+        copy_text(history[history_count++], sizeof(history[0]), input);
+    }
+    history_pos = history_count;
+}
+
 static void handle_event(const struct gx_event *event) {
     if (event->type != ECHOS_GFX_EV_KEY || !event->pressed) {
+        return;
+    }
+    if (event->key == 0x48 || event->key == 0x50) {
+        int next = history_pos + (event->key == 0x48 ? -1 : 1);
+        if (next < 0 || next > history_count) return;
+        if (history_pos == history_count) copy_text(draft, sizeof(draft), input);
+        history_pos = next;
+        copy_text(input, sizeof(input), next == history_count ? draft : history[next]);
+        input_length = (int32_t)strlen(input);
         return;
     }
     if (event->key == 0x1C) {
         input[input_length] = '\0';
         if (input_length > 0) {
+            remember();
             run_command(input);
         }
+        history_pos = history_count;
         input_length = 0;
         input[0] = '\0';
-        redraw();
         return;
     }
     if (event->key == 0x0E) {
@@ -689,14 +735,12 @@ static void handle_event(const struct gx_event *event) {
             input_length--;
             input[input_length] = '\0';
         }
-        redraw();
         return;
     }
     char ch = (char)event->character;
     if (ch >= 32 && ch < 127 && input_length < INPUT_MAX) {
         input[input_length++] = ch;
         input[input_length] = '\0';
-        redraw();
     }
 }
 
@@ -722,14 +766,17 @@ int main(int argc, char **argv, char **envp) {
            TERM_H);
     redraw();
     for (;;) {
+        bool dirty = false;
         struct gx_event event;
         while (gx_poll(window, &event) > 0) {
             if (event.type == ECHOS_GFX_EV_CLOSE) {
                 gx_close(window);
                 return 0;
             }
+            if (event.type == ECHOS_GFX_EV_KEY && event.pressed) dirty = true;
             handle_event(&event);
         }
+        if (dirty) redraw();
         sleep_ms(10);
     }
 }

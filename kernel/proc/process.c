@@ -36,6 +36,7 @@
 
 #include <echos/process.h>
 #include <echos/gfxipc.h>
+#include <echos/syscall.h>
 #include <echos/elf.h>
 #include <echos/fd.h>
 #include <echos/thread.h>
@@ -196,7 +197,7 @@ static bool stack_push_u64(struct stack_builder *builder, uint64_t value) {
 
 static bool build_initial_stack(uint64_t space, const struct elf_image *image,
                                 const struct process_spec *spec,
-                                uint64_t *rsp_out) {
+                                uint64_t interpreter_base, uint64_t *rsp_out) {
     if (!map_user_stack(space)) {
         return false;
     }
@@ -237,7 +238,7 @@ static bool build_initial_stack(uint64_t space, const struct elf_image *image,
         argv_pointers[i - 1] = builder.cursor;
     }
 
-    /* Auxiliary vector: only what a static executable can use. */
+    /* AT_ENTRY names the program even when the interpreter runs first. */
     struct {
         uint64_t key;
         uint64_t value;
@@ -258,7 +259,7 @@ static bool build_initial_stack(uint64_t space, const struct elf_image *image,
     auxv[auxv_count].value = PAGE;
     auxv_count++;
     auxv[auxv_count].key = AT_BASE;
-    auxv[auxv_count].value = 0; /* no dynamic linker, so no interpreter base */
+    auxv[auxv_count].value = interpreter_base;
     auxv_count++;
     auxv[auxv_count].key = AT_ENTRY;
     auxv[auxv_count].value = image->entry;
@@ -483,7 +484,28 @@ static bool build_image(const char *path, const struct process_spec *spec,
         .size = node.size,
     };
     struct elf_image image;
+    uint64_t interpreter_base = 0, interpreter_entry = 0;
     enum elf_status status = elf_load(space, &source, &image);
+    /* Opt in with a .PIE filename. Bind only the bundled interpreter.
+     * No path supplied by an ELF header is ever opened by the kernel. */
+    size_t n = string_length(path);
+    if (status == ELF_ERR_TYPE && n >= 4 && path[n-4] == '.' &&
+        path[n-3] == 'P' && path[n-2] == 'I' && path[n-1] == 'E') {
+        struct vfs_elf_source ld;
+        status = ELF_ERR_DYNAMIC;
+        if (vfs_lookup("/BIN/LD.SO", &ld.node) && ld.node.type == VFS_NODE_FILE) {
+            struct elf_source linker = {
+                .context = &ld, .read = vfs_elf_read, .size = ld.node.size
+            };
+            struct elf_pair pair;
+            status = elf_map_pair(space, &source, &linker, &pair);
+            if (status == ELF_OK) {
+                image = pair.program;
+                interpreter_base = pair.interpreter_base;
+                interpreter_entry = pair.interpreter.entry;
+            }
+        }
+    }
     if (status != ELF_OK) {
         vmm_space_destroy(space);
         *elf = status;
@@ -492,7 +514,7 @@ static bool build_image(const char *path, const struct process_spec *spec,
     }
 
     uint64_t rsp = 0;
-    if (!build_initial_stack(space, &image, spec, &rsp)) {
+    if (!build_initial_stack(space, &image, spec, interpreter_base, &rsp)) {
         /* Nothing was published; the space holds every frame it got. */
         vmm_space_destroy(space);
         *error = PROCESS_ERR_STACK;
@@ -512,7 +534,7 @@ static bool build_image(const char *path, const struct process_spec *spec,
     }
 
     *space_out = space;
-    *entry_out = image.entry;
+    *entry_out = interpreter_entry ? interpreter_entry : image.entry;
     *rsp_out = rsp;
     *error = PROCESS_OK;
     *elf = ELF_OK;
@@ -723,6 +745,7 @@ static void process_release(void *owner) {
      * attached. Destroying the address space afterwards releases whatever is
      * left, so no frame is released twice.
      */
+    syscall_stream_release(process);
     gfxipc_process_exit(process);
     /*
      * The graphics server is told the process is gone here as well as in
@@ -956,6 +979,7 @@ bool process_exec(struct process *process, const char *path,
      * running image; from here on there is no failure path, because a process
      * whose new image is built has already committed to becoming it.
      */
+    syscall_stream_release(process);
     uint64_t old_space = process->space;
     struct thread *self = thread_current();
     if (self == NULL || self->owner != process) {

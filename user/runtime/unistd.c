@@ -170,6 +170,10 @@ int screen_map(void) {
     return (int)check(echos_syscall3(SYS_SCREENMAP, 0, 0, 0));
 }
 
+int poll(unsigned events, int pipe_fd, uint64_t timeout_ticks) {
+    return (int)check(echos_syscall3(SYS_POLL, events, pipe_fd, timeout_ticks));
+}
+
 int input_poll(struct echos_input_event *event) {
     return (int)echos_syscall3(SYS_INPUTPOLL, (long)(uintptr_t)event, 0, 0);
 }

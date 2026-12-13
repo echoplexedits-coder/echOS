@@ -111,7 +111,7 @@ static bool ident_matches(const struct elf64_header *header) {
 
 /* All the file-level checks that do not need the program headers. */
 static enum elf_status validate_header(const struct elf64_header *header,
-                                       uint64_t file_size) {
+                                       uint64_t file_size, uint16_t expected_type) {
     if (!ident_matches(header)) {
         return ELF_ERR_MAGIC;
     }
@@ -134,7 +134,7 @@ static enum elf_status validate_header(const struct elf64_header *header,
     if (header->machine != ELF_MACHINE_X86_64) {
         return ELF_ERR_MACHINE;
     }
-    if (header->type != ELF_TYPE_EXEC) {
+    if (header->type != expected_type) {
         return ELF_ERR_TYPE;
     }
     if (header->ehsize != ELF_HEADER_SIZE) {
@@ -237,7 +237,8 @@ static bool segment_covers_page(const struct segment *segment, uint64_t page) {
 static enum elf_status validate_image(const struct elf_source *source,
                                       struct elf_image *image,
                                       struct segment *segments,
-                                      uint64_t *count_out) {
+                                      uint64_t *count_out, uint64_t bias,
+                                      bool needs_interp) {
     if (source == NULL || source->read == NULL || image == NULL) {
         return ELF_ERR_SOURCE;
     }
@@ -253,12 +254,17 @@ static enum elf_status validate_image(const struct elf_source *source,
         return ELF_ERR_SOURCE;
     }
 
-    enum elf_status status = validate_header(&header, source->size);
+    enum elf_status status = validate_header(&header, source->size,
+                                             bias ? ELF_TYPE_DYN : ELF_TYPE_EXEC);
     if (status != ELF_OK) {
         return status;
     }
 
     uint64_t count = 0;
+    if (header.entry > UINT64_LIMIT - bias) return ELF_ERR_OVERFLOW;
+    header.entry += bias;
+    bool found_interp = false;
+    bool found_dynamic = false;
     uint64_t total_pages = 0;
 
     for (uint64_t i = 0; i < header.phnum; i++) {
@@ -268,9 +274,21 @@ static enum elf_status validate_image(const struct elf_source *source,
             return ELF_ERR_SOURCE;
         }
 
-        if (ph.type == ELF_PT_INTERP || ph.type == ELF_PT_DYNAMIC) {
-            /* A static loader has nothing to honour these with. */
-            return ELF_ERR_DYNAMIC;
+        if (ph.type == ELF_PT_INTERP) {
+            static const char expected[] = "/lib64/ld-linux-x86-64.so.2";
+            char path[sizeof(expected)];
+            if (!needs_interp || found_interp || ph.filesz != sizeof(path) ||
+                ph.offset > source->size || sizeof(path) > source->size - ph.offset)
+                return ELF_ERR_DYNAMIC;
+            if (!source->read(source->context, ph.offset, path, sizeof(path)))
+                return ELF_ERR_SOURCE;
+            for (uint64_t k = 0; k < sizeof(path); k++)
+                if (path[k] != expected[k]) return ELF_ERR_DYNAMIC;
+            found_interp = true;
+        }
+        if (ph.type == ELF_PT_DYNAMIC) {
+            if (!bias || found_dynamic) return ELF_ERR_DYNAMIC;
+            found_dynamic = true;
         }
         if (ph.type != ELF_PT_LOAD) {
             continue; /* notes, stack sizes, TLS: none of them are loadable */
@@ -282,6 +300,9 @@ static enum elf_status validate_image(const struct elf_source *source,
             return ELF_ERR_TOO_MANY_SEGMENTS;
         }
 
+        if (ph.vaddr > UINT64_LIMIT - bias) return ELF_ERR_OVERFLOW;
+        if (ph.align > 1 && bias % ph.align) return ELF_ERR_ALIGN;
+        ph.vaddr += bias;
         struct segment segment;
         status = validate_segment(&ph, source->size, &segment);
         if (status != ELF_OK) {
@@ -302,6 +323,8 @@ static enum elf_status validate_image(const struct elf_source *source,
         segments[count++] = segment;
     }
 
+    if (needs_interp != found_interp || (bias && !found_dynamic))
+        return ELF_ERR_DYNAMIC;
     if (count == 0) {
         return ELF_ERR_NO_SEGMENTS;
     }
@@ -513,18 +536,19 @@ enum elf_status elf_validate(const struct elf_source *source,
                              struct elf_image *image) {
     struct segment segments[ELF_MAX_SEGMENTS];
     uint64_t count = 0;
-    return validate_image(source, image, segments, &count);
+    return validate_image(source, image, segments, &count, 0, false);
 }
 
-enum elf_status elf_load(uint64_t space, const struct elf_source *source,
-                         struct elf_image *image) {
+static enum elf_status map_object(uint64_t space, const struct elf_source *source,
+                                  struct elf_image *image, uint64_t bias,
+                                  bool needs_interp) {
     if (space == 0) {
         return ELF_ERR_SOURCE;
     }
 
     struct segment segments[ELF_MAX_SEGMENTS];
     uint64_t count = 0;
-    enum elf_status status = validate_image(source, image, segments, &count);
+    enum elf_status status = validate_image(source, image, segments, &count, bias, needs_interp);
     if (status != ELF_OK) {
         return status;
     }
@@ -555,6 +579,27 @@ enum elf_status elf_load(uint64_t space, const struct elf_source *source,
     image->pages = pages_mapped;
     return ELF_OK;
 }
+
+enum elf_status elf_load(uint64_t space, const struct elf_source *source,
+                         struct elf_image *image) {
+    return map_object(space, source, image, 0, false);
+}
+
+enum elf_status elf_map_pair(uint64_t space, const struct elf_source *program,
+                             const struct elf_source *interpreter,
+                             struct elf_pair *pair) {
+    if (!pair || !interpreter) return ELF_ERR_SOURCE;
+    struct elf_pair result = {.interpreter_base = 0x30000000ULL};
+    enum elf_status status = map_object(space, program, &result.program,
+                                        ELF_LOAD_MIN, true);
+    if (status != ELF_OK) return status;
+    if (!result.program.phdr_address) return ELF_ERR_PHDR_RANGE;
+    status = map_object(space, interpreter, &result.interpreter,
+                        result.interpreter_base, false);
+    if (status == ELF_OK) *pair = result;
+    return status;
+}
+
 
 /* ------------------------------------------------------------------------- */
 /* Memory-backed source (loader tests)                                       */
@@ -600,7 +645,7 @@ const char *elf_status_name(enum elf_status status) {
         case ELF_ERR_VERSION: return "bad e_version";
         case ELF_ERR_OSABI: return "unsupported OS ABI";
         case ELF_ERR_MACHINE: return "wrong machine";
-        case ELF_ERR_TYPE: return "not ET_EXEC";
+        case ELF_ERR_TYPE: return "unexpected ELF type";
         case ELF_ERR_HEADER_SIZE: return "bad header size";
         case ELF_ERR_PHENT_SIZE: return "bad program header size";
         case ELF_ERR_PHDR_COUNT: return "bad program header count";
