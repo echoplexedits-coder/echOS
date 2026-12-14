@@ -507,15 +507,25 @@ static void command_uname(void) {
 static int firefox_pid, firefox_output = -1;
 static char firefox_line[LINE_MAX];
 static unsigned firefox_used;
+static bool firefox_gui;
 
 static void command_firefox(int argc, char **argv) {
-    if (argc > 2 || (argc == 2 && strcmp(argv[1], "--version"))) {
+    bool gui = argc == 2 && !strcmp(argv[1], "--window");
+    if (argc > 2 || (argc == 2 && !gui && strcmp(argv[1], "--version"))) {
         screen_line("Usage  firefox --version");
         return;
     }
     if (firefox_pid) {
         screen_line("Firefox is already starting.");
         return;
+    }
+    if (gui) {
+        int resources = open("/BIN/browser/omni.ja", O_RDONLY);
+        if (resources < 0) {
+            screen_line("Window testing requires make firefox-iso FIREFOX_GUI=1.");
+            return;
+        }
+        close(resources);
     }
     int file = open("/BIN/FIREFOX.GNU", O_RDONLY);
     if (file < 0) {
@@ -533,7 +543,7 @@ static void command_firefox(int argc, char **argv) {
         close(fds[0]);
         if (dup2(fds[1], 1) < 0 || dup2(fds[1], 2) < 0) exit(126);
         close(fds[1]);
-        char *const args[] = {"/BIN/FIREFOX.GNU", "--version", NULL};
+        char *const args[] = {"/BIN/FIREFOX.GNU", gui ? "about:blank" : "--version", NULL};
         execv(args[0], args);
         exit(127);
     }
@@ -543,10 +553,11 @@ static void command_firefox(int argc, char **argv) {
         screen_line("Could not start Firefox.");
         return;
     }
+    firefox_gui = gui;
     firefox_output = fds[0];
     firefox_pid = pid;
     firefox_used = 0;
-    screen_line("Loading Firefox to check its version...");
+    screen_line(gui ? "Testing Firefox window startup..." : "Loading Firefox to check its version...");
 }
 
 static void firefox_flush(void) {
@@ -585,9 +596,10 @@ static bool firefox_update(void) {
     int done = waitpid_flags(firefox_pid, &result, ECHOS_WNOHANG);
     if (!done) return dirty;
     if (done < 0 || !ECHOS_WEXITED(result) || ECHOS_WEXITSTATUS(result))
-        screen_line("Firefox startup failed. Check the runtime image and VM memory.");
+        screen_line(firefox_gui ? "Firefox window startup failed. See the serial log." :
+                    "Firefox startup failed. Check the runtime image and VM memory.");
     else
-        printf("Terminal   : Firefox version check passed\n");
+        printf("Terminal   : Firefox %s\n", firefox_gui ? "window process exited" : "version check passed");
     firefox_pid = 0;
     return true;
 }

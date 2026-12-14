@@ -48,6 +48,10 @@ for name in manifest.read_text().splitlines():
 if "/BIN/libxul.so" not in files:
     sys.exit("Expected a Firefox ESR installation with libxul.so")
 subprocess.run(["mmd", "-i", image, "::LIB"], check=True)
+if os.environ.get("FIREFOX_GUI") == "1":
+    subprocess.run(["mmd", "-i", image, "::BIN/browser"], check=True)
+    for resource in ("application.ini", "platform.ini", "omni.ja", "browser/omni.ja"):
+        files["/BIN/" + resource] = firefox.parent / resource
 for target, path in files.items():
     subprocess.run(["mcopy", "-oi", image, path, "::" + target], check=True)
 print(f"Installed {len(files)} local Firefox runtime files in {image}")

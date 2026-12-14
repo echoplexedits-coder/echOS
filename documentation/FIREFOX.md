@@ -144,3 +144,13 @@ cleanup, checks that a nested interpreter is rejected, and runs the
 standard loader self-tests. It never transfers control to the linker.
 A test with Debian Firefox ESR 153.8.0 mapped 147 pages for the executable
 and 56 for the linker. These counts vary across builds.
+
+## Graphical startup experiment
+
+Run `make test-firefox-window` with the same FIREFOX_ELF setting to
+build a separate 512 MiB filesystem with application.ini, platform.ini
+and both omni.ja archives. The probe types `firefox --window` into Aurora
+Terminal and requests about:blank. It currently fails with a user-mode
+page fault before a Firefox window is registered. Inspect
+`build/firefox-run/window.log` for the guest trace. This experimental
+target is separate from the passing version check.

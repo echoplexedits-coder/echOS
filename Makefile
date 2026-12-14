@@ -280,8 +280,8 @@ FIREFOX_ELF ?= /usr/lib/firefox-esr/firefox-esr
 firefox-iso: kernel tools
 	@test -f "$(FIREFOX_ELF)" || { echo 'Set FIREFOX_ELF to the actual Firefox ESR executable'; exit 1; }
 	@mkdir -p build/firefox-run
-	@ECHOS_DISK_MIB=256 scripts/mk-testdisk.sh firefox-run
-	@python3 scripts/install-firefox.py "$(FIREFOX_ELF)"
+	@ECHOS_DISK_MIB=$(if $(filter 1,$(FIREFOX_GUI)),512,256) scripts/mk-testdisk.sh firefox-run
+	@FIREFOX_GUI="$(FIREFOX_GUI)" python3 scripts/install-firefox.py "$(FIREFOX_ELF)"
 	@scripts/mkiso.sh firefox-desktop
 
 test-firefox-runtime: firefox-iso
@@ -293,3 +293,9 @@ test-firefox-runtime: firefox-iso
 .PHONY: firefox-vmware
 firefox-vmware: firefox-iso
 	@python3 scripts/package-firefox.py
+
+# Development probe. Requires a real window from the guest compositor.
+.PHONY: test-firefox-window
+test-firefox-window: export FIREFOX_GUI=1
+test-firefox-window: firefox-iso
+	@python3 -c 'import runpy; runpy.run_path("scripts/test-firefox-runtime.py")["boot"]("bios", True, True)'

@@ -12,8 +12,8 @@ out = Path("build/firefox-run")
 version = re.compile(r"Mozilla Firefox [0-9]+(?:\.[0-9]+)+(?:esr)?")
 
 
-def boot(mode, desktop=False):
-    log = out / ("terminal.log" if desktop else mode + ".log")
+def boot(mode, desktop=False, window=False):
+    log = out / ("window.log" if window else "terminal.log" if desktop else mode + ".log")
     log.write_text("")
     image = out / ("echOS-Live.iso" if desktop else "runtime-test.iso")
     with tempfile.TemporaryDirectory() as tmp:
@@ -58,6 +58,11 @@ def boot(mode, desktop=False):
 
                     keys("ctrl-spc", *"ter", "ret")
                     until("built-in VFS interpreter")
+                    if window:
+                        keys(*"firefox", "spc", "minus", "minus", *"window", "ret")
+                        until("command 'firefox --window'")
+                        until("'Firefox' from pid")
+                        return
                     keys(*"firefox", "spc", "minus", "minus", *"version", "ret")
                     text = until("Terminal   : Firefox version check passed")
                     time.sleep(0.6)
