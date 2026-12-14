@@ -23,7 +23,7 @@ int main(int argc, char **argv, char **envp) {
         return 1;
     }
 
-    printf("device        : %s\n", info.device_up ? "VirtIO-net" : "none");
+    printf("device        : %s\n", echos_nic_name(info.driver));
     printf("link          : %s\n", info.link_up ? "up" : "down");
     printf("lease         : %s\n", info.configured ? "bound" : "none");
     printf("rx packets    : %llu\n", (unsigned long long)info.rx_packets);

@@ -53,7 +53,7 @@ static uint16_t io_base;
 static bool ready;
 static bool link_feature;
 static uint8_t mac_address[ETH_ADDR_LEN];
-static struct virtio_net_stats stats;
+static struct nic_stats stats;
 
 /* Physically contiguous, page-aligned ring memory (kernel image is too). */
 static uint8_t rx_ring_memory[VIRTIO_NET_RING_BYTES] __attribute__((aligned(4096)));
@@ -68,7 +68,7 @@ static struct vring tx_vq;
 
 static uint16_t tx_submitted;
 static uint16_t tx_completed;
-static uint16_t rx_published;
+static uint16_t rx_count, tx_count;
 
 /* ---- port I/O --------------------------------------------------------- */
 
@@ -120,7 +120,7 @@ static bool setup_queue(uint16_t queue_index, struct vring *vq, uint8_t *memory)
         return false;
     }
     /* Legacy queue size is read-only. The available and used ring offsets
-     * must match the device even when we publish just eight buffers. */
+     * must match the device even when we publish fewer buffers. */
     if (!ring_init(vq, memory, num)) {
         kprintf("VirtIO-net: queue %u needs more ring memory than reserved\n",
                 (unsigned)queue_index);
@@ -159,7 +159,7 @@ static void publish_rx(uint16_t descriptor) {
     rx_vq.next_avail++;
     rx_vq.avail->idx = rx_vq.next_avail;
     __sync_synchronize();
-    rx_published++;
+    if (ready) vio_outw(VIRTIO_PCI_QUEUE_NOTIFY, 0);
 }
 
 /* ---- public interface ------------------------------------------------- */
@@ -246,8 +246,10 @@ bool virtio_net_init(void) {
     if (!setup_queue(1, &tx_vq, tx_ring_memory)) return false;
 
     /* Offer receive buffers. */
-    rx_published = 0;
-    for (uint16_t i = 0; i < ACTIVE_DESCRIPTORS; i++) {
+    rx_count = rx_vq.num < ACTIVE_DESCRIPTORS ? rx_vq.num : ACTIVE_DESCRIPTORS;
+    stats.rx_descriptors = rx_count;
+    tx_count = tx_vq.num < ACTIVE_DESCRIPTORS ? tx_vq.num : ACTIVE_DESCRIPTORS;
+    for (uint16_t i = 0; i < rx_count; i++) {
         publish_rx(i);
     }
 
@@ -265,7 +267,7 @@ bool virtio_net_init(void) {
     kprintf("VirtIO-net: legacy device at I/O 0x%04x, queues %u/%u, "
             "%u descriptors resident, MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
             (unsigned)io_base, (unsigned)rx_vq.num, (unsigned)tx_vq.num,
-            (unsigned)ACTIVE_DESCRIPTORS, mac_address[0], mac_address[1],
+            (unsigned)rx_count, mac_address[0], mac_address[1],
             mac_address[2], mac_address[3], mac_address[4], mac_address[5]);
     return true;
 }
@@ -292,12 +294,12 @@ int virtio_net_send(const void *data, uint64_t length) {
 
     reclaim_tx();
 
-    if ((uint16_t)(tx_submitted - tx_completed) >= ACTIVE_DESCRIPTORS) {
+    if ((uint16_t)(tx_submitted - tx_completed) >= tx_count) {
         stats.tx_busy++;
         return -1; /* every descriptor is still owned by the device */
     }
 
-    uint16_t slot = (uint16_t)(tx_submitted % ACTIVE_DESCRIPTORS);
+    uint16_t slot = (uint16_t)(tx_submitted % tx_count);
     uint8_t *buffer = tx_buffers[slot];
 
     struct virtio_net_hdr *hdr = (struct virtio_net_hdr *)buffer;
@@ -352,7 +354,7 @@ int virtio_net_recv(void *buffer, uint64_t max_length) {
     uint32_t written = element->len;
     rx_vq.last_used++;
 
-    if (descriptor >= ACTIVE_DESCRIPTORS) {
+    if (descriptor >= rx_count) {
         stats.rx_dropped++;
         return -1;
     }
@@ -381,7 +383,7 @@ int virtio_net_recv(void *buffer, uint64_t max_length) {
     return (int)data_length;
 }
 
-const struct virtio_net_stats *virtio_net_get_stats(void) { return &stats; }
+const struct nic_stats *virtio_net_get_stats(void) { return &stats; }
 
 void virtio_net_poll(void) {
     if (!ready) return;
@@ -389,3 +391,9 @@ void virtio_net_poll(void) {
     (void)vio_inb(VIRTIO_PCI_ISR);
     reclaim_tx();
 }
+
+const struct nic_driver virtio_nic = {
+    .kind = ECHOS_NIC_VIRTIO, .init = virtio_net_init,
+    .link_up = virtio_net_link_up, .mac = virtio_net_mac,
+    .send = virtio_net_send, .recv = virtio_net_recv, .stats = &stats,
+};

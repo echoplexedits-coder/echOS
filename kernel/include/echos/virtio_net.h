@@ -5,6 +5,7 @@
 
 #include <echos/types.h>
 #include <echos/pci.h>
+#include <echos/nic.h>
 
 /* VirtIO PCI vendor/device IDs. */
 #define VIRTIO_VENDOR_ID 0x1AF4
@@ -81,21 +82,10 @@ struct virtio_net_hdr {
 
 /* Number of descriptors the driver keeps in flight. The device's queue may be
  * larger; unused descriptors are simply never published. */
-#define VIRTIO_NET_QUEUE_SIZE 8
+#define VIRTIO_NET_QUEUE_SIZE 32
 
 /* Space for 1024 legacy descriptors, both rings and page alignment. */
 #define VIRTIO_NET_RING_BYTES 32768ULL
-
-/* Driver statistics. */
-struct virtio_net_stats {
-    uint64_t tx_packets;
-    uint64_t tx_errors;
-    uint64_t tx_busy;
-    uint64_t tx_reclaimed;
-    uint64_t rx_packets;
-    uint64_t rx_dropped;
-    uint64_t rx_truncated;
-};
 
 /* Network device interface. */
 bool virtio_net_init(void);
@@ -104,7 +94,7 @@ bool virtio_net_link_up(void);
 uint64_t virtio_net_mac(uint8_t *mac);
 int virtio_net_send(const void *data, uint64_t length);
 int virtio_net_recv(void *buffer, uint64_t max_length);
-const struct virtio_net_stats *virtio_net_get_stats(void);
+const struct nic_stats *virtio_net_get_stats(void);
 void virtio_net_poll(void);
 
 #endif /* ECHOS_VIRTIO_NET_H */

@@ -32,6 +32,9 @@
  */
 
 #include <echos/gui.h>
+#include <echos/string.h>
+#include <echos/netutil.h>
+#include <echos/datetime.h>
 #include <echos/unistd.h>
 #include <echos/errno.h>
 #include <echos/runtime.h>
@@ -82,7 +85,7 @@ static struct desktop_app apps[] = {
     {"System Monitor", "/BIN/MONITOR.ELF", "Inspect memory and processes", GX_ICON_ACTIVITY, 0},
     {"Terminal", "/BIN/TERMINAL.ELF", "Run shell commands", GX_ICON_TERMINAL, 0},
     {"Calculator", "/BIN/CALCULATOR.ELF", "Work with numbers", GX_ICON_CALC, 0},
-    {"Browser", "/BIN/BROWSER.ELF", "Read HTTP pages and local documents", GX_ICON_NETWORK, 0},
+    {"Browser", "/BIN/BROWSER.ELF", "Browse HTTPS sites and local documents", GX_ICON_NETWORK, 0},
     {"Text Editor", "/BIN/EDITOR.ELF", "Read and edit text files", GX_ICON_EDITOR, 0},
     {"Fractal", "/BIN/FRACTAL.PIE", "Explore the Mandelbrot set", GX_ICON_LEAF, 0},
 };
@@ -208,8 +211,8 @@ static int32_t menu_x;
 static int32_t menu_y;
 static int32_t menu_height;
 
-static uint32_t ticks_since_reap;
-static uint32_t last_clock;
+static uint64_t next_reap, next_clock;
+static char menu_time[12] = "--:--";
 static int32_t dock_x;
 static int32_t dock_y;
 static int32_t dock_width;
@@ -261,25 +264,21 @@ static void copy_text(char *destination, uint32_t capacity,
     destination[index] = '\0';
 }
 
-/* Semibold is a second pass one pixel to the right: the session has one
- * bitmap face, and this is the honest way to give the menu bar's app name a
- * little more weight without a second font. */
-static void format_uptime(char *out, uint32_t capacity) {
-    uint32_t seconds = (uint32_t)(getticks() / ECHOS_TIMER_HZ);
-    uint32_t hours = (seconds / 3600) % 100;
-    uint32_t minutes = (seconds / 60) % 60;
-    char digits[8];
-    digits[0] = (char)('0' + (hours / 10) % 10);
-    digits[1] = (char)('0' + hours % 10);
-    digits[2] = ':';
-    digits[3] = (char)('0' + (minutes / 10) % 10);
-    digits[4] = (char)('0' + minutes % 10);
-    uint32_t length = 0;
-    while (length < 5 && length + 1 < capacity) {
-        out[length] = digits[length];
-        length++;
-    }
-    out[length] = '\0';
+/* Refresh from the RTC once a second, repaint only on a minute change. */
+static bool update_clock(void) {
+    uint64_t ticks = getticks();
+    if (ticks < next_clock) return false;
+    next_clock = ticks + ECHOS_TIMER_HZ;
+    int64_t now = echos_syscall3(SYS_RTC, 0, 0, 0);
+    if (now == -ECHOS_EAGAIN) return false;
+    unsigned minutes = now < 0 ? ticks / ECHOS_TIMER_HZ / 60 : (uint64_t)now / 60;
+    char time[12] = "00:00 UTC";
+    two_digits(time, minutes / 60 % 24);
+    two_digits(time + 3, minutes % 60);
+    if (now < 0) copy_text(time + 5, 7, " up");
+    if (!strcmp(menu_time, time)) return false;
+    copy_text(menu_time, sizeof(menu_time), time);
+    return true;
 }
 
 static void format_uptime_long(char *out, uint32_t capacity) {
@@ -413,21 +412,26 @@ static const struct dock_slot *dock_at(int32_t x) {
 
 /* ---- drawing: the menu bar ---------------------------------------------- */
 
-static uint32_t network_state(bool *configured, char *address,
+static uint32_t network_state(const char **adapter, char *address,
                               uint32_t capacity) {
     struct echos_netinfo net;
     zero(&net, sizeof(net));
-    if (netinfo(&net) != 0) {
-        *configured = false;
-        copy_text(address, capacity, "no network device");
+    if (netinfo(&net) != 0 || !net.device_up) {
+        *adapter = "Ethernet";
+        copy_text(address, capacity, "No supported adapter");
         return DS_TEXT_MUTED;
     }
-    *configured = net.configured != 0;
+    *adapter = echos_nic_name(net.driver);
+    if (!net.link_up) {
+        copy_text(address, capacity, "Cable disconnected");
+        return DS_TEXT_MUTED;
+    }
+    if (!net.configured) {
+        copy_text(address, capacity, "No DHCP lease");
+        return DS_WARNING;
+    }
     format_ip(address, capacity, net.ip);
-    if (net.link_up == 0) {
-        return DS_TEXT_MUTED;
-    }
-    return net.configured != 0 ? DS_SUCCESS : DS_WARNING;
+    return DS_SUCCESS;
 }
 
 static void draw_menubar(void) {
@@ -466,10 +470,8 @@ static void draw_menubar(void) {
     }
     menubar_menu_rect[0] = (struct gfx_rect){8, 0, 28, MENUBAR_H};
 
-    /* The right side: network, app search, Control Centre and session uptime. */
     int32_t right = width - 14;
-    char clock[8];
-    format_uptime(clock, sizeof(clock));
+    const char *clock = menu_time;
     int32_t clock_width = gx_text_width(clock, 1);
     right -= clock_width;
     gx_text(surface, right, (MENUBAR_H - 8) / 2, clock, 1, DS_MENU_TEXT);
@@ -489,9 +491,9 @@ static void draw_menubar(void) {
     gx_icon(surface, right - 21, 7, 16, GX_ICON_SEARCH, DS_MENU_TEXT);
     right -= 46;
 
-    bool configured = false;
+    const char *adapter;
     char address[24];
-    uint32_t state = network_state(&configured, address, sizeof(address));
+    uint32_t state = network_state(&adapter, address, sizeof(address));
     gx_icon(surface, right - 16, (MENUBAR_H - 16) / 2, 16, GX_ICON_WIFI,
             state == DS_TEXT_MUTED ? DS_MENU_TEXT : state);
     gx_present(menubar);
@@ -776,18 +778,18 @@ static void draw_control(void) {
     struct gfx_rect net = {16, 48, width - 32, DS_CC_TILE_H};
     gx_round(surface, net, DS_RADIUS_CARD, gfx_blend(theme->glass,
                                                      0xFFFFFFu, 18));
-    bool configured = false;
+    const char *adapter;
     char address[24];
-    uint32_t state = network_state(&configured, address, sizeof(address));
+    uint32_t state = network_state(&adapter, address, sizeof(address));
     gx_icon(surface, net.x + 14, net.y + 12, 20, GX_ICON_WIFI, state);
-    gx_bold(surface, net.x + 44, net.y + 12, "Ethernet (VirtIO)", theme->text);
+    gx_bold(surface, net.x + 44, net.y + 12, adapter, theme->text);
     gx_text(surface, net.x + 44, net.y + 28,
-             configured ? "Connected" : "No link", 1,
+             state == DS_SUCCESS ? "Connected" : state == DS_WARNING ? "Link up" : "Offline", 1,
              state == DS_SUCCESS ? theme->good : theme->dim);
     gx_text_fit(surface, net.x + 44, net.y + 42, net.w - 60, address, 1,
                  theme->dim);
     gfx_disc(surface, net.x + net.w - 18, net.y + 20, 4,
-             configured ? theme->good : theme->dim);
+             state == DS_SUCCESS ? theme->good : theme->dim);
 
     /* Appearance: a real switch, applied and persisted. */
     gx_bold(surface, 20, 124, "APPEARANCE", theme->dim);
@@ -1626,6 +1628,7 @@ int main(int argc, char **argv, char **envp) {
            launcher->y, LAUNCHER_W,
            LAUNCHER_HEAD + APP_COUNT * ROW_H + LAUNCHER_FOOT);
 
+    update_clock();
     draw_menubar();
     draw_dock();
     for (int32_t index = 1; index < MENU_COUNT; index++) {
@@ -1712,23 +1715,16 @@ int main(int argc, char **argv, char **envp) {
             printf("Desktop    : notification dismissed\n");
         }
 
-        char clock[8];
-        format_uptime(clock, sizeof(clock));
-        uint32_t stamp = (uint32_t)(clock[0] << 24) | ((uint32_t)clock[1] << 16) |
-                         ((uint32_t)clock[3] << 8) | (uint32_t)clock[4];
-        if (stamp != last_clock) {
-            last_clock = stamp;
-            draw_menubar();
-        }
-
-        if (++ticks_since_reap >= 40) {
-            ticks_since_reap = 0;
+        if (update_clock()) draw_menubar();
+        uint64_t now = getticks();
+        if (now >= next_reap) {
+            next_reap = now + 40;
             reap();
-            if (toast_deadline != 0) {
-                draw_toast();
-            }
+            if (toast_deadline != 0) draw_toast();
         }
-
-        sleep_ms(5);
+        /* Keep one-tick animation steps. A message wakes us immediately. */
+        bool animating = (launcher_open && launcher_reveal < DS_ANIM_FRAMES) ||
+                         (control_open && (control_reveal < DS_ANIM_FRAMES || control_settle < 2));
+        (void)poll(POLL_WINDOW, -1, animating ? 1 : 5);
     }
 }

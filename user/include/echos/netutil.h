@@ -9,6 +9,13 @@
 #define ECHOS_USER_NETUTIL_H
 
 #include <echos/types.h>
+#include <echos/abi.h>
+
+static inline const char *echos_nic_name(uint8_t driver) {
+    if (driver == ECHOS_NIC_E1000) return "Intel E1000";
+    if (driver == ECHOS_NIC_VIRTIO) return "VirtIO-net";
+    return "No adapter";
+}
 
 /* Parse dotted-quad text into the numeric form the kernel uses. Returns 0 when
  * the text is not an address (0.0.0.0 is not a useful destination either). */

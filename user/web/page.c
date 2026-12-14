@@ -10,17 +10,19 @@ struct style {
 struct box {
     struct style style;
     char text[160], link[WEB_URL];
-    int width, image;
+    int width, image, offset;
     struct gfx_rect hit;
 };
 static struct box boxes[LIMIT];
 static int count;
+static int match_box=-1, match_at, match_length;
 struct resource resources[IMAGE_LIMIT];
 int image_count;
 
 void page_clear(void) {
     for (int i=0; i<image_count; i++) picture_free(&resources[i].image);
     count=image_count=0;
+    match_box=-1;
 }
 
 static int number(const char *p,int lo,int hi) {
@@ -91,11 +93,21 @@ int page_layout(const char *p,const char *url,bool html) {
     const struct style normal={20,4,2,0,0x24334b,0xffffff};
     struct style st=normal;
     char link[WEB_URL]={0}, value[WEB_URL];
-    int used=0, ordered=0;
+    int used=0, ordered=0, offset=0;
     while (*p && count<LIMIT) {
         if (html && *p=='<') {
             const char *tag=++p;
-            while (*p && *p!='>') p++;
+            if (starts(tag,"!--")) {
+                while (*p && !starts(p,"-->")) p++;
+                if (*p) p+=3;
+                continue;
+            }
+            char quote=0;
+            while (*p && (quote || *p!='>')) {
+                if (*p==quote) quote=0;
+                else if (!quote && (*p=='"' || *p==39)) quote=*p;
+                p++;
+            }
             if (!*p) break;
             const char *end=p++;
             const char *hidden=element(tag,"script")?"</script>":
@@ -113,7 +125,12 @@ int page_layout(const char *p,const char *url,bool html) {
             if (!(heading || item || image || anchor || close || element(tag,"p") ||
                   element(tag,"div") || element(tag,"br") || element(tag,"/p") ||
                   element(tag,"/div") || element(tag,"/li") || starts(tag,"/h"))) continue;
-            if (used) { count++; used=0; }
+            if (used) {
+                offset+=boxes[count].width;
+                count++;
+                used=0;
+            }
+            if (!anchor && !close) offset=0;
             if (count==LIMIT) break;
             if (close) { link[0]=0; continue; }
             if (anchor) {
@@ -161,24 +178,28 @@ int page_layout(const char *p,const char *url,bool html) {
             else if (starts(p,"lt;")) { c='<'; p+=3; }
             else if (starts(p,"gt;")) { c='>'; p+=3; }
             else if (starts(p,"nbsp;")) { c=' '; p+=5; }
+            else if (starts(p,"quot;")) { c='"'; p+=5; }
+            else if (starts(p,"apos;")) { c=39; p+=5; }
+            else if (starts(p,"#39;")) { c=39; p+=4; }
         }
         if (c<32 || c>126) c=' ';
         struct box *b=&boxes[count];
-        if (c==' ' && (!used || (html && b->text[used-1]==' '))) continue;
+        if (c==' ' && ((!used && !offset) || (used && html && b->text[used-1]==' '))) continue;
         int step=glyph_width(st.size,c), available=764-2*(st.margin+st.padding)-st.indent;
         int word=step;
-        if (c==' ') {
+        if (c==' ' || (!used && offset)) {
             for (const char *q=p; *q>' ' && *q!='<' && word<available; q++)
                 word+=glyph_width(st.size,*q);
         }
-        if (used && (used==159 || b->width+word>available)) {
-            if (++count==LIMIT) break;
+        if (used==159 || offset+(used?b->width:0)+word>available) {
+            if (used && ++count==LIMIT) break;
+            offset=0;
             used=0;
             b=&boxes[count];
             if (c==' ') continue;
         }
         if (!used) {
-            *b=(struct box){.style=st};
+            *b=(struct box){.style=st,.offset=offset};
             strlcpy(b->link,link,WEB_URL);
         }
         b->text[used++]=c;
@@ -196,8 +217,9 @@ static int arrange(void) {
         struct picture *pic=b->image?&resources[b->image-1].image:NULL;
         int h=pic && pic->rgba?pic->height:st.size+4;
         int w=pic && pic->rgba?pic->width:b->width;
-        b->hit=(struct gfx_rect){38+st.indent+st.margin+st.padding,y+st.margin+st.padding,w,h};
-        y+=h+2*(st.margin+st.padding);
+        int top = b->offset ? boxes[i-1].hit.y : y+st.margin+st.padding;
+        b->hit=(struct gfx_rect){38+st.indent+st.margin+st.padding+b->offset,top,w,h};
+        if (!b->offset) y+=h+2*(st.margin+st.padding);
     }
     return y+16;
 }
@@ -222,12 +244,20 @@ void page_draw(struct gfx_surface *s,int scroll) {
         struct style st=b->style;
         r.y+=60-scroll;
         if (r.y-st.padding>=510 || r.y+r.h+st.padding<60) continue;
-        if (st.paper!=0xffffff)
+        if (!b->offset && st.paper!=0xffffff)
             gfx_fill_rect(s,(struct gfx_rect){r.x-st.padding,r.y-st.padding,
                 764-st.indent-2*st.margin,r.h+2*st.padding},st.paper);
         struct picture *pic=b->image?&resources[b->image-1].image:NULL;
         if (pic && pic->rgba) picture_draw(s,r.x,r.y,pic);
-        else draw_run(s,r.x,r.y,st.size,b->link[0]?0x135cce:st.ink,b->text);
+        else {
+            if (i==match_box) {
+                int x=r.x, w=0;
+                for (int j=0;j<match_at;j++) x+=glyph_width(st.size,b->text[j]);
+                for (int j=0;j<match_length;j++) w+=glyph_width(st.size,b->text[match_at+j]);
+                gfx_fill_rect(s,(struct gfx_rect){x,r.y,w,r.h},0xffdb74);
+            }
+            draw_run(s,r.x,r.y,st.size,b->link[0]?0x135cce:st.ink,b->text);
+        }
         if (b->link[0]) gfx_fill_rect(s,(struct gfx_rect){r.x,r.y+r.h-3,r.w,1},0x135cce);
     }
     if (height>PAGE_HEIGHT) {
@@ -237,4 +267,31 @@ void page_draw(struct gfx_surface *s,int scroll) {
         gfx_fill_rect(s,(struct gfx_rect){831,60+top,5,thumb},0xb6c6da);
     }
     gfx_clear_clip(s);
+}
+
+
+/* Find within a rendered text run. Wrap once, including multiple hits on
+ * the same line. The caller redraws only the content area and find bar. */
+int page_find(const char *query, bool next) {
+    int start = next && match_box>=0 ? match_box : 0;
+    int from = next && match_box>=0 ? match_at+1 : 0;
+    match_box=-1;
+    int n=strlen(query);
+    if (!n || n>=160 || !count) return -1;
+    char lower[160];
+    for (int i=0;i<=n;i++)
+        lower[i]=query[i]>='A' && query[i]<='Z' ? query[i]+32 : query[i];
+    for (int step=0;step<=count;step++) {
+        int i=(start+step)%count;
+        struct box *b=&boxes[i];
+        if (b->image) continue;
+        for (int j=step?0:from;b->text[j];j++) {
+            if (!starts(b->text+j,lower)) continue;
+            match_box=i;
+            match_at=j;
+            match_length=n;
+            return page_scroll(b->hit.y-PAGE_HEIGHT/3);
+        }
+    }
+    return -1;
 }

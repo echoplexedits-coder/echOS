@@ -45,15 +45,12 @@
 - Serial console (COM1, 16550 UART)
 
 ### Networking
-- VirtIO-net PCI devices, legacy I/O interface (0x1000) only
-- Ethernet, ARP (cache, pending queue, timeout), IPv4, ICMP echo, UDP
-- DHCP client and DNS A lookups, both verified against a real device
-- Minimal TCP client: handshake, data both ways, orderly close, RST
-- VERIFIED under QEMU 8.2.2 / q35 / BIOS with `-device virtio-net-pci`: the
-  device initialises, DHCP binds 10.0.2.15/24 via 10.0.2.2, the gateway ARP
-  resolves, ICMP gets 3/3 replies, UDP echoes through a host service, DNS
-  returns a real A record and a TCP connection reaches TIME-WAIT
-  (`scripts/test-network.sh bios`)
+- Legacy VirtIO-net (1AF4:1000) and Intel E1000 (8086:100e, 8086:100f)
+- Ethernet, ARP, IPv4, ICMP echo, UDP, DHCP and DNS A lookups
+- A single outbound TCP stream with HTTP and TLS 1.2 in user space
+- QEMU verification with `scripts/test-network.sh` and `make test-web`.
+  The VMware configuration uses the 82545EM model with NAT. VMware
+  Workstation and physical cards have not been tested.
 
 ### Timers
 - PIT (Programmable Interval Timer) at 100 Hz
@@ -74,10 +71,10 @@
 - NVMe — NOT IMPLEMENTED
 - Modern VirtIO-net (0x1041, registers behind PCI capabilities) — recognised
   and reported, NOT driven
-- WiFi, physical Ethernet MAC drivers — NOT IMPLEMENTED
-- TCP listener, HTTP and a general socket API — NOT IMPLEMENTED
-- GPU acceleration, vsync and page flipping — NOT IMPLEMENTED (composition
-  is a software copy to the framebuffer)
+- Wi-Fi, E1000e and VMXNET3 — NOT IMPLEMENTED
+- TCP listener and a general socket API — NOT IMPLEMENTED
+- 3D acceleration, vsync and page flipping. The optional VirtIO-GPU backend
+  presents surfaces composed in software.
 - Multiple displays, HiDPI scaling, DPMS — NOT IMPLEMENTED
 - Audio — NOT IMPLEMENTED
 - SMP (multi-core) — NOT IMPLEMENTED

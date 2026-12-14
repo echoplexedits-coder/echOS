@@ -34,7 +34,7 @@
 #include <echos/console.h>
 #include <echos/pci.h>
 #include <echos/net.h>
-#include <echos/virtio_net.h>
+#include <echos/nic.h>
 #include <echos/pipe.h>
 #include <echos/signal.h>
 #include <echos/tty.h>
@@ -1344,6 +1344,7 @@ static int64_t poll_events(struct process *p, uint64_t mask, uint64_t fd, uint64
     }
     if ((mask & POLL_TCP) && stream_owner != p) return -ECHOS_EBADF;
     uint64_t end = timer_ticks() + ticks;
+    if (mask == POLL_WINDOW) return gfxipc_msg_wait(p, end);
     for (;;) {
         int ready = 0;
         if (mask & POLL_TCP) {
@@ -1904,7 +1905,8 @@ void syscall_dispatch(struct interrupt_frame *frame) {
             for (int i = 0; i < ECHOS_NET_MAC_LEN; i++) info.mac[i] = cfg->mac[i];
             info.configured = cfg->configured ? 1 : 0;
             info.link_up = net_link_up() ? 1 : 0;
-            info.device_up = virtio_net_ready() ? 1 : 0;
+            info.device_up = nic != NULL;
+            info.driver = nic ? nic->kind : ECHOS_NIC_NONE;
             info.rx_packets = st->rx_packets;
             info.tx_packets = st->tx_packets;
             info.tx_dropped = st->tx_dropped;

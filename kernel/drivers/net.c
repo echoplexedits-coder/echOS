@@ -1,7 +1,7 @@
 /*
  * EchOS — network stack.
  *
- * Layer 2/3/4 framing on top of the VirtIO-net driver: Ethernet, ARP with a
+ * Layer 2/3/4 framing on top of the active Ethernet driver: Ethernet, ARP with a
  * cache and a pending queue, IPv4, ICMP echo, UDP, DHCP client and a DNS
  * query encoder/parser. TCP is limited to segment construction (checksum
  * correct) because there is no socket layer yet.
@@ -13,10 +13,12 @@
  */
 
 #include <echos/net.h>
-#include <echos/virtio_net.h>
+#include <echos/nic.h>
 #include <echos/types.h>
 #include <echos/kprintf.h>
 #include <echos/pit.h>
+
+const struct nic_driver *nic;
 
 #define ARP_CACHE_SIZE 8
 #define ARP_PENDING_MAX 8
@@ -211,7 +213,7 @@ bool net_arp_lookup(uint32_t ip, uint8_t *mac_out) {
 
 static int net_send_frame_type(const uint8_t *dst_mac, uint16_t ether_type,
                                const uint8_t *payload, uint16_t length) {
-    if (!virtio_net_ready() || length > NET_MAX_FRAME - ETH_HEADER_SIZE) {
+    if (!nic || length > NET_MAX_FRAME - ETH_HEADER_SIZE) {
         stats.tx_dropped++;
         return -1;
     }
@@ -223,7 +225,7 @@ static int net_send_frame_type(const uint8_t *dst_mac, uint16_t ether_type,
     eth->type = net_htons(ether_type);
     kcopy(frame + ETH_HEADER_SIZE, payload, length);
 
-    int sent = virtio_net_send(frame, (uint64_t)ETH_HEADER_SIZE + length);
+    int sent = nic->send(frame, (uint64_t)ETH_HEADER_SIZE + length);
     if (sent < 0) {
         stats.tx_dropped++;
         return -1;
@@ -316,7 +318,7 @@ static int net_send_l3(uint32_t dst_ip, const uint8_t *ip_packet, uint16_t lengt
     if (is_broadcast(dst_ip) || is_multicast(dst_ip)) {
         uint8_t broadcast[ETH_ADDR_LEN] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
         kcopy(eth->dst, broadcast, ETH_ADDR_LEN);
-        if (virtio_net_send(frame, frame_len) < 0) {
+        if (nic->send(frame, frame_len) < 0) {
             stats.tx_dropped++;
             return -1;
         }
@@ -342,7 +344,7 @@ static int net_send_l3(uint32_t dst_ip, const uint8_t *ip_packet, uint16_t lengt
     }
 
     kcopy(eth->dst, mac, ETH_ADDR_LEN);
-    if (virtio_net_send(frame, frame_len) < 0) {
+    if (nic->send(frame, frame_len) < 0) {
         stats.tx_dropped++;
         return -1;
     }
@@ -473,7 +475,7 @@ static void dhcp_build(uint8_t *msg, uint8_t type, uint32_t requested,
 }
 
 bool net_dhcp_start(void) {
-    if (!virtio_net_ready()) return false;
+    if (!nic) return false;
     uint8_t msg[BOOTP_FIXED + 64];
     dhcp_build(msg, 1 /* DISCOVER */, 0, 0);
     /* Source 0.0.0.0: build the UDP/IP by hand because net_send_udp() uses the
@@ -509,7 +511,7 @@ bool net_dhcp_start(void) {
     uint16_t ip_len = (uint16_t)(IP_HEADER_SIZE + UDP_HEADER_SIZE + sizeof(msg));
     kcopy(frame + ETH_HEADER_SIZE, packet, ip_len);
 
-    if (virtio_net_send(frame, (uint64_t)ETH_HEADER_SIZE + ip_len) < 0) {
+    if (nic->send(frame, (uint64_t)ETH_HEADER_SIZE + ip_len) < 0) {
         stats.tx_dropped++;
         return false;
     }
@@ -615,7 +617,7 @@ static void dhcp_handle(const uint8_t *payload, uint16_t length) {
         eth->type = net_htons(ETH_TYPE_IPV4);
         uint16_t ip_len = (uint16_t)(IP_HEADER_SIZE + UDP_HEADER_SIZE + sizeof(msg));
         kcopy(frame + ETH_HEADER_SIZE, packet, ip_len);
-        if (virtio_net_send(frame, (uint64_t)ETH_HEADER_SIZE + ip_len) >= 0) {
+        if (nic->send(frame, (uint64_t)ETH_HEADER_SIZE + ip_len) >= 0) {
             stats.tx_packets++;
         } else {
             stats.tx_dropped++;
@@ -878,9 +880,8 @@ static void handle_udp(const uint8_t *frame, uint64_t length, uint32_t src_ip,
 
     if (dst_port == NET_PORT_DHCP_CLIENT) {
         dhcp_handle(data, data_len);
-    } else if (src_port == NET_PORT_DNS) {
+    } else if (src_ip == config.dns && src_port == NET_PORT_DNS && dst_port == 53000) {
         uint32_t resolved;
-        uint16_t answer_id = (uint16_t)((data[0] << 8) | data[1]);
         /* Only accept the answer to the query we actually asked. */
         if (dns_result_valid == false && net_dns_parse_a(data, data_len, dns_expect_id,
                                                          &resolved)) {
@@ -888,9 +889,7 @@ static void handle_udp(const uint8_t *frame, uint64_t length, uint32_t src_ip,
             dns_result_tick = timer_ticks();
             dns_result_valid = true;
         }
-        (void)answer_id;
     }
-    (void)src_ip;
     (void)ip;
 }
 
@@ -953,17 +952,23 @@ static void handle_tcp(const uint8_t *frame, uint64_t length, uint32_t src_ip,
     }
 
     if (payload > 0) {
-        if (seq == c->rcv_nxt) {
-            uint64_t room = NET_TCP_RX_CAPACITY - c->rx_length;
-            uint16_t take = payload > room ? (uint16_t)room : payload;
-            kcopy(c->rx + c->rx_length, (const uint8_t *)tcp + data_offset, take);
-            c->rx_length = (uint16_t)(c->rx_length + take);
-            c->rcv_nxt = seq + take;
-            tcp_send_segment(c, TCP_FLAG_ACK, NULL, 0, c->snd_nxt);
-        } else if ((int32_t)(seq - c->rcv_nxt) < 0) {
-            /* Already delivered: re-acknowledge so the peer stops retrying. */
-            tcp_send_segment(c, TCP_FLAG_ACK, NULL, 0, c->snd_nxt);
+        /* A retransmission can overlap the bytes already delivered. Keep its
+         * new suffix, and acknowledge the gap for an out-of-order segment. */
+        uint32_t skip = c->rcv_nxt - seq;
+        if (skip < payload && !c->fin) {
+            uint16_t take = (uint16_t)(payload - skip);
+            uint16_t room = NET_TCP_RX_CAPACITY - c->rx_length;
+            if (take > room) take = room;
+            uint16_t tail = (c->rx_head + c->rx_length) % NET_TCP_RX_CAPACITY;
+            uint16_t first = NET_TCP_RX_CAPACITY - tail;
+            if (first > take) first = take;
+            const uint8_t *bytes = (const uint8_t *)tcp + data_offset + skip;
+            kcopy(c->rx + tail, bytes, first);
+            if (take > first) kcopy(c->rx, bytes + first, take - first);
+            c->rx_length += take;
+            c->rcv_nxt += take;
         }
+        tcp_send_segment(c, TCP_FLAG_ACK, NULL, 0, c->snd_nxt);
     }
 
     if ((flags & TCP_FLAG_FIN) != 0 && seq + payload == c->rcv_nxt) {
@@ -1023,12 +1028,12 @@ static void handle_ipv4(const uint8_t *frame, uint64_t length) {
 }
 
 void net_poll(void) {
-    if (!virtio_net_ready()) return;
+    if (!nic) return;
 
     uint8_t buffer[NET_MAX_FRAME];
     /* Bound the work per call so a packet storm cannot starve the caller. */
     for (int i = 0; i < 16; i++) {
-        int len = virtio_net_recv(buffer, sizeof(buffer));
+        int len = nic->recv(buffer, sizeof(buffer));
         if (len <= 0) break;
         stats.rx_packets++;
 
@@ -1124,7 +1129,10 @@ bool net_dns_lookup(const char *name, uint32_t *out_ip, uint32_t timeout_ticks) 
     if (!config.configured || config.dns == 0 || name == NULL || out_ip == NULL) {
         return false;
     }
-    if (!net_arp_resolve(config.dns, NULL, timeout_ticks)) return false;
+    /* The resolver may be outside the subnet offered by DHCP. */
+    uint32_t hop;
+    if (!net_next_hop(config.dns, &hop) || !net_arp_resolve(hop, NULL, timeout_ticks))
+        return false;
 
     dns_result_valid = false;
     dns_expect_id = (uint16_t)(timer_ticks() & 0xFFFFu);
@@ -1208,7 +1216,10 @@ static int tcp_send_segment(struct net_tcp_conn *connection, uint8_t flags,
     tcp->ack_num = (flags & TCP_FLAG_ACK) ? net_htonl(connection->rcv_nxt) : 0;
     tcp->data_offset = (uint8_t)((TCP_HEADER_SIZE / 4) << 4);
     tcp->flags = flags;
-    tcp->window = net_htons((uint16_t)(NET_TCP_RX_CAPACITY - connection->rx_length));
+    /* Keep bursts within the polled adapter's receive queue, even with
+     * small TCP segments. The stream buffer can hold several such bursts. */
+    uint16_t room = NET_TCP_RX_CAPACITY - connection->rx_length;
+    tcp->window = net_htons(room > 8192 ? 8192 : room);
     tcp->checksum = 0;
     tcp->urgent = 0;
     if (length > 0) {
@@ -1240,12 +1251,13 @@ bool net_tcp_connect(struct net_tcp_conn *conn, uint32_t dst_ip,
     conn->snd_una = conn->snd_nxt;
     tcp_active = conn;
 
+    uint32_t syn_seq = conn->snd_nxt;
     for (int attempt = 0; attempt < 3; attempt++) {
-        if (tcp_send_segment(conn, TCP_FLAG_SYN, NULL, 0, conn->snd_nxt) < 0) {
+        if (tcp_send_segment(conn, TCP_FLAG_SYN, NULL, 0, syn_seq) < 0) {
             tcp_active = NULL;
             return false;
         }
-        conn->snd_nxt++;
+        conn->snd_nxt = syn_seq + 1;
 
         uint64_t deadline = timer_ticks() + timeout_ticks;
         while (timer_ticks() < deadline) {
@@ -1305,12 +1317,17 @@ int net_tcp_recv(struct net_tcp_conn *conn, void *buffer, uint64_t max,
     for (;;) {
         if (conn->rx_length > 0) {
             uint64_t take = conn->rx_length > max ? max : conn->rx_length;
-            kcopy(buffer, conn->rx, take);
-            for (uint64_t i = take; i < conn->rx_length; i++) {
-                conn->rx[i - take] = conn->rx[i];
-            }
-            conn->rx_length = (uint16_t)(conn->rx_length - take);
-            if (!conn->fin && !conn->reset && take >= 512)
+            /* Advance the circular buffer instead of shifting all unread
+             * data on every short read from the TLS engine. */
+            uint16_t first = NET_TCP_RX_CAPACITY - conn->rx_head;
+            if (first > take) first = (uint16_t)take;
+            kcopy(buffer, conn->rx + conn->rx_head, first);
+            if (take > first) kcopy((uint8_t *)buffer + first, conn->rx, take - first);
+            conn->rx_head = (conn->rx_head + take) % NET_TCP_RX_CAPACITY;
+            uint16_t old_room = NET_TCP_RX_CAPACITY - conn->rx_length;
+            conn->rx_length -= take;
+            if (!conn->fin && !conn->reset && old_room < 8192 &&
+                (old_room == 0 || take >= 512 || old_room + take >= 8192))
                 tcp_send_segment(conn, TCP_FLAG_ACK, NULL, 0, conn->snd_nxt);
             return (int)take;
         }
@@ -1376,12 +1393,14 @@ bool net_init(void) {
     kzero(&stats, sizeof(stats));
     net_arp_clear();
 
-    if (!virtio_net_init()) {
-        kprintf("Net         : no VirtIO-net device (stack idle)\n");
+    if (virtio_nic.init()) nic = &virtio_nic;
+    else if (e1000_nic.init()) nic = &e1000_nic;
+    else {
+        kprintf("Net         : no supported Ethernet device (stack idle)\n");
         return false;
     }
 
-    virtio_net_mac(config.mac);
+    nic->mac(config.mac);
     config.netmask = net_htonl(0xFFFFFF00u);
     config.configured = false;
 
@@ -1407,11 +1426,11 @@ bool net_init(void) {
 }
 
 bool net_link_up(void) {
-    return virtio_net_ready() && virtio_net_link_up();
+    return nic && nic->link_up();
 }
 
 bool net_ready(void) {
-    return virtio_net_ready() && config.configured;
+    return nic && config.configured;
 }
 
 struct net_config *net_get_config(void) { return &config; }

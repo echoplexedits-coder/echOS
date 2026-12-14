@@ -25,14 +25,14 @@
 - TCP listener (the client side exists: handshake, data, close, RST)
 - TCP window scaling, congestion control or retransmission timers
 - IPv6, fragmentation and reassembly
-- HTTP client
+- JavaScript, forms, cookies, TLS 1.3 and full browser compatibility
 - NVMe driver
 - Audio driver
 - Power management
 
 ## Partially Implemented
 
-- Networking (VirtIO-net legacy driver, ARP with cache/pending queue and
+- Networking (legacy VirtIO-net and Intel E1000, ARP with cache/pending queue and
   timeout, DHCP client, DNS lookups and a minimal TCP client). VERIFIED against
   a real emulated device: see the `NETTEST` report in NETWORKING_GUIDE.md. The
   modern VirtIO device (1AF4:1041) is reported but not driven.
@@ -58,7 +58,7 @@
   no file system enforces them yet)
 - GPT partition parsing (self-tested on a synthetic disk; no partition
   device is created and no real GPT disk has been read)
-- PCI BAR discovery (implemented and used by the VirtIO-net driver)
+- PCI BAR discovery for VirtIO-net and E1000
 
 ## Verified
 
@@ -89,5 +89,5 @@
 - 512 MiB RAM tested
 - No network in the standard boot test; `scripts/test-network.sh` and
   `scripts/test-net-tools.sh` attach a NIC explicitly with `ECHOS_NET=1`
-- The UEFI boot test with a NIC attached did not finish inside this
-  environment's 300 s command limit, so only its earlier no-NIC run is verified
+- The Live browser has been tested over E1000 on UEFI in QEMU. VMware
+  Workstation and public website compatibility remain unverified.

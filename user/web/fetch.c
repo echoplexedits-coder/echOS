@@ -3,6 +3,7 @@
 #include <bearssl.h>
 #include <echos/web.h>
 #include <echos/netutil.h>
+#include <echos/datetime.h>
 
 static const br_x509_trust_anchor anchors[] = {
 #include "roots.inc"
@@ -36,12 +37,7 @@ static const char *handshake(const char *host) {
     unsigned char seed[48];
     if (echos_syscall3(SYS_RANDOM, (long)seed, sizeof(seed), 0) != sizeof(seed))
         return "Hardware randomness unavailable. Enable RDRAND.";
-    long utc = 0;
-    for (int i = 0; i < 4; i++) {
-        utc = echos_syscall3(SYS_RTC,0,0,0);
-        if (utc != -ECHOS_EAGAIN) break;
-        sleep_ms(10);
-    }
+    int64_t utc = rtc_utc();
     if (utc <= 0) return "Cannot verify the certificate without a valid UTC clock.";
     br_ssl_client_init_full(&client, &verifier, anchors, sizeof(anchors)/sizeof(*anchors));
     static const uint16_t suites[] = {
@@ -82,7 +78,16 @@ static int chunks(char *p, char *end) {
             if (d < 0 || size > WEB_LIMIT) return -1;
             size = size*16 + d;
         }
-        if (!size) return written;
+        if (!size) {
+            /* A zero chunk is followed by optional trailers and a blank line. */
+            while (data < end) {
+                char *trailer = data;
+                data = next_line(data);
+                if (!data) break;
+                if (!*trailer) return written;
+            }
+            return -1;
+        }
         if (end-data < size+2 || !starts(data+size,"\r\n")) return -1;
         memmove(reply.bytes+written, data, size);
         written += size;
@@ -109,7 +114,8 @@ static const char *request(char *redirect) {
 #ifdef WEB_TEST
     if (!strcmp(host,"web.test") || !strcmp(host,"wrong.test")) ip = 0x0a000202;
 #endif
-    if (!ip && echos_syscall3(SYS_NETDNS,(long)host,(long)&ip,0)) return "DNS lookup failed.";
+    if (!ip && echos_syscall3(SYS_NETDNS,(long)host,(long)&ip,0))
+        return "Name lookup failed. Check the address and DNS in Settings > Network.";
     int pos = 4;
     if (*path != '/') query[pos++] = '/';
     while (*path && *path != '#') {
@@ -140,7 +146,10 @@ static const char *request(char *redirect) {
                 if (!memcmp(reply.bytes+i,"\r\n\r\n",4)) { header=i+4; break; }
             }
             if (!header) continue;
-            if (header < 12 || !starts(reply.bytes,"http/1.")) return "Invalid HTTP status.";
+            if ((!starts(reply.bytes,"http/1.0 ") && !starts(reply.bytes,"http/1.1 ")) ||
+                header < 16) return "Invalid HTTP status.";
+            for (int i = 9; i < 12; i++)
+                if (reply.bytes[i] < '0' || reply.bytes[i] > '9') return "Invalid HTTP status.";
             int code = (reply.bytes[9]-48)*100+(reply.bytes[10]-48)*10+reply.bytes[11]-48;
             char *line = next_line(reply.bytes);
             bool chunked = false;
@@ -171,6 +180,7 @@ static const char *request(char *redirect) {
                 line=next;
             }
             if (code < 200 || code >= 300) return "HTTP request was unsuccessful.";
+            if (chunked && expected >= 0) return "Ambiguous HTTP response length.";
             if (chunked) expected=-2;
         }
         if (expected >= 0 && total-header >= expected) break;

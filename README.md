@@ -7,16 +7,19 @@ bootloader under both legacy BIOS and UEFI, from the same kernel image.
 
 [Download echOS Live](https://raw.githubusercontent.com/echoplexedits-coder/echOS/main/downloads/echOS-Live.iso) · [Boot instructions](downloads/README.md)
 
-The latest desktop caches the wallpaper, combines pointer events and
-shortens window animations. Press **Ctrl+Space**, type **Browser** and
-press **Enter** to read local files and simple HTTP or HTTPS pages.
+[VMware Workstation package](downloads/README.md#vmware-workstation-pro) · [Network setup](NETWORKING_GUIDE.md)
+
+Press **Ctrl+Space**, type **Browser** and press **Enter**. Open the
+offline guide, visit a simple HTTP or HTTPS site, or press **Ctrl+F**
+to find text. The VMware bundle is configured for Intel E1000 Ethernet and NAT.
+Desktop apps can sleep until input arrives, and the menu bar shows UTC.
 See the [desktop guide](DESKTOP_USER_GUIDE.md#browser) for network setup and the [web milestone](documentation/WEB.md) for TLS limits and tests.
 
 ![Browser start page on echOS Live](documentation/screenshots/gfx-browser.png)
 
 ---
 
-## Current status — Milestone 11 infrastructure complete
+## Project milestones
 
 | Milestone | State |
 | --- | --- |
@@ -30,17 +33,16 @@ See the [desktop guide](DESKTOP_USER_GUIDE.md#browser) for network setup and the
 | 7. Ring 3 user mode, per-process address space, `int 0x80` syscalls | implemented, boot-tested in QEMU (BIOS + UEFI); replaced in Milestone 8 by real executables |
 | 8. ELF64 loader, native user programs, per-process file descriptors | implemented, boot-tested in QEMU (BIOS + UEFI); six static ELF64 images are loaded from `/BIN` on the FAT32 volume, run in ring 3, served seven syscalls and reclaimed; ten load/run/exit cycles plus five faulting and fifteen refused loads leave every counter back at its baseline |
 | 9. Process lifecycle, real `fork`/`exec`/`wait`, scheduler blocking, pipes, console input, directory iteration, user-space shell | implemented, boot-tested in QEMU (BIOS + UEFI); sixteen native programs, nineteen syscalls (0-18), a parent/child table with zombies and reparenting, blocking pipe and console IPC, and an interactive shell driven by QEMU monitor keystrokes; 89 processes and 3 churn rounds leave every counter back at its baseline |
-| 11 | Memory and process infrastructure: refcounted frames with double-free detection, copy-on-write `fork`, demand-paged anonymous mappings, `mmap`/`munmap`/`mprotect`, VMA manager, heap diagnostics and stress test, mutex/spinlock/semaphore/condvar/wait queues, per-thread FXSAVE state, priority scheduling, process groups and sessions, syscalls 19–32 | implemented, boot-tested in QEMU (BIOS + UEFI); two new ring 3 programs exercise lazy pages, COW across fork, `mprotect`, contained faults, and MXCSR isolation between four processes; every allocator, address-space and FPU counter returns to baseline |
-| 13 | Shell and ABI: quote-aware parsing, `$NAME` expansion, command history, four-stage pipelines, input redirection, `dup2` (syscall 33) | implemented, interactive shell test in QEMU (BIOS) passes; output redirection is refused because the filesystem is still read-only |
-| 14 | Shell, pipeline and descriptor integrity audit: parser edge cases, pipeline ownership and cleanup, `dup2` accounting, and a scheduler ready-queue fix | implemented, boot-tested in QEMU (BIOS + UEFI) and driven interactively (40 checks); found and fixed a ready-queue corruption that deadlocked any three-stage pipeline |
-| 12 | Networking: VirtIO-net legacy driver, DHCP, ARP, ICMP, UDP, DNS and a minimal TCP client | implemented and verified against a real emulated device under QEMU BIOS (`scripts/test-network.sh`); the modern device, a TCP listener and a socket API do not exist |
-| 15 / 16 | Writable storage (AHCI write path, FAT32 mutation, shell `>`/`>>`) and storage reliability (atomic append, failure-safe truncation, mount validation, LBA28/48) | implemented; the storage suites were not re-run in the session that added Milestone 19 |
-| 18 | Signals, TTY, process groups, sessions and shell job control | implemented; its suites were not re-run in the session that added Milestone 19 |
-| 19 | Graphics engine, window manager and desktop shell: surfaces, rasterisers, alpha blending, bitmap text, a software compositor (z-order, focus, decorations, damage, partial present), a panel with launcher and live counters, three applications and a save-under cursor | implemented and **tested in QEMU (BIOS)**: 72 pixel-exact boot checks on both firmwares, plus `make test-desktop`, which injects real mouse/keyboard input and compares real 1280x800 screendumps |
-| 20 | [User-space desktop](#the-user-space-desktop) with a floating Dock, searchable launcher, menu bar, Control Centre and eight native apps. The compositor and clients run in ring 3 using shared surfaces and message queues. | Tested in QEMU on BIOS and UEFI. See the [graphics checks](documentation/GRAPHICS_TESTING.md). |
-| 21 | Project AURORA rendering performance: multi-rectangle damage tracking (disjoint regions painted independently instead of their bounding box), row-based text/blit/alpha primitives with single clip computation, graphics diagnostics (worst-frame pixels, region count) | implemented in ring 3 only; **tested in QEMU (BIOS)** with `make test-gfx`: the original 33 checks passed alongside `make test-desktop`. No visual regression. Benchmark report in documentation/performance/ |
-
 | 10 | multiprocessor scheduling and USB are still not started |
+| 11. Memory and process infrastructure: refcounted frames with double-free detection, copy-on-write `fork`, demand-paged anonymous mappings, `mmap`/`munmap`/`mprotect`, VMA manager, heap diagnostics and stress test, mutex/spinlock/semaphore/condvar/wait queues, per-thread FXSAVE state, priority scheduling, process groups and sessions, syscalls 19–32 | implemented, boot-tested in QEMU (BIOS + UEFI); two new ring 3 programs exercise lazy pages, COW across fork, `mprotect`, contained faults, and MXCSR isolation between four processes; every allocator, address-space and FPU counter returns to baseline |
+| 12. Networking with VirtIO or Intel E1000, DHCP, ARP, ICMP, UDP, DNS and TCP | QEMU network tests and an isolated HTTPS fixture exercise the stack. One outbound browser stream is supported. |
+| 13. Shell and ABI: quote-aware parsing, `$NAME` expansion, command history, four-stage pipelines, input redirection, `dup2` (syscall 33) | implemented, interactive shell test in QEMU (BIOS) passes; output redirection is refused because the filesystem is still read-only |
+| 14. Shell, pipeline and descriptor integrity audit: parser edge cases, pipeline ownership and cleanup, `dup2` accounting, and a scheduler ready-queue fix | implemented, boot-tested in QEMU (BIOS + UEFI) and driven interactively (40 checks); found and fixed a ready-queue corruption that deadlocked any three-stage pipeline |
+| 15 / 16. Writable storage (AHCI write path, FAT32 mutation, shell `>`/`>>`) and storage reliability (atomic append, failure-safe truncation, mount validation, LBA28/48) | implemented; the storage suites were not re-run in the session that added Milestone 19 |
+| 18. Signals, TTY, process groups, sessions and shell job control | implemented; its suites were not re-run in the session that added Milestone 19 |
+| 19. Graphics engine, window manager and desktop shell: surfaces, rasterisers, alpha blending, bitmap text, a software compositor (z-order, focus, decorations, damage, partial present), a panel with launcher and live counters, three applications and a save-under cursor | implemented and **tested in QEMU (BIOS)**: 72 pixel-exact boot checks on both firmwares, plus `make test-desktop`, which injects real mouse/keyboard input and compares real 1280x800 screendumps |
+| 20. [User-space desktop](#the-user-space-desktop) with a floating Dock, searchable launcher, menu bar, Control Centre and eight native apps. The compositor and clients run in ring 3 using shared surfaces and message queues. | Tested in QEMU on BIOS and UEFI. See the [graphics checks](documentation/GRAPHICS_TESTING.md). |
+| 21. Project AURORA rendering performance: multi-rectangle damage tracking (disjoint regions painted independently instead of their bounding box), row-based text/blit/alpha primitives with single clip computation, graphics diagnostics (worst-frame pixels, region count) | implemented in ring 3 only; **tested in QEMU (BIOS)** with `make test-gfx`: the original 33 checks passed alongside `make test-desktop`. No visual regression. Benchmark report in documentation/performance/ |
 
 The full, continuously updated dashboard is in
 [documentation/STATUS.md](documentation/STATUS.md); design notes live in
@@ -266,6 +268,7 @@ segment - and the kernel neither contains nor prints their text.
 
 | Program | What it proves |
 | --- | --- |
+| `BROWSER.ELF` and `FETCH.ELF` | Native HTML rendering and worker-based HTTPS downloads with certificate verification. See [browser tests](documentation/WEB.md#verification). |
 | `SHELL.ELF` | built-ins over real VFS/process/memory syscalls, PATH lookup, `fork` + `exec` + `waitpid` for external commands, and interactive line input |
 | `HELLO.ELF` | the loader, the initial stack, `SYS_WRITE` and `SYS_EXIT` |
 | `FILETEST.ELF` | `open`/`read`/`close` over the VFS, EOF, and four documented error codes |

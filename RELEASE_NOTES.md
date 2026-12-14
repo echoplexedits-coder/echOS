@@ -1,5 +1,25 @@
 # EchOS Release Notes
 
+## Live desktop and networking update
+
+- The [VMware package](downloads/README.md#vmware-workstation-pro) now
+  uses E1000 and NAT. The kernel supports the 82540EM and 82545EM models
+  alongside legacy VirtIO Ethernet. Settings shows the full MAC address,
+  gateway, DNS server and packet counters.
+- The native browser has an offline guide, a recent pages list, editable
+  addresses, Ctrl+F search and per-page scroll positions. Relative links
+  and redirects handle parent directories and query strings.
+- TCP buffers incoming data in a ring and limits receive bursts. The
+  automated TLS test exercises a response larger than the receive buffer
+  and reconnects after cancelling a slow request.
+- Idle applications sleep on window messages. Terminal updates the command
+  line separately, and the editor handles Ctrl+S and Ctrl+Q correctly.
+  The menu bar and Terminal's `date` command show UTC.
+- Run `make package-live` to regenerate the downloads. Run
+  `make test-live-package` for boot checks and `make test-web` for the
+  isolated HTTPS and graphics tests. VMware itself is unverified.
+  The Live filesystem resets on restart.
+
 ## Version 0.3 — Milestone 18
 
 ### Release Date: December 1, 2026

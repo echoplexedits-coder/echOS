@@ -108,7 +108,14 @@ folders can be removed.
 Press **Ctrl+Space**, type **Browser**, then press **Enter**. Use **Ctrl+L**
 to enter a new address such as `/hello.txt`, `about:home` or an
 `https://` URL. Press **Enter** to load it. Use **Alt+Left** and
-**Alt+Right** for history, and **Page Up** and **Page Down** to scroll.
+**Alt+Right** for history. **Alt+Home** shows the start page and three
+recent addresses from this session. **Browser guide** opens a local
+HTML file with working links, even without networking.
+
+**Ctrl+L** selects the address. Use the arrow keys, Home, End, Delete
+and Backspace to edit it. **Ctrl+F** finds text within a displayed run.
+Press Enter for the next match and Escape to finish. **Ctrl+R** or **F5**
+reloads. Use Page Up, Page Down, Home and End to navigate the document.
 
 For a networked live session, build with `make live-iso` and run
 
@@ -117,7 +124,11 @@ ECHOS_NET=1 ECHOS_ISO=build/echOS-Live.iso ECHOS_DISK=none scripts/run-qemu.sh b
 ```
 
 Use `uefi` instead of `bios` for UEFI. The live system requests a DHCP
-lease on VirtIO Ethernet. Local files work offline.
+lease on legacy VirtIO Ethernet or Intel E1000. Set
+`ECHOS_NIC=e1000-82545em` to try the VMware adapter model in QEMU.
+In **Settings → Network**, check the adapter, IP, DNS server and gateway.
+Terminal also reports this information with `net`. The menu bar and
+Terminal's `date` command use the UTC hardware clock.
 
 Bare names use HTTPS. Type `http://` explicitly for an unencrypted
 page. For HTTPS, use a hostname and enable RDRAND in the VM. The

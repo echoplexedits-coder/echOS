@@ -145,11 +145,12 @@ for source in $sources; do
     case "$name" in
         BROWSER)
             "$CC" $CFLAGS -c user/web/page.c -o "$OUT/obj/page.o"
+            "$CC" $CFLAGS -c user/web/start.c -o "$OUT/obj/web-start.o"
             "$CC" $CFLAGS -c user/web/font.S -o "$OUT/obj/webfont.o"
             "$CC" -O2 -ffreestanding -fno-stack-protector -fno-pie -mno-red-zone \
                 -ffunction-sections -fdata-sections -fno-math-errno -DNDEBUG \
                 -Iuser/include -Iinclude -Ithird_party -c user/web/raster.c -o "$OUT/obj/raster.o"
-            extra="$gui_objects $OUT/obj/page.o $OUT/obj/webfont.o $OUT/obj/raster.o --gc-sections" ;;
+            extra="$gui_objects $OUT/obj/page.o $OUT/obj/web-start.o $OUT/obj/webfont.o $OUT/obj/raster.o --gc-sections" ;;
         GFXSERVER|DESKTOP|MONITOR|STRESSTEST|FILES|SETTINGS|CALCULATOR|EDITOR|TERMINAL)
             extra="$gui_objects" ;;
         *) extra="" ;;

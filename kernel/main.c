@@ -1875,11 +1875,21 @@ void kmain(void) {
      * stack reports that and stays idle; nothing else in the boot depends on
      * it.
      */
-    if (net_init() && net_link_up()) {
-        net_dhcp_start();
-        uint64_t dhcp_deadline = timer_ticks() + 100; /* ~1 s at 100 Hz */
-        while (!net_dhcp_bound() && timer_ticks() < dhcp_deadline) {
-            net_poll();
+    if (net_init()) {
+        /* A virtual cable may acquire carrier shortly after PCI setup. */
+        uint64_t link_deadline = timer_ticks() + 100;
+        while (!net_link_up() && timer_ticks() < link_deadline)
+            __asm__ volatile("hlt");
+    }
+    if (net_link_up()) {
+        /* Retry once if the virtual switch missed the first discovery. */
+        for (unsigned attempt = 0; attempt < 2 && !net_dhcp_bound(); attempt++) {
+            net_dhcp_start();
+            uint64_t dhcp_deadline = timer_ticks() + 100;
+            while (!net_dhcp_bound() && timer_ticks() < dhcp_deadline) {
+                net_poll();
+                if (!net_dhcp_bound()) __asm__ volatile("hlt");
+            }
         }
         if (!net_dhcp_bound()) {
             kprintf("DHCP        : no lease before the timeout\n");

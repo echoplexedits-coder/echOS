@@ -1,22 +1,35 @@
 # EchOS Networking Guide
 
-## Status: VERIFIED END TO END UNDER QEMU (BIOS), UEFI BOOT PATH UNCHANGED
+## Network setup
 
-The stack has now been driven against a real emulated VirtIO-net device. The
-result below is the serial output of `scripts/test-network.sh bios`, not a design
-claim; `scripts/boot-test.sh bios` also still passes with no NIC attached.
+The Live image tries legacy VirtIO Ethernet first, then Intel E1000.
+The [VMware bundle](downloads/README.md#vmware-workstation-pro) requests
+an E1000 adapter attached to NAT. QEMU users can choose either adapter.
+
+```sh
+make live-iso
+ECHOS_NET=1 ECHOS_NIC=e1000-82545em ECHOS_DISK=none ECHOS_ISO=build/echOS-Live.iso scripts/run-qemu.sh bios
+```
+
+Use `ECHOS_NIC=virtio-net-pci` (default), `e1000` (82540EM) or
+`e1000-82545em`. Check **Settings → Network** or type `net` in Terminal.
+The driver identifier occupies a former padding byte in SYS_NETINFO.
+The structure size and packet counter offsets are unchanged.
 
 ## Architecture
 
 - **Driver**: VirtIO-net PCI device 1AF4:1000, the legacy I/O interface (QEMU's
   `virtio-net-pci` on q35 presents this transitional device)
+- **Intel E1000** uses polled legacy descriptor rings with 32 RX and 32 TX
+  slots in contiguous kernel storage for 8086:100e and 8086:100f.
+  E1000e and VMXNET3 are unsupported.
 - **Stack**: Ethernet -> ARP (cache + pending queue + timeout) -> IPv4 ->
   ICMP / UDP / DNS / a minimal TCP client
 - **Configuration**: DHCP client (DISCOVER/OFFER/REQUEST/ACK), no hardcoded address
 - **Name resolution**: DNS A queries sent as UDP and parsed, including
   compressed names; a name that does not resolve is reported as such
 
-## Verified result (QEMU 8.2.2, q35, BIOS, QEMU user networking)
+## Earlier VirtIO run (QEMU 8.2.2, q35, BIOS, QEMU user networking)
 
 ```
 VirtIO-net: legacy device at I/O 0xc040, queues 256/256, 8 descriptors resident, MAC 52:54:00:12:34:56
@@ -57,7 +70,7 @@ The host-side UDP/TCP echo service (`scripts/net-echo-servers.py`) and the
 
 ## Runtime verification
 
-`net_runtime_test()` runs at boot when a NIC is present and prints one `NETTEST`
+`net_runtime_test()` runs on the development ISO when a NIC has carrier and prints one `NETTEST`
 line per stage, with one of four verdicts:
 
 - `PASS` the operation completed and its reply was validated
@@ -67,6 +80,9 @@ line per stage, with one of four verdicts:
 
 `scripts/test-network.sh [bios|uefi]` boots with `-device virtio-net-pci`, starts
 the host echo service, captures the NIC traffic and asserts the report.
+Set `ECHOS_NIC=e1000` or `ECHOS_NIC=e1000-82545em` for the Intel paths.
+`make test-web` uses a local TLS site to exercise both the VirtIO and
+82545EM adapters even if the host has no upstream DNS access.
 
 ## Network Utilities
 
@@ -112,7 +128,7 @@ there. `net_set_config()` still exists for a manual address.
 
 ## Limitations
 
-- Only the legacy VirtIO interface (1AF4:1000) is implemented. A modern device
+- VirtIO support covers the legacy interface (1AF4:1000). A modern device
   (1AF4:1041, registers behind PCI capabilities) is recognised and reported, but
   not driven; QEMU's q35 transitional device uses the legacy interface.
 - TCP is a client only: handshake, data both ways, orderly close, and RST. There is
@@ -120,7 +136,5 @@ there. `net_set_config()` still exists for a manual address.
   no congestion control and no socket API for arbitrary programs.
 - No IPv6, no fragmentation/reassembly, no UDP retransmission.
 - DNS has no cache and no TCP fallback for truncated answers.
-- The UEFI path boots the same kernel and must be re-tested with a NIC attached;
-  the last full UEFI boot test with networking did not finish inside the 300 s
-  command limit of this environment.
-- Physical NIC drivers are not implemented.
+- The matching E1000 model is tested in QEMU. VMware and physical
+  hardware have not been verified.

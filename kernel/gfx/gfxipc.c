@@ -530,10 +530,10 @@ static int64_t queue_push(uint32_t from, uint32_t pid, const void *data,
     copy_bytes(slot->data, data, length);
     queue->tail++;
     messages_sent++;
-    /* A waiting server parked on the same channel as its input: a message is
-     * work for it just like a key press, so it must not sit until the timeout
-     * with a full queue. */
-    scheduler_wake_all(input_channel());
+    /* Clients sleep on their own queue. The compositor also waits on the
+     * PS/2 channel, but does not need waking for client-to-client traffic. */
+    scheduler_wake_all((uint64_t)(uintptr_t)queue);
+    if (pid == gfx_server) scheduler_wake_all(input_channel());
     irq_restore(flags);
     return (int64_t)length;
 }
@@ -592,6 +592,26 @@ bool gfxipc_msg_pending(struct process *process) {
     bool pending = queue->pid == pid && queue->head != queue->tail;
     irq_restore(flags);
     return pending;
+}
+
+int64_t gfxipc_msg_wait(struct process *process, uint64_t deadline) {
+    struct gfx_queue *queue = queue_for(process_pid(process));
+    /* Keep the readiness check and park atomic with respect to queue_push. */
+    uint64_t flags = irq_save_disable();
+    int64_t result = 0;
+    while (!gfxipc_msg_pending(process)) {
+        if (timer_ticks() >= deadline) break;
+        if (signal_interrupts_syscall(process)) {
+            result = -ECHOS_EINTR;
+            break;
+        }
+        process_mark_blocked(process);
+        scheduler_block_timeout((uint64_t)(uintptr_t)queue, deadline);
+        process_mark_running(process);
+    }
+    if (gfxipc_msg_pending(process)) result = POLL_WINDOW;
+    irq_restore(flags);
+    return result;
 }
 
 void gfxipc_notify_exit(uint32_t pid) {

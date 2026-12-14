@@ -10,7 +10,7 @@
  *                read the same file)
  *   display      the screen the graphics server reported, the pixel format
  *                and the decoration geometry the compositor uses
- *   network      the VirtIO device the kernel drives, its lease and its
+ *   network      the Ethernet device the kernel drives, its lease and its
  *                counters, read from SYS_NETINFO
  *   input        the PS/2 devices, the scancode set and the live modifier
  *                state of the last key
@@ -27,6 +27,7 @@
  */
 
 #include <echos/gui.h>
+#include <echos/netutil.h>
 #include <echos/unistd.h>
 #include <echos/errno.h>
 #include <echos/runtime.h>
@@ -241,7 +242,7 @@ static void draw_display(struct gfx_surface *surface, int32_t x, int32_t y,
     append_number(value, sizeof(value), info.height);
     row_value(surface, a, 0, "Resolution", value);
     value[0] = '\0';
-    append_number(value, sizeof(value), info.width * 4);
+    append_number(value, sizeof(value), info.stride * 4);
     append(value, sizeof(value), " byte rows");
     row_value(surface, a, 1, "Framebuffer stride", value);
     row_value(surface, a, 2, "Pixel format", "32-bit direct colour");
@@ -258,9 +259,6 @@ static void draw_display(struct gfx_surface *surface, int32_t x, int32_t y,
     gx_text(surface, x, y + 376,
              "Resolution and refresh rate are fixed by the boot framebuffer.",
              1, theme.dim);
-    gx_text(surface, x, y + 394,
-             "This build exposes no display-mode control to ring 3.",
-             1, theme.dim);
 }
 
 static void draw_network(struct gfx_surface *surface, int32_t x, int32_t y,
@@ -269,85 +267,50 @@ static void draw_network(struct gfx_surface *surface, int32_t x, int32_t y,
     zero(&net, sizeof(net));
     int result = netinfo(&net);
     char value[64];
-    char number[24];
-
     struct gfx_rect a = {x, y, width, 190};
     card(surface, a);
-    card_title(surface, a, "Ethernet (VirtIO)",
-               result == 0 ? (net.device_up ? "device up" : "no device")
-                           : "unavailable");
-    if (result == 0) {
-        row_value(surface, a, 0, "Link", net.link_up ? "carrier detected"
-                                                      : "no carrier");
-        row_value(surface, a, 1, "Lease", net.configured ? "DHCP lease held"
-                                                         : "no lease");
-        value[0] = '\0';
-        if (net.ip != 0) {
-            append_number(value, sizeof(value), (net.ip >> 24) & 0xFF);
-            append(value, sizeof(value), ".");
-            append_number(value, sizeof(value), (net.ip >> 16) & 0xFF);
-            append(value, sizeof(value), ".");
-            append_number(value, sizeof(value), (net.ip >> 8) & 0xFF);
-            append(value, sizeof(value), ".");
-            append_number(value, sizeof(value), net.ip & 0xFF);
-        } else {
-            append(value, sizeof(value), "no address");
-        }
-        row_value(surface, a, 2, "IP address", value);
-        value[0] = '\0';
-        append_number(value, sizeof(value), (net.gateway >> 24) & 0xFF);
-        append(value, sizeof(value), ".");
-        append_number(value, sizeof(value), (net.gateway >> 16) & 0xFF);
-        append(value, sizeof(value), ".");
-        append_number(value, sizeof(value), (net.gateway >> 8) & 0xFF);
-        append(value, sizeof(value), ".");
-        append_number(value, sizeof(value), net.gateway & 0xFF);
-        row_value(surface, a, 3, "Gateway", value);
-        value[0] = '\0';
-        format_hex(value, sizeof(value), net.mac[0], 2);
-        append(value, sizeof(value), ":");
-        format_hex(value + text_length(value),
-                   sizeof(value) - (uint32_t)text_length(value), net.mac[1], 2);
-        append(value, sizeof(value), ":");
-        format_hex(value + text_length(value),
-                   sizeof(value) - (uint32_t)text_length(value), net.mac[2], 2);
+    card_title(surface, a, echos_nic_name(net.driver),
+               result ? "Unavailable" : !net.device_up ? "No device" :
+               !net.link_up ? "Link down" : net.configured ? "Connected" : "Link up");
+    if (result == 0 && net.device_up) {
+        row_value(surface, a, 0, "Lease", net.configured ? "DHCP lease held" : "No lease");
+        echos_format_ip(net.ip, value);
+        row_value(surface, a, 1, "IP address", net.ip ? value : "No address");
+        echos_format_ip(net.gateway, value);
+        row_value(surface, a, 2, "Gateway", net.gateway ? value : "Unavailable");
+        echos_format_ip(net.dns, value);
+        row_value(surface, a, 3, "DNS server", net.dns ? value : "Unavailable");
+        echos_format_mac(net.mac, value);
         row_value(surface, a, 4, "MAC address", value);
     } else {
-        row_value(surface, a, 0, "Device", "the kernel has no network driver");
+        row_value(surface, a, 0, "Adapter", "Attach VirtIO Ethernet or Intel E1000");
     }
 
     struct gfx_rect b = {x, y + 206, width, 146};
     card(surface, b);
     card_title(surface, b, "Counters", result == 0 ? "since boot" : NULL);
-    if (result == 0) {
-        value[0] = '\0';
+    if (!result) {
+        value[0] = 0;
         append_number(value, sizeof(value), net.rx_packets);
         row_value(surface, b, 0, "Received", value);
-        value[0] = '\0';
+        value[0] = 0;
         append_number(value, sizeof(value), net.tx_packets);
         row_value(surface, b, 1, "Transmitted", value);
-        value[0] = '\0';
+        value[0] = 0;
         append_number(value, sizeof(value), net.arp_requests);
         append(value, sizeof(value), " requests, ");
-        append_number(number, sizeof(number), net.arp_cache_hits);
-        append(value, sizeof(value), number);
+        append_number(value, sizeof(value), net.arp_cache_hits);
         append(value, sizeof(value), " hits");
         row_value(surface, b, 2, "ARP cache", value);
-        value[0] = '\0';
+        value[0] = 0;
         append_number(value, sizeof(value), net.dhcp_acks);
         append(value, sizeof(value), " ACKs, ");
-        append_number(number, sizeof(number), net.dns_answers);
-        append(value, sizeof(value), number);
+        append_number(value, sizeof(value), net.dns_answers);
         append(value, sizeof(value), " DNS answers");
         row_value(surface, b, 3, "DHCP / DNS", value);
     }
-
-    gx_text(surface, x, y + 370,
-             "Wi-Fi is not offered: this kernel has no wireless driver.", 1,
-             theme.dim);
-    gx_text(surface, x, y + 388,
-             "The network cannot be reconfigured from Settings in this build.",
-             1, theme.dim);
+    gx_text_fit(surface, x, y + 371, width,
+                "In VMware, use E1000 with NAT and restart echOS after changes.", 1, theme.dim);
 }
 
 static void draw_input(struct gfx_surface *surface, int32_t x, int32_t y,
@@ -716,6 +679,16 @@ int main(int argc, char **argv, char **envp) {
             }
             handle_event(&event);
         }
-        sleep_ms(10);
+        /* Refresh telemetry without compositing the sidebar or footer. */
+        bool live = page == PAGE_NETWORK || page == PAGE_SYSTEM;
+        if (poll(POLL_WINDOW, -1, live ? ECHOS_TIMER_HZ : ECHOS_TIMER_HZ * 5) == 0 && live) {
+            struct gfx_rect area = {SIDEBAR_W + 28, HEAD + 74,
+                                    window->width - SIDEBAR_W - 56, 356};
+            gfx_set_clip(&window->surface, area);
+            gfx_fill_rect(&window->surface, area, theme.window);
+            draw_page(&window->surface, area.x, area.y, area.w);
+            gfx_clear_clip(&window->surface);
+            gx_present_rect(window, area);
+        }
     }
 }

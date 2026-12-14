@@ -2,7 +2,7 @@
  * EchOS — network runtime verification.
  *
  * The boot-time self-tests in net.c are pure logic: they never touch a device.
- * This file is the other half: it drives the real VirtIO-net device through
+ * This file is the other half: it drives the active Ethernet device through
  * ARP, ICMP, UDP, DNS and TCP and reports what actually happened.
  *
  * Every stage prints its own NETTEST line with one of four verdicts:
@@ -24,7 +24,7 @@
  */
 
 #include <echos/net.h>
-#include <echos/virtio_net.h>
+#include <echos/nic.h>
 #include <echos/pit.h>
 #include <echos/types.h>
 #include <echos/kprintf.h>
@@ -298,18 +298,18 @@ static void test_arp_timeout(const struct net_config *cfg) {
 void net_runtime_test(void) {
     runtime_failures = 0;
 
-    if (!virtio_net_ready()) {
+    if (!nic) {
         verdict("device", "", "SKIP (no NIC)");
         return;
     }
 
     struct net_config *cfg = net_get_config();
     uint8_t mac[ETH_ADDR_LEN];
-    virtio_net_mac(mac);
+    nic->mac(mac);
     char macbuf[18];
     format_mac(mac, macbuf);
     kprintf("NETTEST     : device %llu descriptors, link %s, MAC %s PASS\n",
-            (unsigned long long)VIRTIO_NET_QUEUE_SIZE,
+            (unsigned long long)nic->stats->rx_descriptors,
             net_link_up() ? "up" : "down", macbuf);
 
     if (!cfg->configured) {
@@ -333,7 +333,7 @@ void net_runtime_test(void) {
     test_arp_timeout(cfg);
 
     const struct net_stats *stats = net_get_stats();
-    const struct virtio_net_stats *device = virtio_net_get_stats();
+    const struct nic_stats *device = nic->stats;
     kprintf("NETTEST     : stats rx %llu tx %llu arp_rq %llu icmp_rx %llu "
             "udp_rx %llu tcp_seg %llu device_tx %llu device_rx %llu\n",
             (unsigned long long)stats->rx_packets,

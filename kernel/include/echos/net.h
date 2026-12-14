@@ -249,7 +249,7 @@ struct net_tcp_conn {
     uint32_t snd_una; /* oldest unacknowledged sequence number */
     uint32_t rcv_nxt; /* next sequence number we expect */
     uint8_t rx[NET_TCP_RX_CAPACITY];
-    uint16_t rx_length;
+    uint16_t rx_head, rx_length;
     bool reset;   /* the peer sent RST */
     bool fin;     /* the peer sent FIN */
 };

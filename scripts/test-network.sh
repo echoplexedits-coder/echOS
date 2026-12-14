@@ -1,14 +1,15 @@
 #!/bin/sh
-# EchOS — VirtIO-net runtime test.
+# EchOS — Ethernet runtime test.
 #
 # Usage: scripts/test-network.sh [bios|uefi]
 #
-# Boots the ISO with a real emulated VirtIO-net device attached to QEMU
+# Boots the ISO with a real emulated Ethernet device attached to QEMU
 # user-mode networking, plus a host-side UDP/TCP echo service, and checks the
 # kernel's own NETTEST report. The kernel drives the device; this script only
 # asserts on what the kernel printed and on the host-side capture.
 #
 # Environment:
+#   ECHOS_NIC      virtio-net-pci (default), e1000 or e1000-82545em
 #   ECHOS_NET_TIMEOUT  seconds to let the boot run (default 240)
 #   ECHOS_TOOLS        toolchain prefix (see scripts/toolenv.sh)
 set -eu
@@ -17,6 +18,11 @@ cd "$(dirname "$0")/.."
 . scripts/toolenv.sh
 
 MODE="${1:-bios}"
+NIC="${ECHOS_NIC:-virtio-net-pci}"
+case "$NIC" in
+    virtio-net-pci|e1000|e1000-82545em) ;;
+    *) echo "unsupported ECHOS_NIC: $NIC" >&2; exit 1 ;;
+esac
 ISO="build/echos.iso"
 LOG="build/net-serial-$MODE.log"
 PCAP="build/net-$MODE.pcap"
@@ -49,7 +55,7 @@ fi
 QEMU_ARGS="-M q35 -m 512M -cdrom $ISO -boot d -serial file:$LOG -display none"
 QEMU_ARGS="$QEMU_ARGS -drive file=build/testdisk.img,format=raw,if=none,id=echosdisk"
 QEMU_ARGS="$QEMU_ARGS -device ide-hd,drive=echosdisk"
-QEMU_ARGS="$QEMU_ARGS -netdev user,id=n0 -device virtio-net-pci,netdev=n0"
+QEMU_ARGS="$QEMU_ARGS -netdev user,id=n0 -device $NIC,netdev=n0"
 QEMU_ARGS="$QEMU_ARGS -object filter-dump,id=f1,netdev=n0,file=$PCAP"
 
 if [ -f "$ECHOS_TOOLS/share/qemu/bios-256k.bin" ]; then
@@ -68,7 +74,7 @@ if [ "$MODE" = "uefi" ]; then
     QEMU_ARGS="$QEMU_ARGS -drive if=pflash,format=raw,unit=1,file=build/OVMF_VARS.fd"
 fi
 
-echo "booting $MODE with virtio-net-pci on QEMU user networking (up to ${TIMEOUT}s)"
+echo "booting $MODE with $NIC on QEMU user networking (up to ${TIMEOUT}s)"
 # shellcheck disable=SC2086
 timeout -k 2 "$TIMEOUT" qemu-system-x86_64 $QEMU_ARGS >/dev/null 2>&1 || true
 
@@ -93,7 +99,11 @@ require_ere() {
     fi
 }
 
-require_ere "VirtIO-net legacy device initialised" "VirtIO-net: legacy device at I/O"
+case "$NIC" in
+    virtio-net-pci) require_ere "VirtIO-net initialised" "VirtIO-net: legacy device at I/O" ;;
+    e1000) require_ere "82540EM initialised" "^E1000 +: Intel 8086:100e" ;;
+    e1000-82545em) require_ere "82545EM initialised" "^E1000 +: Intel 8086:100f" ;;
+esac
 require_ere "driver reports a burst of RX descriptors" "descriptors resident, MAC"
 require_ere "DHCP acquired a real lease" "^DHCP  +: bound"
 require_ere "ARP resolved the gateway" "^NETTEST +: arp .* PASS$"
@@ -111,7 +121,7 @@ require_ere "an unowned address did not resolve" "^NETTEST +: arp-timeout .* PAS
 if printf '%s\n' "$plain" | grep -Fq "NETTEST     : dns example.com -> "; then
     echo "  ok    DNS resolved a real name through the DHCP server"
 elif printf '%s\n' "$plain" | grep -Fq "NETTEST     : dns example.com BLOCKED"; then
-    echo "  BLOCKED  DNS: the host has no working upstream resolver"
+    echo "  BLOCKED  DNS: no upstream reply received within one second"
 else
     echo "  FAIL  DNS: no verdict printed"
     fail=1
@@ -169,7 +179,7 @@ fi
 
 if [ "$fail" -ne 0 ]; then
     echo "FAIL: $MODE network test (serial log: $LOG)"
-    printf '%s\n' "$plain" | grep -E '^(NETTEST|DHCP|Net |VirtIO)' | sed 's/^/        /'
+    printf '%s\n' "$plain" | grep -E '^(NETTEST|DHCP|Net |VirtIO|E1000)' | sed 's/^/        /'
     exit 1
 fi
 

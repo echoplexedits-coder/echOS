@@ -101,9 +101,7 @@
  * would be a lie about what the program is looking at. */
 #define ECHOS_MAP_SUPPORTED (ECHOS_MAP_PRIVATE | ECHOS_MAP_ANONYMOUS)
 
-/* Clock ids for SYS_CLOCKGETTIME. There is no RTC driver, so there is no
- * realtime clock to report; asking for it is an explicit error, never a
- * fabricated date. */
+/* Clock ids for SYS_CLOCKGETTIME. Calendar time is available via SYS_RTC. */
 #define ECHOS_CLOCK_MONOTONIC 0
 #define ECHOS_CLOCK_UPTIME    1
 
@@ -533,6 +531,9 @@ struct echos_meminfo {
  * Addresses are the numeric values the kernel uses (10.0.2.15 is 0x0A00020F),
  * not wire order: user programs format them, they never put them on a wire. */
 #define ECHOS_NET_MAC_LEN 6
+#define ECHOS_NIC_NONE 0
+#define ECHOS_NIC_VIRTIO 1
+#define ECHOS_NIC_E1000 2
 
 struct echos_netinfo {
     uint32_t ip;
@@ -542,8 +543,8 @@ struct echos_netinfo {
     uint8_t mac[ECHOS_NET_MAC_LEN];
     uint8_t configured; /* a lease has been accepted          */
     uint8_t link_up;    /* the device reports carrier         */
-    uint8_t device_up;  /* a VirtIO-net device was initialised */
-    uint8_t padding;
+    uint8_t device_up;  /* an Ethernet device was initialised */
+    uint8_t driver;     /* ECHOS_NIC_* in the former padding byte */
     uint64_t rx_packets;
     uint64_t tx_packets;
     uint64_t tx_dropped;

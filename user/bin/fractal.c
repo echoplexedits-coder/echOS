@@ -61,6 +61,6 @@ int main(int argc, char **argv, char **envp) {
                 draw();
             }
         }
-        sleep_ms(10);
+        (void)poll(POLL_WINDOW, -1, ECHOS_TIMER_HZ * 5);
     }
 }

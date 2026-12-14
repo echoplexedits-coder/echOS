@@ -4,6 +4,7 @@
 # Usage: scripts/run-qemu.sh <bios|uefi>
 #
 # Environment:
+#   ECHOS_NIC      virtio-net-pci (default), e1000 or e1000-82545em
 #   ECHOS_SERIAL   QEMU serial backend (default: "mon:stdio")
 #   ECHOS_DISPLAY  QEMU display backend (default: QEMU's own default)
 #   ECHOS_RESOLUTION  initial screen size as WxH (default: 1280x800). The
@@ -16,7 +17,7 @@
 #                  (used by scripts/test-input.sh to inject input)
 #   ECHOS_DISK     SATA disk image to attach (default: build/testdisk.img
 #                  when it exists; set to "none" to boot without a disk)
-#   ECHOS_NET      when non-empty, attach a VirtIO-net NIC on QEMU user-mode
+#   ECHOS_NET      when non-empty, attach an Ethernet NIC on QEMU user-mode
 #                  networking (the guest sees 10.0.2.15/24 with gateway 10.0.2.2)
 #   ECHOS_NET_CAPTURE  with ECHOS_NET, also dump the NIC's traffic to this file
 set -eu
@@ -25,6 +26,11 @@ cd "$(dirname "$0")/.."
 . scripts/toolenv.sh
 
 MODE="${1:-bios}"
+NIC="${ECHOS_NIC:-virtio-net-pci}"
+case "$NIC" in
+    virtio-net-pci|e1000|e1000-82545em) ;;
+    *) echo "unsupported ECHOS_NIC: $NIC" >&2; exit 1 ;;
+esac
 ISO="${ECHOS_ISO:-build/echos.iso}"
 SERIAL="${ECHOS_SERIAL:-mon:stdio}"
 MEMORY="${ECHOS_MEMORY:-512M}"
@@ -80,11 +86,14 @@ fi
 # really sees a device; a plain boot has none and must stay unaffected.
 if [ -n "${ECHOS_NET:-}" ]; then
     set -- "$@" -netdev "user,id=echosnet" \
-        -device "virtio-net-pci,netdev=echosnet"
+        -device "$NIC,netdev=echosnet"
     if [ -n "${ECHOS_NET_CAPTURE:-}" ]; then
         set -- "$@" -object \
             "filter-dump,id=echosnet-dump,netdev=echosnet,file=$ECHOS_NET_CAPTURE"
     fi
+else
+    # QEMU would otherwise silently create its own default Ethernet adapter.
+    set -- "$@" -nic none
 fi
 
 if [ -n "${ECHOS_MONITOR:-}" ]; then

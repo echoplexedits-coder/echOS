@@ -99,6 +99,8 @@ int64_t gfxipc_msg_recv(struct process *process, struct echos_msg *out);
 
 /* True when `process` has at least one message queued. */
 bool gfxipc_msg_pending(struct process *process);
+/* Non-consuming wait for this process's queue, until an absolute PIT tick. */
+int64_t gfxipc_msg_wait(struct process *process, uint64_t deadline);
 
 /* Kernel notification: tell the graphics server that `pid` exited. */
 void gfxipc_notify_exit(uint32_t pid);

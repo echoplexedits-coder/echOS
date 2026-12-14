@@ -1273,6 +1273,6 @@ int main(int argc, char **argv, char **envp) {
             handle_event(&event);
         }
         if (dirty) { redraw(); dirty = false; }
-        sleep_ms(6);
+        (void)poll(POLL_WINDOW, -1, ECHOS_TIMER_HZ * 5);
     }
 }

@@ -2,7 +2,7 @@
 
 The browser and its network worker are freestanding echOS programs.
 The window server still owns the framebuffer and GPU. The programs have
-no host service requirement. Use a VirtIO Ethernet device with DHCP,
+no host service requirement. Use legacy VirtIO Ethernet or Intel E1000 with DHCP,
 an accurate UTC hardware clock and an x86-64 CPU with SSE2 and RDRAND.
 
 ## Build and launch
@@ -32,9 +32,11 @@ the same negative errno convention and checked kernel copies.
 | 71 | SYS_POLL | Wait for a bitmask of TCP data or termination, pipe bytes or EOF, and queued GUI messages. |
 
 `poll(events, pipe_fd, timeout_ticks)` probes immediately for a zero
-timeout. Otherwise it sleeps one scheduler tick between checks (10 ms).
-It does not consume events. A window client receives input via the
-server's message queue. The server retains its existing input wait.
+timeout. A window-only wait parks on the caller's message queue until
+delivery, a signal or the deadline. Mixed and network waits check once
+per scheduler tick (10 ms). None consume events. The graphics server
+retains its own input wait. TCP uses a 32 KiB circular receive buffer
+and advertises at most 8 KiB at a time to limit packet bursts.
 This API targets the single TCP endpoint, not POSIX arrays of sockets.
 
 BROWSER.ELF starts FETCH.ELF with a request pipe and a response pipe.
@@ -77,10 +79,13 @@ It generates a short-lived CA in a temporary directory and builds an
 isolated image under `build/web-test`. Only that worker includes the
 test anchor and synthetic host mapping. Never distribute the test ISO.
 
-The test boots the desktop with BIOS plus VirtIO-GPU and UEFI plus
-software rendering. It checks a real TLS GET through both redirect codes,
-rejects a wrong hostname, checks CSS, antialiasing and PNG/JPEG colors
-in screenshots, scrolls, types during a delayed GET and closes the window.
+The test boots BIOS with VirtIO networking and GPU, then UEFI with
+an Intel 82545EM and software rendering. It opens the local guide, loads
+a 48 KB TLS response through two redirects and checks CSS, antialiasing,
+PNG/JPEG colors, find highlights and scrolling in screenshots. It rejects
+a wrong hostname, types and cancels during a delayed GET, then opens a
+new stream for a chunked response. Run `make test-web-unit` separately
+for URL resolution, origin checks and clock conversion.
 It requires successful GPU present, reset and recreation in the GPU case.
 The fixture uses a loopback server. This test does not establish public
 website compatibility.

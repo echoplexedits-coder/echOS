@@ -311,11 +311,6 @@ static uint8_t resource_owner = GPU_OWNER_CPU;
 
 static struct gpu_stats stats = {0};
 
-/* Async completion tracking. */
-static uint64_t pending_fence = 0;
-static bool pending_complete = true;
-static uint64_t pending_submitted_ticks = 0;
-
 bool gpu_init(void) {
     available = false;
 

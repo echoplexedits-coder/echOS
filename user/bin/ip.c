@@ -41,7 +41,7 @@ int main(int argc, char **argv, char **envp) {
     }
 
     if (!info.device_up) {
-        print_line("eth0: no VirtIO-net device");
+        print_line("eth0: no supported Ethernet device");
         return 1;
     }
 
@@ -53,6 +53,7 @@ int main(int argc, char **argv, char **envp) {
         print_line("eth0: no address (DHCP did not complete)");
     }
 
+    printf("      adapter %s\n", echos_nic_name(info.driver));
     char mac[18];
     echos_format_mac(info.mac, mac);
     printf("      link %s  mac %s\n", info.link_up ? "up" : "down", mac);

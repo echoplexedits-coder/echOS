@@ -73,6 +73,11 @@ help:
 	@echo "  make tools       download and unpack Limine $(LIMINE_VERSION)"
 	@echo "  make kernel      compile and link build/echos.elf"
 	@echo "  make iso         build the hybrid BIOS/UEFI ISO"
+	@echo "  make live-iso    build echOS Live with the desktop and browser"
+	@echo "  make package-live  refresh the Live ISO, VMware ZIP and hashes in downloads/"
+	@echo "  make test-live-package  check downloads and boot them in QEMU"
+	@echo "  make test-web    exercise the browser on BIOS and UEFI with a local TLS site"
+	@echo "  make test-web-unit  test URL resolution and UTC formatting on the host"
 	@echo "  make iso-bios    build the ISO and boot-test it on BIOS"
 	@echo "  make iso-uefi    build the ISO and boot-test it on UEFI"
 	@echo "  make run         boot the ISO in QEMU (BIOS, graphical)"
@@ -126,6 +131,10 @@ $(OBJ_DIR)/%.o: %.S
 live-iso: kernel tools
 	@scripts/mk-testdisk.sh live
 	@scripts/mkiso.sh live
+
+.PHONY: package-live
+package-live: live-iso
+	@python3 scripts/package-live.py
 
 iso: kernel tools
 	@scripts/mkiso.sh
@@ -251,5 +260,16 @@ $(OBJ_DIR)/kernel/proc/elf_test.o: $(BUILD_DIR)/firefox $(BUILD_DIR)/ld.so
 endif
 
 .PHONY: test-web
-test-web: kernel tools
+test-web: kernel tools test-web-unit
 	@python3 scripts/test-web.py
+
+.PHONY: test-web-unit
+test-web-unit:
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c17 -O2 -Wall -Wextra -fno-builtin -Iuser/include -Iinclude \
+		tests/unit/test_web.c user/runtime/string.c -o $(BUILD_DIR)/test-web-unit
+	@$(BUILD_DIR)/test-web-unit
+
+.PHONY: test-live-package
+test-live-package:
+	@python3 scripts/test-live-package.py

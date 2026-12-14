@@ -365,7 +365,7 @@ static int receive(struct echos_gfx_msg *message, uint32_t tries,
             }
         }
         if (attempt + 1 < tries) {
-            sleep_ms(5);
+            (void)poll(POLL_WINDOW, -1, 1);
         }
     }
     return 0;
@@ -687,17 +687,18 @@ int gx_background_poll(struct gx_event *event) {
 
 int gx_wait(struct gx_window *window, struct gx_event *event,
             uint64_t timeout_ms) {
-    uint64_t waited = 0;
+    uint64_t start = getticks();
+    uint64_t ticks = timeout_ms / ECHOS_TICK_MS + (timeout_ms % ECHOS_TICK_MS != 0);
     for (;;) {
         int polled = gx_poll(window, event);
         if (polled != 0) {
             return polled;
         }
-        if (waited >= timeout_ms) {
-            return 0;
-        }
-        sleep_ms(5);
-        waited += 5;
+        uint64_t elapsed = getticks() - start;
+        if (elapsed >= ticks) return 0;
+        uint64_t left = ticks - elapsed;
+        if (poll(POLL_WINDOW, -1, left > ECHOS_TIMER_HZ ? ECHOS_TIMER_HZ : left) < 0)
+            return -1;
     }
 }
 

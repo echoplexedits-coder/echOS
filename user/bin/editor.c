@@ -390,29 +390,30 @@ static void redraw(void) {
 
 /* ---- input -------------------------------------------------------------- */
 
-static void handle_event(const struct gx_event *event) {
+static bool handle_event(const struct gx_event *event) {
     if (event->type == ECHOS_GFX_EV_BUTTON && event->pressed) {
         if (event->y >= 14 && event->y < 44 &&
             event->x >= window->width - 116) {
             save_file();
-            redraw();
+            return true;
         }
-        return;
+        return false;
     }
     if (event->type != ECHOS_GFX_EV_KEY || !event->pressed) {
-        return;
+        return false;
     }
     bool ctrl = (event->mods & 0x04) != 0;
     char ch = (char)event->character;
     if (ctrl) {
-        if (ch == 's' || ch == 'S') {
+        if (event->key == 0x1F) {
             save_file();
-        } else if (ch == 'q' || ch == 'Q') {
+            return true;
+        }
+        if (event->key == 0x10) {
             gx_close(window);
             exit(0);
         }
-        redraw();
-        return;
+        return false;
     }
     switch (event->key) {
         case 0x1C:
@@ -451,7 +452,7 @@ static void handle_event(const struct gx_event *event) {
             }
             break;
         case 0x01:
-            return;
+            return false;
         default:
             if (ch >= 32 && ch < 127) {
                 insert(ch);
@@ -461,7 +462,7 @@ static void handle_event(const struct gx_event *event) {
             }
             break;
     }
-    redraw();
+    return true;
 }
 
 int main(int argc, char **argv, char **envp) {
@@ -486,14 +487,16 @@ int main(int argc, char **argv, char **envp) {
     load_file();
     redraw();
     for (;;) {
+        bool repaint = false;
         struct gx_event event;
         while (gx_poll(window, &event) > 0) {
             if (event.type == ECHOS_GFX_EV_CLOSE) {
                 gx_close(window);
                 return 0;
             }
-            handle_event(&event);
+            if (handle_event(&event)) repaint = true;
         }
-        sleep_ms(10);
+        if (repaint) redraw();
+        (void)poll(POLL_WINDOW, -1, ECHOS_TIMER_HZ * 5);
     }
 }

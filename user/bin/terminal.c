@@ -9,7 +9,7 @@
  *   meminfo                               SYS_MEMINFO, real frame counters
  *   net                                   SYS_NETINFO, the live device
  *   uname                                 SYS_UNAME
- *   date                                  reports that there is no RTC
+ *   date                                  UTC date and time
  *   echo, help, clear, exit               the interpreter itself
  *
  * It does not spawn /BIN/SHELL.ELF: this window runs inside one process, and
@@ -19,6 +19,8 @@
  */
 
 #include <echos/gui.h>
+#include <echos/netutil.h>
+#include <echos/datetime.h>
 #include <echos/unistd.h>
 #include <echos/errno.h>
 #include <echos/runtime.h>
@@ -454,21 +456,22 @@ static void command_net(void) {
     }
     char line[LINE_MAX];
     line[0] = '\0';
-    append(line, sizeof(line), info.device_up ? "device  up, "
-                                              : "device  absent, ");
+    append(line, sizeof(line), echos_nic_name(info.driver));
+    append(line, sizeof(line), ", ");
     append(line, sizeof(line), info.link_up ? "link up, " : "link down, ");
     append(line, sizeof(line), info.configured ? "lease held" : "no lease");
     screen_line(line);
     if (info.ip != 0) {
-        line[0] = '\0';
-        append(line, sizeof(line), "ip      ");
-        append_number(line, sizeof(line), (info.ip >> 24) & 0xFF);
-        append(line, sizeof(line), ".");
-        append_number(line, sizeof(line), (info.ip >> 16) & 0xFF);
-        append(line, sizeof(line), ".");
-        append_number(line, sizeof(line), (info.ip >> 8) & 0xFF);
-        append(line, sizeof(line), ".");
-        append_number(line, sizeof(line), info.ip & 0xFF);
+        char address[16];
+        echos_format_ip(info.ip, address);
+        copy_text(line, sizeof(line), "ip ");
+        append(line, sizeof(line), address);
+        append(line, sizeof(line), "   gateway ");
+        echos_format_ip(info.gateway, address);
+        append(line, sizeof(line), address);
+        append(line, sizeof(line), "   dns ");
+        echos_format_ip(info.dns, address);
+        append(line, sizeof(line), address);
         screen_line(line);
     }
     line[0] = '\0';
@@ -526,7 +529,7 @@ static void command_help(void) {
     screen_line("  cp <a> <b>     copy through the VFS  mv <a> <b>");
     screen_line("  ps             live processes        meminfo");
     screen_line("  net            network device        uname");
-    screen_line("  date           reports the RTC state clear   exit");
+    screen_line("  date           UTC date and time     clear   exit");
 }
 
 static void run_command(const char *line) {
@@ -566,16 +569,15 @@ static void run_command(const char *line) {
     const char *command = argv[0];
     if (!strcmp(command, "linux")) {
         command_linux();
-    } else if (command[0] == 'l' && command[1] == 's' && command[2] == '\0') {
+    } else if (!strcmp(command, "ls")) {
         command_ls(argc > 1 ? argv[1] : NULL);
-    } else if (command[0] == 'c' && command[1] == 'd' && command[2] == '\0') {
+    } else if (!strcmp(command, "cd")) {
         command_cd(argc > 1 ? argv[1] : NULL);
-    } else if (command[0] == 'p' && command[1] == 'w' && command[2] == 'd') {
+    } else if (!strcmp(command, "pwd")) {
         screen_line(cwd);
-    } else if (command[0] == 'c' && command[1] == 'a' && command[2] == 't') {
+    } else if (!strcmp(command, "cat")) {
         command_cat(argc > 1 ? argv[1] : NULL);
-    } else if (command[0] == 'e' && command[1] == 'c' && command[2] == 'h' &&
-               command[3] == 'o') {
+    } else if (!strcmp(command, "echo")) {
         char text[LINE_MAX];
         text[0] = '\0';
         for (int32_t index = 1; index < argc; index++) {
@@ -585,35 +587,30 @@ static void run_command(const char *line) {
             append(text, sizeof(text), argv[index]);
         }
         screen_line(text);
-    } else if (command[0] == 'm' && command[1] == 'k' && command[2] == 'd' &&
-               command[3] == 'i' && command[4] == 'r') {
+    } else if (!strcmp(command, "mkdir")) {
         command_mkdir(argc > 1 ? argv[1] : NULL);
-    } else if (command[0] == 'r' && command[1] == 'm' && command[2] == '\0') {
+    } else if (!strcmp(command, "rm")) {
         command_rm(argc > 1 ? argv[1] : NULL);
-    } else if (command[0] == 'c' && command[1] == 'p' && command[2] == '\0') {
+    } else if (!strcmp(command, "cp")) {
         command_cp(argc > 1 ? argv[1] : NULL, argc > 2 ? argv[2] : NULL);
-    } else if (command[0] == 'm' && command[1] == 'v' && command[2] == '\0') {
+    } else if (!strcmp(command, "mv")) {
         command_mv(argc > 1 ? argv[1] : NULL, argc > 2 ? argv[2] : NULL);
-    } else if (command[0] == 'p' && command[1] == 's' && command[2] == '\0') {
+    } else if (!strcmp(command, "ps")) {
         command_ps();
-    } else if (command[0] == 'm' && command[1] == 'e' && command[2] == 'm') {
+    } else if (!strcmp(command, "meminfo") || !strcmp(command, "mem")) {
         command_mem();
-    } else if (command[0] == 'n' && command[1] == 'e' && command[2] == 't') {
+    } else if (!strcmp(command, "net")) {
         command_net();
-    } else if (command[0] == 'u' && command[1] == 'n' && command[2] == 'a') {
+    } else if (!strcmp(command, "uname")) {
         command_uname();
-    } else if (command[0] == 'd' && command[1] == 'a' && command[2] == 't') {
-        char text[LINE_MAX];
-        text[0] = '\0';
-        append(text, sizeof(text), "no realtime clock in this kernel; uptime ");
-        append_number(text, sizeof(text), getticks() / ECHOS_TIMER_HZ);
-        append(text, sizeof(text), " s");
-        screen_line(text);
-    } else if (command[0] == 'c' && command[1] == 'l' && command[2] == 'e') {
+    } else if (!strcmp(command, "date")) {
+        char text[24];
+        screen_line(format_utc(text, rtc_utc()) ? text : "RTC unavailable");
+    } else if (!strcmp(command, "clear")) {
         line_count = 0;
-    } else if (command[0] == 'h' && command[1] == 'e' && command[2] == 'l') {
+    } else if (!strcmp(command, "help")) {
         command_help();
-    } else if (command[0] == 'e' && command[1] == 'x' && command[2] == 'i') {
+    } else if (!strcmp(command, "exit")) {
         exit(0);
     } else {
         char text[LINE_MAX];
@@ -626,6 +623,34 @@ static void run_command(const char *line) {
 }
 
 /* ---- drawing ------------------------------------------------------------ */
+
+/* Editing the command line changes only this strip of the shared surface. */
+static void draw_prompt(bool present) {
+    struct gfx_surface *surface = &window->surface;
+    int32_t width = window->width;
+    int32_t prompt_y = window->height - FOOTER - 30;
+    struct gfx_rect strip = {0, prompt_y, width, 30};
+    gfx_fill_rect(surface, strip, theme->back);
+    char prompt[PATH_MAX_LEN + 16];
+    prompt[0] = '\0';
+    append(prompt, sizeof(prompt), "echos:");
+    append(prompt, sizeof(prompt), cwd);
+    append(prompt, sizeof(prompt), "$");
+    /* Retain the end of deep paths, leaving room for the caret. */
+    int32_t cells = (width - 32 - 12) / 8 - input_length;
+    int32_t skip = text_length(prompt) - cells;
+    const char *visible_prompt = prompt + (skip > 0 ? skip : 0);
+    gx_mono(surface, 16, prompt_y + 8, visible_prompt, theme->accent_bright);
+    int32_t prompt_width = gfx_text_width(visible_prompt, 1) + 10;
+    gx_mono(surface, 16 + prompt_width, prompt_y + 8, input, theme->text);
+    gfx_fill_rect(surface,
+                  (struct gfx_rect){16 + prompt_width +
+                                        input_length * 8 + 1,
+                                    prompt_y + 6, 1, 12},
+                  theme->accent);
+
+    if (present) gx_present_rect(window, strip);
+}
 
 static void redraw(void) {
     struct gfx_surface *surface = &window->surface;
@@ -663,24 +688,7 @@ static void redraw(void) {
     gfx_fill_rect(surface,
                   (struct gfx_rect){0, prompt_y - 6, width, 1},
                   theme->border);
-    char prompt[PATH_MAX_LEN + 16];
-    prompt[0] = '\0';
-    append(prompt, sizeof(prompt), "echos:");
-    append(prompt, sizeof(prompt), cwd);
-    append(prompt, sizeof(prompt), "$");
-    /* Retain the end of deep paths, leaving room for the caret. */
-    int32_t cells = (width - 32 - 12) / 8 - input_length;
-    int32_t skip = text_length(prompt) - cells;
-    const char *visible_prompt = prompt + (skip > 0 ? skip : 0);
-    gx_mono(surface, 16, prompt_y + 8, visible_prompt, theme->accent_bright);
-    int32_t prompt_width = gfx_text_width(visible_prompt, 1) + 10;
-    gx_mono(surface, 16 + prompt_width, prompt_y + 8, input, theme->text);
-    gfx_fill_rect(surface,
-                  (struct gfx_rect){16 + prompt_width +
-                                        input_length * 8 + 1,
-                                    prompt_y + 6, 1, 12},
-                  theme->accent);
-
+    draw_prompt(false);
     gfx_fill_rect(surface,
                   (struct gfx_rect){0, height - FOOTER, width, FOOTER},
                   theme->header);
@@ -766,17 +774,21 @@ int main(int argc, char **argv, char **envp) {
            TERM_H);
     redraw();
     for (;;) {
-        bool dirty = false;
+        bool dirty = false, full = false;
         struct gx_event event;
         while (gx_poll(window, &event) > 0) {
             if (event.type == ECHOS_GFX_EV_CLOSE) {
                 gx_close(window);
                 return 0;
             }
-            if (event.type == ECHOS_GFX_EV_KEY && event.pressed) dirty = true;
+            if (event.type == ECHOS_GFX_EV_KEY && event.pressed) {
+                dirty = true;
+                if (event.key == 0x1C) full = true;
+            }
             handle_event(&event);
         }
-        if (dirty) redraw();
-        sleep_ms(10);
+        if (full) redraw();
+        else if (dirty) draw_prompt(true);
+        (void)poll(POLL_WINDOW, -1, ECHOS_TIMER_HZ * 5);
     }
 }

@@ -132,6 +132,7 @@ mmd -i "$IMAGE" ::LEVEL1
 mmd -i "$IMAGE" ::LEVEL1/LEVEL2
 mcopy -i "$IMAGE" build/testdisk-deep.txt ::LEVEL1/LEVEL2/DEEP.TXT
 mcopy -i "$IMAGE" build/testdisk-long.txt ::LONG-FILENAME-DEMO.TXT
+mcopy -i "$IMAGE" user/web/guide.htm ::WEB.HTM
 
 mmd -i "$IMAGE" ::BIN
 mcopy -i "$IMAGE" "$BIN/LD.SO" "$BIN/LINUX.PIE" "$BIN/FRACTAL.PIE" ::BIN/
