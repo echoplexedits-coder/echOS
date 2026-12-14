@@ -17,6 +17,7 @@
 
 /* Install the GDT, clear all data segments and load the TSS. */
 void gdt_init(void);
+void gdt_set_fs_base(uint64_t base);
 
 /*
  * Set RSP0, the stack the CPU switches to on a ring 3 -> ring 0 transition.

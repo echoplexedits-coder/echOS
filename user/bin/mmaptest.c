@@ -174,6 +174,12 @@ int main(int argc, char **argv, char **envp) {
         if (region[0] != 0x5A) {
             return fail("the child cannot read the shared page");
         }
+        /* Downgrading then restoring write permission must not bypass
+         * private copy semantics on a page still shared with the parent. */
+        if (mprotect(region + PAGE, PAGE, ECHOS_PROT_READ) ||
+            mprotect(region + PAGE, PAGE, ECHOS_PROT_READ | ECHOS_PROT_WRITE))
+            return fail("could not change protection on a shared private page");
+        region[PAGE] = 0xEE;
         region[0] = 0xEE; /* COW: must copy the page, not touch the parent's */
         if (region[0] != 0xEE) {
             return fail("the child's copy-on-write store did not stick");
@@ -185,7 +191,7 @@ int main(int argc, char **argv, char **envp) {
     if (waitpid(child, &status) != child || status != 77) {
         return fail("the copy-on-write child did not report its status");
     }
-    if (region[0] != 0x5A) {
+    if (region[0] != 0x5A || region[PAGE] != 0x5B) {
         return fail("the child's store was visible in the parent");
     }
     printf("MMAPTEST: fork shared ");

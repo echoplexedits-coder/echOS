@@ -36,6 +36,7 @@ void fd_table_init(struct fd_table *table) {
     }
     for (uint64_t i = 0; i < ECHOS_FD_MAX; i++) {
         table->entries[i].kind = FD_UNUSED;
+        table->entries[i].flags = 0;
         table->entries[i].offset = 0;
         table->entries[i].dir_index = 0;
         table->entries[i].pipe = NULL;
@@ -257,6 +258,7 @@ int fd_dup2(struct fd_table *table, int64_t oldfd, int64_t newfd) {
     bool was_unused = (target->kind == FD_UNUSED);
     struct file_descriptor replaced = *target;
     *target = *source;
+    target->flags &= ~FD_CLOEXEC;
     fd_acquire_entry(target);
     fd_release_entry(&replaced);
     if (was_unused) {

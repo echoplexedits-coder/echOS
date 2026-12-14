@@ -410,6 +410,12 @@ void signal_deliver_pending(struct interrupt_frame *frame) {
         return;
     }
 
+    if (process->group_exiting) {
+        thread_exit();
+        return;
+    }
+    /* Native signal dispositions belong to the process leader. */
+    if (thread_current() != process->thread) return;
     for (;;) {
         uint32_t ready = process->sig_pending & ~process->sig_blocked;
         if (ready == 0) {

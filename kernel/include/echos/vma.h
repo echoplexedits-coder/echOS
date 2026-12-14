@@ -19,7 +19,8 @@
  * frames, but never because the area metadata could not be allocated.
  */
 
-#define VMA_MAX 64
+#define VMA_NATIVE_MAX 64
+#define VMA_MAX 768 /* glibc maps multiple segments per shared object */
 
 /* mmap regions start well above the program image and grow upward. The stack
  * lives near the top of the lower half, so this window stays clear of it. */
@@ -29,6 +30,7 @@
 /* Area attributes. */
 #define VMA_ANON   0x1u /* anonymous, zero-filled on first touch            */
 #define VMA_LAZY   0x2u /* pages are created on demand, not up front        */
+#define VMA_RESERVED 0x8u /* inaccessible until committed with mprotect */
 #define VMA_SHARED 0x4u /* reserved: shared mappings are not implemented    */
 
 struct vma_entry {
@@ -42,7 +44,7 @@ struct vma_entry {
 struct vma_space {
     struct vma_entry entries[VMA_MAX];
     uint32_t count;
-    uint32_t pad;
+    uint32_t limit;
 };
 
 /* Empty area list (a fresh address space owns no areas). */
@@ -78,8 +80,8 @@ bool vma_space_remove(struct vma_space *space, uint64_t start, uint64_t length);
 uint64_t vma_space_find_gap(const struct vma_space *space, uint64_t hint,
                             uint64_t length);
 
-/* Change the protection recorded for the area containing `start`, which must
- * cover the whole requested range. Returns the updated area or NULL. */
+/* Split and change only the requested pages. Contiguous private fragments
+ * may be recombined. Returns the updated area or NULL on a hole or overflow. */
 struct vma_entry *vma_space_protect(struct vma_space *space, uint64_t start,
                                     uint64_t length, uint64_t prot);
 

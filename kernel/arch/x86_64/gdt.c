@@ -178,3 +178,7 @@ uint64_t tss_kernel_stack(void) {
 uint64_t tss_double_fault_stack(void) {
     return tss.ist[0];
 }
+
+void gdt_set_fs_base(uint64_t base) {
+    set_msr(0xc0000100, base); /* IA32_FS_BASE */
+}

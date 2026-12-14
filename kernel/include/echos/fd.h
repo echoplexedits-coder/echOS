@@ -35,6 +35,8 @@ enum fd_kind {
 
 struct pipe;
 
+#define FD_CLOEXEC 0x80000u /* Linux O_CLOEXEC */
+
 struct file_descriptor {
     enum fd_kind kind;
     struct vfs_node node;  /* FD_FILE / FD_DIRECTORY */

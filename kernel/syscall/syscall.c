@@ -20,6 +20,8 @@
  */
 
 #include <echos/syscall.h>
+#include <echos/gdt.h>
+#include <echos/vma.h>
 #include <echos/process.h>
 #include <echos/gfxipc.h>
 #include <echos/fd.h>
@@ -203,10 +205,17 @@ static int64_t sys_read(uint64_t space, struct process *process, uint64_t fd,
     }
 
     uint8_t *bounce = process_io_buffer(process);
+    /* A Linux peer may close the descriptor or remap the destination
+     * while this thread sleeps. Pin the pipe and revalidate on wake. */
+    struct pipe *pin = descriptor->kind == FD_PIPE_READ && process_has_workers(process)
+                           ? descriptor->pipe : NULL;
+    if (pin) pipe_add_reader(pin);
     int64_t got = fd_read(descriptor, bounce, length);
+    if (pin) pipe_drop_reader(pin);
     if (got <= 0) {
         return got; /* an error, or end of file */
     }
+    if (pin && !user_prepare_write(space, buffer, got)) return -ECHOS_EFAULT;
 
     uint8_t *target = (uint8_t *)(uintptr_t)buffer;
     for (int64_t i = 0; i < got; i++) {
@@ -362,9 +371,8 @@ static int64_t sys_close(struct process *process, uint64_t fd) {
  */
 static bool user_prepare_write(uint64_t space, uint64_t address,
                                uint64_t length) {
-    if (!user_range(space, address, length)) {
-        return false;
-    }
+    if (!address || !length || address >= USER_SPACE_LIMIT ||
+        length > USER_SPACE_LIMIT - address) return false;
     struct process *process = process_current();
     uint64_t last = (address + length - 1) & ~(PAGE - 1);
     for (uint64_t page = address & ~(PAGE - 1);; page += PAGE) {
@@ -385,18 +393,16 @@ static bool user_prepare_write(uint64_t space, uint64_t address,
         } else if (!vmm_space_is_writable(space, page)) {
             return false;
         }
-        if (page == last) {
-            break;
-        }
+        if (!vmm_space_user_range(space, page, PAGE)) return false;
+        if (page == last) break;
     }
     return true;
 }
 
 static bool user_prepare_read(uint64_t space, uint64_t address,
                               uint64_t length) {
-    if (!user_range(space, address, length)) {
-        return false;
-    }
+    if (!address || !length || address >= USER_SPACE_LIMIT ||
+        length > USER_SPACE_LIMIT - address) return false;
     struct process *process = process_current();
     uint64_t last = (address + length - 1) & ~(PAGE - 1);
     for (uint64_t page = address & ~(PAGE - 1);; page += PAGE) {
@@ -406,9 +412,8 @@ static bool user_prepare_read(uint64_t space, uint64_t address,
                 return false;
             }
         }
-        if (page == last) {
-            break;
-        }
+        if (!vmm_space_user_range(space, page, PAGE)) return false;
+        if (page == last) break;
     }
     return true;
 }
@@ -454,9 +459,8 @@ static bool copy_from_user(uint64_t space, uint64_t address, void *data,
 /* Milestone 9: process lifecycle, IPC, input, directories                   */
 /* ------------------------------------------------------------------------- */
 
-static int64_t sys_fork(struct process *process,
-                        const struct interrupt_frame *frame) {
-    struct user_regs regs = {
+static struct user_regs saved_regs(const struct interrupt_frame *frame) {
+    return (struct user_regs){
         .rax = frame->rax,
         .rbx = frame->rbx,
         .rcx = frame->rcx,
@@ -476,6 +480,11 @@ static int64_t sys_fork(struct process *process,
         .rip = frame->rip,
         .rflags = frame->rflags,
     };
+}
+
+static int64_t sys_fork(struct process *process,
+                        const struct interrupt_frame *frame) {
+    struct user_regs regs = saved_regs(frame);
     /* The child resumes at the instruction after int 0x80 with rax = 0. */
     regs.rax = 0;
 
@@ -587,8 +596,8 @@ static int64_t sys_wait(uint64_t space, struct process *process, int64_t pid,
 }
 
 static int64_t sys_pipe(uint64_t space, struct process *process,
-                        uint64_t fds_ptr) {
-    if (!user_range(space, fds_ptr, 2 * sizeof(int32_t))) {
+                        uint64_t fds_ptr, uint32_t flags) {
+    if (!user_prepare_write(space, fds_ptr, 2 * sizeof(int32_t))) {
         return -ECHOS_EFAULT;
     }
     int fds[2] = {-1, -1};
@@ -596,6 +605,8 @@ static int64_t sys_pipe(uint64_t space, struct process *process,
     if (result < 0) {
         return result;
     }
+    for (int i = 0; i < 2; i++)
+        fd_lookup(process_fd_table(process), fds[i])->flags |= flags;
     int32_t out[2] = {(int32_t)fds[0], (int32_t)fds[1]};
     if (!copy_to_user(space, fds_ptr, out, sizeof(out))) {
         /* Roll the descriptors back so a failed copy cannot leak the pipe. */
@@ -782,7 +793,7 @@ static int64_t sys_mmap(struct process *process, uint64_t address,
 static int64_t sys_munmap(struct process *process, uint64_t address,
                           uint64_t length) {
     int64_t result = process_unmap(process, address, length);
-    gfxipc_shm_release(process, address, length);
+    if (!result) gfxipc_shm_release(process, address, length);
     return result;
 }
 
@@ -1358,18 +1369,24 @@ static int64_t poll_events(struct process *p, uint64_t mask, uint64_t fd, uint64
     }
 }
 
-static int64_t random_bytes(uint64_t space, uint64_t address, uint64_t size) {
-    if (!size || size > 64) return -ECHOS_EINVAL;
+int hardware_random(uint64_t *words, unsigned count) {
     uint32_t features, leaf=1;
     __asm__ volatile("cpuid" : "=c"(features), "+a"(leaf) : : "rbx", "rdx");
     if (!(features & (1u << 30))) return -ECHOS_ENODEV;
-    uint64_t words[8];
-    for (unsigned i = 0; i < (size + 7) / 8; i++) {
+    for (unsigned i = 0; i < count; i++) {
         unsigned char ok = 0;
         for (int j = 0; j < 10 && !ok; j++)
             __asm__ volatile("rdrand %0; setc %1" : "=r"(words[i]), "=qm"(ok) :: "cc");
         if (!ok) return -ECHOS_EIO;
     }
+    return 0;
+}
+
+static int64_t random_bytes(uint64_t space, uint64_t address, uint64_t size) {
+    uint64_t words[8];
+    if (!size || size > sizeof(words)) return -ECHOS_EINVAL;
+    int error = hardware_random(words, (size + 7) / 8);
+    if (error) return error;
     return copy_to_user(space, address, words, size) ? (int64_t)size : -ECHOS_EFAULT;
 }
 
@@ -1399,42 +1416,104 @@ static int64_t rtc_seconds(void) {
     return (int64_t)d*86400 + t[2]*3600 + t[1]*60 + t[0];
 }
 
-/* Private file snapshots for Linux readers. Populate a fresh, non-executable
- * mapping, then apply final permissions. The file cursor stays untouched. */
-static int64_t linux_file_map(struct process *process, struct interrupt_frame *f) {
-    uint64_t len = f->rsi, offset = f->r9, prot = f->rdx;
-    if (f->r10 != ECHOS_MAP_PRIVATE || !len || len > 2 * 1024 * 1024 ||
-        (offset & (PAGE - 1)) || !(prot & ECHOS_PROT_READ) ||
-        (prot & ~7ULL) || (prot & 6) == 6) return -ECHOS_EINVAL;
-    struct file_descriptor *fd = fd_lookup(process_fd_table(process), f->r8);
-    if (!fd || fd->kind != FD_FILE || !fd_readable(fd)) return -ECHOS_EBADF;
-    if (offset >= fd->node.size ||
-        (len - 1) / PAGE > (fd->node.size - offset - 1) / PAGE)
+/* Linux linker mappings. Fixed overlays are restricted to an existing
+ * private range. They cannot replace the image, stack or Aurora frames. */
+static int64_t linux_mmap(struct process *p, struct interrupt_frame *f) {
+    const uint64_t denywrite = 0x800, stack = 0x20000;
+    uint64_t len = f->rsi, addr = f->rdi, prot = f->rdx, flags = f->r10;
+    bool anon = flags & ECHOS_MAP_ANONYMOUS;
+    bool fixed = flags & ECHOS_MAP_FIXED;
+    if (!len || len > 256 * 1024 * 1024 || (prot & ~7ULL) ||
+        (prot && !(prot & ECHOS_PROT_READ)) || (prot & 6) == 6 ||
+        !(flags & ECHOS_MAP_PRIVATE) ||
+        (flags & ~(ECHOS_MAP_SUPPORTED | ECHOS_MAP_FIXED | denywrite | stack)))
         return -ECHOS_EINVAL;
-    int64_t base = sys_mmap(process, f->rdi, len, ECHOS_PROT_READ | ECHOS_PROT_WRITE,
-                            ECHOS_MAP_PRIVATE | ECHOS_MAP_ANONYMOUS);
-    if (base < 0) return base;
-    struct file_descriptor cursor = *fd;
-    cursor.offset = offset;
-    int64_t error = -ECHOS_ENOMEM;
-    for (uint64_t i = 0; i < len; i += PAGE) {
-        if (!process_handle_fault(process, 0x6, base + i)) goto fail;
-        uint64_t bytes = fd->node.size - cursor.offset;
-        if (bytes > PAGE) bytes = PAGE;
-        int64_t got = fd_read(&cursor, process_io_buffer(process), bytes);
-        if (got != (int64_t)bytes) {
-            error = -ECHOS_EIO;
-            goto fail;
-        }
-        uint8_t *dest = (uint8_t *)(uintptr_t)(base + i);
-        uint8_t *data = process_io_buffer(process);
-        for (uint64_t j = 0; j < bytes; j++) dest[j] = data[j];
+
+    uint64_t size = (len + PAGE - 1) & ~(PAGE - 1);
+    struct vma_space *areas = process_vma_space(p);
+    uint64_t space = process_space(p);
+    if (fixed) {
+        struct vma_entry *area = vma_space_find(areas, addr);
+        if (!area || !(area->flags & VMA_LAZY) || (addr & (PAGE - 1)) ||
+            size > area->end - addr) return -ECHOS_EINVAL;
+    } else if ((addr & (PAGE - 1)) || addr < VMA_BASE || addr >= VMA_LIMIT ||
+               vma_space_find_gap(areas, addr, size) != addr) {
+        addr = 0; /* Linux non-fixed hints are advisory. */
     }
-    error = sys_mprotect(process, base, len, prot);
-    if (!error) return base;
-fail:
-    process_unmap(process, base, len);
+    if (anon) {
+        struct vma_entry *area;
+        if (fixed) {
+            area = vma_space_protect(areas, addr, size, vmm_prot(prot));
+            if (!area) return -ECHOS_ENOMEM;
+            for (uint64_t i = 0; i < size; i += PAGE)
+                vmm_space_unmap_page(space, addr + i);
+        } else {
+            int64_t status = process_map_anon(p, addr, size, vmm_prot(prot), &addr);
+            if (status) return status;
+            area = vma_space_find(areas, addr);
+        }
+        if (!prot) area->flags |= VMA_RESERVED;
+        return addr;
+    }
+
+    /* Read once through the VFS into a private, zeroed, non-executable
+     * mapping. This avoids re-walking the FAT chain for every page and
+     * gives close/unlink no influence over the snapshot. The ELF loader
+     * initially reserves the full image, including its zero-filled BSS. */
+    struct file_descriptor *fd = fd_lookup(process_fd_table(p), f->r8);
+    if (!fd || fd->kind != FD_FILE || !fd_readable(fd)) return -ECHOS_EBADF;
+    uint64_t offset = f->r9;
+    if (!prot || (offset & (PAGE - 1)) ||
+        offset >= fd->node.size) return -ECHOS_EINVAL;
+    uint64_t bytes = fd->node.size - offset;
+    if (!(flags & denywrite) && (len - 1) / PAGE > (bytes - 1) / PAGE)
+        return -ECHOS_EINVAL;
+    if (bytes > size) bytes = size;
+    if (fixed && !vmm_space_user_range(space, addr, size)) return -ECHOS_EINVAL;
+
+    uint64_t saved_hint = process_mmap_hint(p);
+    uint64_t staging;
+    int64_t error = process_map_anon(p, fixed ? 0 : addr, size,
+                                     VMM_WRITABLE | VMM_NO_EXECUTE, &staging);
+    if (error) return error;
+    error = -ECHOS_ENOMEM;
+    for (uint64_t i = 0; i < size; i += PAGE)
+        if (!process_handle_fault(p, 0x6, staging + i)) goto discard;
+    size_t got;
+    if (!vfs_read(&fd->node, offset, (void *)(uintptr_t)staging, bytes, &got) ||
+        got != bytes) {
+        error = -ECHOS_EIO;
+        goto discard;
+    }
+    if (process_protect(p, staging, size, vmm_prot(prot))) goto discard;
+    if (!fixed) return staging;
+
+    /* All I/O, allocation and capacity checks precede the first swap.
+     * Unmapping the staging range then releases the old frames. */
+    if (!vma_space_protect(areas, addr, size, vmm_prot(prot))) goto discard;
+    for (uint64_t i = 0; i < size; i += PAGE)
+        vmm_space_swap_pages(space, addr + i, staging + i);
+    error = addr;
+discard:
+    process_unmap(p, staging, size);
+    process_set_mmap_hint(p, saved_hint);
     return error;
+}
+
+static int64_t linux_protect(struct process *p, uint64_t addr, uint64_t len,
+                             uint64_t prot) {
+    if ((prot & 6) == 6) return -ECHOS_EINVAL;
+    /* The interpreter seals GNU_RELRO pages of the original executable
+     * and ld.so. Never grant new permissions on either ELF image. */
+    if (addr >= ELF_LOAD_MIN && addr < ELF_LOAD_MAX &&
+        !(addr & (PAGE - 1)) && len && len <= ELF_LOAD_MAX - addr &&
+        prot == ECHOS_PROT_READ) {
+        uint64_t space = process_space(p);
+        if (!vmm_space_user_range(space, addr, len)) return -ECHOS_EINVAL;
+        return vmm_space_protect_range(space, addr, len, VMM_NO_EXECUTE)
+                   ? 0 : -ECHOS_ENOMEM;
+    }
+    return sys_mprotect(p, addr, len, prot);
 }
 
 static int64_t linux_pread(struct process *process, struct interrupt_frame *f) {
@@ -1451,25 +1530,167 @@ static int64_t linux_pread(struct process *process, struct interrupt_frame *f) {
     return bytes;
 }
 
+/* x86-64 Linux stat layout. The FAT first cluster distinguishes nonempty
+ * libraries even when their size or filename happens to match. */
+static int64_t linux_stat(struct process *p, struct interrupt_frame *f) {
+    struct file_descriptor *fd = fd_lookup(process_fd_table(p), f->rdi);
+    if (!fd) return -ECHOS_EBADF;
+    bool file = fd->kind == FD_FILE;
+    uint64_t size = file ? fd->node.size : 0;
+    bool fifo = fd->kind == FD_PIPE_READ || fd->kind == FD_PIPE_WRITE;
+    uint64_t mode = file ? 0100644 : fifo ? 0010600 : 0020666;
+    if (fd->kind == FD_DIRECTORY) mode = 0040755;
+    uint64_t stat[18] = {file ? 1 : 2, file ? fd->node.cookie : f->rdi + 1,
+                         1, mode, 0, 0,
+                         size, PAGE, (size + 511) / 512};
+    return copy_to_user(process_space(p), f->rsi, stat, sizeof(stat))
+               ? 0 : -ECHOS_EFAULT;
+}
+
+static int64_t linux_writev(struct process *p, struct interrupt_frame *f) {
+    if (f->rdx > 1024) return -ECHOS_EINVAL;
+    int64_t total = 0;
+    uint64_t space = process_space(p);
+    for (uint64_t i = 0; i < f->rdx; i++) {
+        struct { uint64_t base, length; } vec;
+        if (!copy_from_user(space, f->rsi + i * sizeof(vec), &vec, sizeof(vec)))
+            return total ? total : -ECHOS_EFAULT;
+        uint64_t len = vec.length > SYS_WRITE_MAX ? SYS_WRITE_MAX : vec.length;
+        int64_t wrote = sys_write(space, p, f->rdi, vec.base, len);
+        if (wrote < 0) return total ? total : wrote;
+        total += wrote;
+        if ((uint64_t)wrote != vec.length) break;
+    }
+    return total;
+}
+
+static int64_t linux_readlink(struct process *p, struct interrupt_frame *f) {
+    char path[SYS_PATH_MAX];
+    const char target[] = "/proc/self/exe";
+    int64_t n = copy_user_string(process_space(p), f->rdi, path, sizeof(path));
+    if (n < 0) return n;
+    if (!f->rdx) return -ECHOS_EINVAL;
+    for (unsigned i = 0; i < sizeof(target); i++)
+        if (path[i] != target[i]) return -ECHOS_ENOENT;
+    const char *exe = process_exec_path(p);
+    uint64_t len = 0;
+    while (len < f->rdx && exe[len]) len++;
+    return copy_to_user(process_space(p), f->rsi, exe, len)
+               ? (int64_t)len : -ECHOS_EFAULT;
+}
+
+static int64_t linux_special(struct process *p, struct interrupt_frame *f) {
+    uint64_t space = process_space(p);
+    switch (f->rax) {
+        case 2: case 257: { /* open / openat */
+            bool at = f->rax == 257;
+            if (at && (int32_t)f->rdi != -100) return -ECHOS_ENOSYS;
+            uint64_t flags = at ? f->rdx : f->rsi;
+            int64_t fd = sys_open(space, p, at ? f->rsi : f->rdi,
+                                  flags & ~(uint64_t)FD_CLOEXEC);
+            if (fd >= 0 && (flags & FD_CLOEXEC))
+                fd_lookup(process_fd_table(p), fd)->flags |= FD_CLOEXEC;
+            return fd;
+        }
+        case 5: return linux_stat(p, f);
+        case 9: return linux_mmap(p, f);
+        case 10: return linux_protect(p, f->rdi, f->rsi, f->rdx);
+        case 12: return process_brk(p, f->rdi);
+        case 17: return linux_pread(p, f);
+        case 20: return linux_writev(p, f);
+        case 56: { /* glibc pthread_create via legacy x86-64 clone */
+            const uint64_t pthread_flags = 0x3d0f00;
+            if (f->rdi != pthread_flags) return -ECHOS_ENOSYS;
+            if (!f->rsi || f->rsi >= USER_SPACE_LIMIT ||
+                f->r8 >= USER_SPACE_LIMIT || (f->rsi & 15) ||
+                (f->rdx & 3) || (f->r10 & 3)) return -ECHOS_EINVAL;
+            if (!user_prepare_write(space, f->rdx, 4) ||
+                !user_prepare_write(space, f->r10, 4) ||
+                !user_prepare_read(space, f->rsi, 16)) return -ECHOS_EFAULT;
+            struct user_regs regs = saved_regs(f);
+            regs.rax = 0;
+            regs.rsp = f->rsi;
+            return process_clone_worker(p, &regs, f->r8,
+                                        (uint32_t *)(uintptr_t)f->rdx, f->r10);
+        }
+        case 72: { /* fcntl descriptor flags */
+            struct file_descriptor *fd = fd_lookup(process_fd_table(p), f->rdi);
+            if (!fd) return -ECHOS_EBADF;
+            if (f->rsi == 1) return (fd->flags & FD_CLOEXEC) != 0;
+            if (f->rsi != 2 || f->rdx > 1) return -ECHOS_ENOSYS;
+            fd->flags = (fd->flags & ~FD_CLOEXEC) | (f->rdx ? FD_CLOEXEC : 0);
+            return 0;
+        }
+        case 22: return sys_pipe(space, p, f->rdi, 0);
+        case 293:
+            if (f->rsi & ~(uint64_t)FD_CLOEXEC) return -ECHOS_EINVAL;
+            return sys_pipe(space, p, f->rdi, f->rsi);
+        case 89: return linux_readlink(p, f);
+        case 186: return process_tid(p);
+        case 218:
+            thread_current()->clear_tid = f->rdi;
+            return process_tid(p);
+        case 158: { /* arch_prctl */
+            struct thread *thread = thread_current();
+            if (f->rdi == 0x1002) {
+                if (f->rsi >= USER_SPACE_LIMIT) return -ECHOS_EPERM;
+                thread->fs_base = f->rsi;
+                gdt_set_fs_base(f->rsi);
+                return 0;
+            }
+            if (f->rdi == 0x1003)
+                return copy_to_user(space, f->rsi, &thread->fs_base, 8)
+                           ? 0 : -ECHOS_EFAULT;
+            return -ECHOS_EINVAL;
+        }
+        case 202: { /* process-local futexes, no timeouts or PI */
+            if (f->rdi & 3) return -ECHOS_EINVAL;
+            uint32_t word;
+            if (!copy_from_user(space, f->rdi, &word, sizeof(word)))
+                return -ECHOS_EFAULT;
+            uint64_t op = f->rsi & ~128ULL;
+            if (op == 1) return process_futex_wake(p, f->rdi, f->rdx);
+            if (op != 0 && op != 9 && op != (9 | 256)) return -ECHOS_ENOSYS;
+            if (word != (uint32_t)f->rdx) return -ECHOS_EAGAIN;
+            if (f->r10 || (op && (uint32_t)f->r9 != 0xffffffffu) ||
+                !process_has_workers(p)) return -ECHOS_ENOSYS;
+            struct thread *self = thread_current();
+            self->futex_addr = f->rdi;
+            scheduler_block((uint64_t)(uintptr_t)&self->futex_addr);
+            self->futex_addr = 0;
+            return 0;
+        }
+        case 302: { /* prlimit64 on the calling process */
+            if (f->rdi || f->rdx) return -ECHOS_ENOSYS;
+            uint64_t value;
+            switch (f->rsi) {
+                case 3: value = process_stack_size(p); break;
+                case 7: value = ECHOS_FD_MAX; break;
+                case 9: value = VMA_LIMIT - VMA_BASE; break;
+                default: return -ECHOS_ENOSYS;
+            }
+            uint64_t limits[] = {value, value};
+            return copy_to_user(space, f->r10, limits, sizeof(limits))
+                       ? 0 : -ECHOS_EFAULT;
+        }
+        case 318: /* getrandom may return a short read */
+            if (f->rdx & ~3ULL) return -ECHOS_EINVAL;
+            return f->rsi ? random_bytes(space, f->rdi, f->rsi > 64 ? 64 : f->rsi) : 0;
+        default: return -ECHOS_ENOSYS;
+    }
+}
+
 /* Linux x86-64 SYSCALL numbers. Translate only compatible argument
  * layouts. Unknown calls must never fall through to the native table. */
 static int linux_number(struct interrupt_frame *frame) {
     switch (frame->rax) {
         case 0: return SYS_READ;
         case 1: return SYS_WRITE;
-        case 2: return SYS_OPEN;
-        case 257: /* openat with AT_FDCWD and an absolute path */
-            if ((int32_t)frame->rdi != -100) return -1;
-            frame->rdi = frame->rsi;
-            frame->rsi = frame->rdx;
-            return SYS_OPEN;
         case 3: return SYS_CLOSE;
-        case 9: return SYS_MMAP; /* anonymous private mappings only */
-        case 10: return SYS_MPROTECT;
         case 11: return SYS_MUNMAP;
         case 24: return SYS_YIELD;
         case 35: return SYS_NANOSLEEP;
-        case 39: case 186: return SYS_GETPID;
+        case 39: return SYS_GETPID;
         case 60: case 231: return SYS_EXIT;
         case 110: return SYS_GETPPID;
         case 228:
@@ -1515,17 +1736,29 @@ void syscall_dispatch(struct interrupt_frame *frame) {
     syscalls++;
 
     uint64_t number = frame->rax;
-    if (frame->error == 1) {
-        if (frame->rax == 17 ||
-            (frame->rax == 9 && !(frame->r10 & ECHOS_MAP_ANONYMOUS))) {
-            frame->rax = frame->rax == 17 ? linux_pread(process, frame)
-                                          : linux_file_map(process, frame);
+    if (process_has_workers(process)) {
+        /* Native exec/fork and blocking device paths assume exclusive
+         * ownership of the process and its bounce buffer. */
+        bool refused = frame->error != 1 && number != SYS_EXIT;
+        if (frame->error == 1 && (number == 0 || number == 1 || number == 20)) {
+            struct file_descriptor *fd = fd_lookup(process_fd_table(process), frame->rdi);
+            if (fd && fd->kind != FD_FILE && fd->kind != FD_CONSOLE_OUT &&
+                fd->kind != FD_PIPE_WRITE && fd->kind != FD_PIPE_READ) refused = true;
+        }
+        if (refused) {
+            frame->rax = -ECHOS_ENOSYS;
             signal_deliver_pending(frame);
             return;
         }
+        if (frame->error == 1 && number == 60 && self != process_thread(process)) {
+            thread_exit();
+            return;
+        }
+    }
+    if (frame->error == 1) {
         int translated = linux_number(frame);
         if (translated < 0) {
-            frame->rax = (uint64_t)-ECHOS_ENOSYS;
+            frame->rax = linux_special(process, frame);
             signal_deliver_pending(frame);
             return;
         }
@@ -1656,7 +1889,7 @@ void syscall_dispatch(struct interrupt_frame *frame) {
             break;
 
         case SYS_PIPE:
-            result = sys_pipe(space, process, frame->rdi);
+            result = sys_pipe(space, process, frame->rdi, 0);
             if (result < 0) {
                 syscall_rejects++;
             }

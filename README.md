@@ -15,6 +15,11 @@ to find text. The VMware bundle is configured for Intel E1000 Ethernet and NAT.
 Desktop apps can sleep until input arrives, and the menu bar shows UTC.
 See the [desktop guide](DESKTOP_USER_GUIDE.md#browser) for network setup and the [web milestone](documentation/WEB.md) for TLS limits and tests.
 
+The optional [native Firefox runtime](documentation/FIREFOX.md) runs the
+Firefox ESR version command inside echOS. Build a private image with
+`make firefox-iso` or `make firefox-vmware`, then run `firefox --version`
+in Terminal. The graphical Firefox window is still in development.
+
 ![Browser start page on echOS Live](documentation/screenshots/gfx-browser.png)
 
 ---

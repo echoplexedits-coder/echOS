@@ -28,6 +28,7 @@
 
 /* Install the ring-3 gate. Called from idt_init(). */
 void syscall_init(void);
+int hardware_random(uint64_t *words, unsigned count);
 
 /* Called by the interrupt dispatcher for vector 0x80. */
 struct process;

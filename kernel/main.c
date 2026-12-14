@@ -1939,6 +1939,34 @@ void kmain(void) {
      * can be resumed.
      */
     scheduler_init();
+    if (live && cmdline_contains("echos.gnutest=1")) {
+        const char *const probe[] = {"/BIN/PROBE.GNU"};
+        const char *const firefox[] = {"/BIN/FIREFOX.GNU", "--version"};
+        const char *const trace[] = {"LD_LIBRARY_PATH=/LIB", "LD_TRACE_LOADED_OBJECTS=1"};
+        const struct process_spec tests[] = {
+            {.path = probe[0], .name = "glibc", .argv = probe, .argc = 1},
+            {.path = firefox[0], .name = "ld-trace", .argv = firefox, .argc = 2,
+             .envp = trace, .envc = 2},
+            {.path = firefox[0], .name = "firefox", .argv = firefox, .argc = 2}
+        };
+        uint64_t heap = heap_used_bytes(), files = fd_total_open_files();
+        uint64_t faults = user_fault_count();
+        uint64_t frames = vmm_user_frame_count(), spaces = vmm_user_space_count();
+        uint64_t threads = thread_live_count(), pipes = pipe_live_count();
+        for (unsigned i = 0; i < sizeof(tests) / sizeof(*tests); i++) {
+            kprintf("GNU test %s starting\n", tests[i].name);
+            uint64_t status = run_quietly(&tests[i]);
+            if (user_fault_count() != faults) panic("GNU test faulted");
+            if (heap_used_bytes() != heap || fd_total_open_files() != files ||
+                vmm_user_frame_count() != frames || vmm_user_space_count() != spaces ||
+                thread_live_count() != threads || pipe_live_count() != pipes ||
+                process_live_count() || scheduler_blocked_count())
+                panic("GNU test leaked resources");
+            kprintf("GNU test %s status=%llu\n", tests[i].name, status);
+        }
+        kprintf("GNU tests finished\n");
+        for (;;) __asm__ volatile("hlt");
+    }
     if (live) {
         graphics_session();
         panic("Live desktop stopped");

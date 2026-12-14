@@ -57,7 +57,20 @@ rm -f "$LOG"
 
 echo "booting $MODE in QEMU (up to ${TIMEOUT}s)"
 ECHOS_SERIAL="file:$LOG" ECHOS_DISPLAY=none \
-    timeout -k 2 "$TIMEOUT" scripts/run-qemu.sh "$MODE" >/dev/null 2>&1 || true
+    timeout -k 2 "$TIMEOUT" scripts/run-qemu.sh "$MODE" >/dev/null 2>&1 &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true' EXIT
+# These two markers end the boot suite. Preserve the full timeout for a
+# slow guest while letting a finished run proceed directly to validation.
+while kill -0 "$pid" 2>/dev/null; do
+    if grep -Eq 'Kernel idle: scheduler complete, timer running\.|KERNEL PANIC' "$LOG" 2>/dev/null; then
+        kill "$pid" 2>/dev/null || true
+        break
+    fi
+    sleep 0.5
+done
+wait "$pid" || true
+trap - EXIT
 
 if [ ! -s "$LOG" ]; then
     echo "FAIL: $MODE boot produced no serial output"
@@ -215,7 +228,7 @@ check_order "Lifecycle   : fork, exec, wait, pipes, sleep, process info and dire
 check_order "EXECTEST: exec is transactional, keeps identity, and reports every failure" "WAITTEST: blocking wait collected pid"
 check_order "WAITTEST: blocking wait, zombies, ECHILD and multi-child order all correct" "PIPETEST: 2000 bytes through a 1024-byte pipe, blocking both ways"
 check_order "PIPETEST: 2000 bytes through a 1024-byte pipe, blocking both ways" "SLEEPTEST: durations, rounding, zero sleep, yield, wake order and input wait correct"
-check_order "DIRTEST: enumeration and every error path correct" "Dir check   : 5 root entries"
+check_order "DIRTEST: enumeration and every error path correct" "Dir check   : 7 root entries"
 check_order "Built-ins:" "milestone nine"
 check_order "PIPETEST: 2000 bytes through a 1024-byte pipe, blocking both ways" "PIPETEST: descriptor numbers are reused after close"
 check_order "Milestone 11: allocator, COW, priorities, sync, FPU and the user memory interface verified" "Shell edge  : quotes, escapes, empty words, pipelines and refusals from ring 3"

@@ -147,8 +147,8 @@ static bool space_write(uint64_t space, uint64_t address, const void *data,
 }
 
 /* Map the whole user stack, zeroed, writable, non-executable. */
-static bool map_user_stack(uint64_t space) {
-    for (uint64_t address = USER_STACK_BASE; address < USER_STACK_TOP;
+static bool map_user_stack(uint64_t space, uint64_t size) {
+    for (uint64_t address = USER_STACK_TOP - size; address < USER_STACK_TOP;
          address += PAGE) {
         uint64_t frame = pmm_alloc_frame();
         if (frame == 0) {
@@ -197,14 +197,21 @@ static bool stack_push_u64(struct stack_builder *builder, uint64_t value) {
 
 static bool build_initial_stack(uint64_t space, const struct elf_image *image,
                                 const struct process_spec *spec,
-                                uint64_t interpreter_base, uint64_t *rsp_out) {
-    if (!map_user_stack(space)) {
+                                uint64_t interpreter_base, bool gnu,
+                                uint64_t *rsp_out) {
+    if (!map_user_stack(space, gnu ? GNU_STACK_SIZE : USER_STACK_SIZE)) {
         return false;
     }
 
-    const char *const *envp =
-        (spec->envp != NULL) ? spec->envp : default_environment;
-    uint32_t envc = (spec->envp != NULL) ? spec->envc : DEFAULT_ENVIRONMENT_COUNT;
+    static const char *const gnu_env[] = {
+        "PATH=/BIN", "HOME=/", "LANG=C", "LD_LIBRARY_PATH=/LIB"
+    };
+    const char *const *envp = gnu ? gnu_env : default_environment;
+    uint32_t envc = gnu ? sizeof(gnu_env) / sizeof(*gnu_env) : DEFAULT_ENVIRONMENT_COUNT;
+    if (spec->envp != NULL) {
+        envp = spec->envp;
+        envc = spec->envc;
+    }
 
     uint64_t argv_pointers[PROCESS_ARG_MAX];
     uint64_t env_pointers[PROCESS_ENV_MAX];
@@ -242,8 +249,21 @@ static bool build_initial_stack(uint64_t space, const struct elf_image *image,
     struct {
         uint64_t key;
         uint64_t value;
-    } auxv[8];
+    } auxv[12];
     uint64_t auxv_count = 0;
+    if (gnu) {
+        uint64_t seed[2];
+        if (hardware_random(seed, 2) != 0 ||
+            !stack_push(&builder, seed, sizeof(seed))) return false;
+        auxv[auxv_count].key = 25; /* AT_RANDOM, 16 bytes for glibc guards */
+        auxv[auxv_count++].value = builder.cursor;
+        if (!stack_push(&builder, spec->path, string_length(spec->path) + 1))
+            return false;
+        auxv[auxv_count].key = 31; /* AT_EXECFN */
+        auxv[auxv_count++].value = builder.cursor;
+        auxv[auxv_count].key = 17; /* AT_CLKTCK */
+        auxv[auxv_count++].value = timer_frequency();
+    }
     if (image->phdr_address != 0) {
         auxv[auxv_count].key = AT_PHDR;
         auxv[auxv_count].value = image->phdr_address;
@@ -457,6 +477,12 @@ static void process_set_state(struct process *process, enum process_state to) {
  * either returns a fully built (space, entry, rsp) triple or destroys what it
  * made and reports the error. Callers commit it -- or throw it away -- after.
  */
+static bool gnu_path(const char *path) {
+    size_t n = string_length(path);
+    return n >= 4 && path[n-4] == '.' && path[n-3] == 'G' &&
+           path[n-2] == 'N' && path[n-1] == 'U';
+}
+
 static bool build_image(const char *path, const struct process_spec *spec,
                         uint64_t *space_out, uint64_t *entry_out,
                         uint64_t *rsp_out, enum process_error *error,
@@ -486,14 +512,18 @@ static bool build_image(const char *path, const struct process_spec *spec,
     struct elf_image image;
     uint64_t interpreter_base = 0, interpreter_entry = 0;
     enum elf_status status = elf_load(space, &source, &image);
-    /* Opt in with a .PIE filename. Bind only the bundled interpreter.
-     * No path supplied by an ELF header is ever opened by the kernel. */
+    /* Both interpreters have fixed install paths. Never follow an
+     * arbitrary PT_INTERP string supplied by an executable. */
     size_t n = string_length(path);
-    if (status == ELF_ERR_TYPE && n >= 4 && path[n-4] == '.' &&
-        path[n-3] == 'P' && path[n-2] == 'I' && path[n-1] == 'E') {
+    bool ext = n >= 4 && path[n-4] == '.';
+    bool pie = ext && path[n-3] == 'P' && path[n-2] == 'I' && path[n-1] == 'E';
+    bool gnu = gnu_path(path);
+    if (gnu && status == ELF_OK) status = ELF_ERR_DYNAMIC;
+    if (status == ELF_ERR_TYPE && (pie || gnu)) {
         struct vfs_elf_source ld;
         status = ELF_ERR_DYNAMIC;
-        if (vfs_lookup("/BIN/LD.SO", &ld.node) && ld.node.type == VFS_NODE_FILE) {
+        if (vfs_lookup(gnu ? "/LIB/LD.SO" : "/BIN/LD.SO", &ld.node) &&
+            ld.node.type == VFS_NODE_FILE) {
             struct elf_source linker = {
                 .context = &ld, .read = vfs_elf_read, .size = ld.node.size
             };
@@ -514,7 +544,7 @@ static bool build_image(const char *path, const struct process_spec *spec,
     }
 
     uint64_t rsp = 0;
-    if (!build_initial_stack(space, &image, spec, interpreter_base, &rsp)) {
+    if (!build_initial_stack(space, &image, spec, interpreter_base, gnu, &rsp)) {
         /* Nothing was published; the space holds every frame it got. */
         vmm_space_destroy(space);
         *error = PROCESS_ERR_STACK;
@@ -633,6 +663,12 @@ struct process *process_create(const struct process_spec *spec,
         process->sig_handler_mask[i] = 0;
     }
     copy_string(process->name, spec->name, PROCESS_NAME_MAX);
+    copy_string(process->exec_path, spec->path, SYS_PATH_MAX);
+    process->gnu = gnu_path(spec->path);
+    if (process->gnu) process->vmas.limit = VMA_MAX;
+    process->group_exiting = false;
+    process->worker_refs = 0;
+    process->brk = 0;
     fd_table_init(&process->fds);
     process_created++;
 
@@ -739,6 +775,7 @@ static void process_release(void *owner) {
         return;
     }
     process->thread = NULL;
+    if (process->worker_refs) return;
     /*
      * Shared memory goes first: it unmaps the mappings it owns (dropping the
      * mapping's frame references) and frees the objects that are no longer
@@ -767,6 +804,94 @@ static void process_release(void *owner) {
     } else {
         release_slot(process);
     }
+}
+
+/* The scheduler owns each kernel stack. The shared process owns the
+ * address space and descriptors until the very last stack is reaped. */
+static void worker_release(void *owner) {
+    struct process *p = owner;
+    if (--p->worker_refs == 0 && !p->thread) process_release(p);
+}
+
+static void worker_entry(void *arg) {
+    struct process *p = process_current();
+    if (!p->group_exiting) enter_user_mode_regs(arg);
+}
+
+bool process_group_exiting(const struct process *p) {
+    return p->group_exiting;
+}
+
+uint64_t process_stack_size(const struct process *p) {
+    return p->gnu ? GNU_STACK_SIZE : USER_STACK_SIZE;
+}
+
+bool process_has_workers(struct process *p) {
+    return p->worker_refs != 0;
+}
+
+uint32_t process_tid(struct process *p) {
+    struct thread *self = thread_current();
+    return self == p->thread ? p->pid : self->id + 0x10000;
+}
+
+/* Called with IF clear. Validate the parent TID slot before allocating the
+ * thread, and publish the TID before making the child runnable. */
+int64_t process_clone_worker(struct process *p, const struct user_regs *regs,
+                             uint64_t tls, uint32_t *parent_tid, uint64_t clear_tid) {
+    if (p->group_exiting || !p->gnu) return -ECHOS_ENOSYS;
+    unsigned index = 0;
+    while (index < PROCESS_WORKERS && p->workers[index]) index++;
+    if (index == PROCESS_WORKERS) return -ECHOS_EAGAIN;
+    struct thread *worker = thread_create_pending("pthread", worker_entry,
+                                                   &p->worker_regs[index]);
+    if (!worker) return -ECHOS_ENOMEM;
+    p->worker_regs[index] = *regs;
+    worker->space = p->space;
+    worker->owner = p;
+    worker->on_reap = worker_release;
+    worker->fs_base = tls;
+    worker->clear_tid = clear_tid;
+    scheduler_set_priority(worker, p->priority);
+    p->workers[index] = worker;
+    p->worker_refs++;
+    uint32_t tid = worker->id + 0x10000;
+    *parent_tid = tid;
+    thread_start(worker);
+    return tid;
+}
+
+/* Private futex wait channels are kernel addresses, never raw user
+ * pointers. Equal virtual addresses in two processes cannot interact. */
+unsigned process_futex_wake(struct process *p, uint64_t addr, unsigned count) {
+    unsigned woken = 0;
+    for (unsigned i = 0; i <= PROCESS_WORKERS && woken < count; i++) {
+        struct thread *t = i == PROCESS_WORKERS ? p->thread : p->workers[i];
+        if (t && t->futex_addr == addr)
+            woken += scheduler_wake_one((uint64_t)(uintptr_t)&t->futex_addr);
+    }
+    return woken;
+}
+
+void process_thread_leaving(struct process *p, struct thread *self) {
+    if (self == p->thread) return;
+    for (unsigned i = 0; i < PROCESS_WORKERS; i++) {
+        if (p->workers[i] != self) continue;
+        p->workers[i] = NULL;
+        uint32_t zero = 0;
+        if (self->clear_tid && !p->group_exiting &&
+            echos_copy_to_user(p->space, self->clear_tid, &zero, sizeof(zero)))
+            process_futex_wake(p, self->clear_tid, 1);
+        break;
+    }
+}
+
+static void stop_group(struct process *p) {
+    if (!p->worker_refs) return;
+    p->group_exiting = true;
+    if (p->thread) scheduler_interrupt_thread(p->thread);
+    for (unsigned i = 0; i < PROCESS_WORKERS; i++)
+        if (p->workers[i]) scheduler_interrupt_thread(p->workers[i]);
 }
 
 bool process_start(struct process *process) {
@@ -897,8 +1022,17 @@ int64_t process_fork(struct process *parent, const struct user_regs *regs) {
      * untouchable in the child until the child itself faults on it (the
      * COW clone only shares pages that are actually mapped).
      */
-    child->vmas = parent->vmas;
+    child->vmas.limit = parent->vmas.limit;
+    child->vmas.count = parent->vmas.count;
+    for (uint32_t i = 0; i < child->vmas.count; i++)
+        child->vmas.entries[i] = parent->vmas.entries[i];
     child->mmap_hint = parent->mmap_hint;
+    child->gnu = parent->gnu;
+    child->group_exiting = false;
+    child->worker_refs = 0;
+    child->brk = parent->brk;
+    copy_string(child->exec_path, parent->exec_path, SYS_PATH_MAX);
+    thread->fs_base = parent->thread->fs_base;
     /* A fork child starts in the parent's group and session, as POSIX does;
      * it may move itself afterwards. It inherits the scheduling class too, so
      * a low-priority background process does not become a normal one by
@@ -991,8 +1125,19 @@ bool process_exec(struct process *process, const char *path,
     process->initial_rsp = rsp;
     process->forked = false;
     self->space = space;
+    self->fs_base = 0;
+    gdt_set_fs_base(0);
+    process->brk = 0;
+    process->gnu = gnu_path(path);
+    copy_string(process->exec_path, path, SYS_PATH_MAX);
+    for (int i = 0; i < ECHOS_FD_MAX; i++) {
+        struct file_descriptor *fd = fd_lookup(&process->fds, i);
+        if (fd && (fd->flags & FD_CLOEXEC))
+            fd_close(&process->fds, i);
+    }
     /* The new image starts with no anonymous areas and its own mmap window. */
     vma_space_clear(&process->vmas);
+    if (process->gnu) process->vmas.limit = VMA_MAX;
     process->mmap_hint = VMA_BASE;
     copy_string(process->name, path_basename(path), PROCESS_NAME_MAX);
 
@@ -1165,6 +1310,7 @@ void process_exit(struct process *process, uint64_t status) {
     if (process == NULL) {
         return;
     }
+    stop_group(process);
     process->exit_status = status;
     /* A process that exits is not stopped any more, and a stale stop report
      * must not be handed to the parent alongside the exit status. */
@@ -1190,6 +1336,7 @@ void process_note_fault(struct process *process, uint64_t vector) {
     if (process == NULL) {
         return;
     }
+    stop_group(process);
     process->exit_status = PROCESS_STATUS_FAULTED;
     process->fault_vector = vector;
     process->stop_signal = 0;
@@ -1399,7 +1546,9 @@ bool process_handle_fault(struct process *process, uint64_t error,
     }
 
     struct vma_entry *area = vma_space_find(&process->vmas, address);
-    if (area == NULL || (area->flags & VMA_LAZY) == 0) {
+    if (area == NULL || !(area->flags & VMA_LAZY) ||
+        (area->flags & VMA_RESERVED) || (write && !(area->prot & VMM_WRITABLE)) ||
+        ((error & 16) && (area->prot & VMM_NO_EXECUTE))) {
         return false;
     }
     if (!vmm_space_map_new_page(process->space, address, area->prot)) {
@@ -1510,20 +1659,22 @@ int64_t process_unmap(struct process *process, uint64_t address,
     }
     uint64_t end = (address + length + page - 1) & ~(page - 1);
 
-    /*
-     * Only pages that an anonymous area owns are unmapped; the program image
-     * and the stack are not in the area list and stay mapped even if a buggy
-     * program asks to release their addresses.
-     */
-    for (uint64_t page_address = address; page_address < end;
-         page_address += page) {
-        if (vma_space_find(&process->vmas, page_address) != NULL) {
-            vmm_space_unmap_page(process->space, page_address);
-        }
+    if (address < VMA_BASE || end <= address || end > VMA_LIMIT)
+        return -ECHOS_EINVAL;
+    /* Reserve metadata for any split before releasing a frame. Only walk
+     * owned ranges, even if the caller passes a very large sparse hole. */
+    struct vma_entry *first = vma_space_find(&process->vmas, address);
+    if (first && first->start < address && first->end > end &&
+        process->vmas.count == process->vmas.limit) return -ECHOS_ENOMEM;
+    for (uint32_t i = 0; i < process->vmas.count; i++) {
+        const struct vma_entry *area = &process->vmas.entries[i];
+        uint64_t from = area->start > address ? area->start : address;
+        uint64_t to = area->end < end ? area->end : end;
+        for (uint64_t at = from; at < to; at += page)
+            vmm_space_unmap_page(process->space, at);
     }
-    if (!vma_space_remove(&process->vmas, address, end - address)) {
+    if (!vma_space_remove(&process->vmas, address, end - address))
         return -ECHOS_ENOMEM;
-    }
     return 0;
 }
 
@@ -1539,12 +1690,14 @@ int64_t process_protect(struct process *process, uint64_t address,
     uint64_t end = (address + length + page - 1) & ~(page - 1);
 
     struct vma_entry *area = vma_space_find(&process->vmas, address);
-    if (area == NULL || area->start > address || area->end < end) {
-        return -ECHOS_EINVAL; /* the range is not one anonymous mapping */
-    }
+    if (area == NULL || end <= address || end > VMA_LIMIT)
+        return -ECHOS_EINVAL;
 
     /* Future lazy pages follow the area; already mapped pages follow now. */
-    area->prot = prot & (VMM_WRITABLE | VMM_NO_EXECUTE);
+    if (area->end < end || area->prot != prot || (area->flags & VMA_RESERVED)) {
+        area = vma_space_protect(&process->vmas, address, length, prot);
+        if (!area) return -ECHOS_ENOMEM;
+    }
     for (uint64_t page_address = address; page_address < end;
          page_address += page) {
         if (vmm_space_translate(process->space, page_address) == 0) {
@@ -1555,6 +1708,37 @@ int64_t process_protect(struct process *process, uint64_t address,
         }
     }
     return 0;
+}
+
+const char *process_exec_path(const struct process *process) {
+    return process->exec_path;
+}
+
+/* Keep the break separate from the upward-growing mmap hint. Like Linux,
+ * return the old break on failure. Only grow a contiguous private area. */
+uint64_t process_brk(struct process *p, uint64_t requested) {
+    const uint64_t base = VMA_LIMIT - 32 * 1024 * 1024;
+    if (!p->brk) p->brk = base;
+    if (requested < base || requested > VMA_LIMIT) return p->brk;
+    uint64_t old = (p->brk + PAGE - 1) & ~(PAGE - 1);
+    uint64_t end = (requested + PAGE - 1) & ~(PAGE - 1);
+    if (end > old) {
+        if (old == base) {
+            if (!vma_space_add(&p->vmas, base, end - base,
+                               VMM_WRITABLE | VMM_NO_EXECUTE, VMA_ANON | VMA_LAZY))
+                return p->brk;
+        } else {
+            struct vma_entry *heap = vma_space_find(&p->vmas, base);
+            if (!heap || !(heap->flags & VMA_LAZY) || heap->end != old ||
+                vma_space_find_gap(&p->vmas, old, end - old) != old) return p->brk;
+            heap->end = end;
+        }
+    } else if (end < old) {
+        struct vma_entry *heap = vma_space_find(&p->vmas, base);
+        if (!heap || !(heap->flags & VMA_LAZY) || heap->end != old ||
+            process_unmap(p, end, old - end) != 0) return p->brk;
+    }
+    return p->brk = requested;
 }
 
 uint32_t process_pgid(const struct process *process) {
@@ -1783,6 +1967,7 @@ void process_note_signal(struct process *process, int signum) {
     if (process == NULL) {
         return;
     }
+    stop_group(process);
     process->exit_status = ECHOS_WSTATUS_SIGNALLED |
                            (uint64_t)((uint32_t)signum & 0xFF);
     process->stop_signal = 0;

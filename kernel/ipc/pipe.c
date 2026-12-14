@@ -173,7 +173,7 @@ int64_t pipe_read(struct pipe *pipe, void *buffer, uint64_t length) {
          * caller can return -EINTR to a boundary where the signal is taken.
          * Nothing has been consumed, so repeating the read is safe.
          */
-        if (signal_interrupts_syscall(process)) {
+        if (process_group_exiting(process) || signal_interrupts_syscall(process)) {
             irq_restore(flags);
             return -ECHOS_EINTR;
         }
@@ -218,7 +218,9 @@ int64_t pipe_write(struct pipe *pipe, const void *buffer, uint64_t length) {
             return (int64_t)count;
         }
 
-        if (process == NULL) {
+        /* The process bounce buffer is shared across Linux workers.
+         * Never sleep with a pending write another worker could replace. */
+        if (process == NULL || process_has_workers(process)) {
             irq_restore(flags);
             return -ECHOS_EAGAIN;
         }

@@ -37,6 +37,10 @@ struct process {
     uint32_t sid;    /* session id: also its pid at creation      */
     int priority;    /* scheduling class handed to its thread     */
     struct thread *thread;
+    bool gnu, group_exiting;
+    unsigned worker_refs;
+    struct thread *workers[PROCESS_WORKERS];
+    struct user_regs worker_regs[PROCESS_WORKERS];
     struct fd_table fds;
     /*
      * Set for a fork() child: its thread resumes the parent's user state
@@ -53,6 +57,8 @@ struct process {
      */
     struct vma_space vmas;
     uint64_t mmap_hint;
+    uint64_t brk;
+    char exec_path[SYS_PATH_MAX];
     /*
      * Bounce buffer for SYS_READ/SYS_WRITE. Per process, not global: a pipe or
      * console read may block, and while it is blocked another process must not

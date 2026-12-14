@@ -25,6 +25,7 @@ void vma_space_init(struct vma_space *space) {
         return;
     }
     space->count = 0;
+    space->limit = VMA_NATIVE_MAX;
 }
 
 void vma_space_clear(struct vma_space *space) {
@@ -65,7 +66,7 @@ bool vma_space_add(struct vma_space *space, uint64_t start, uint64_t length,
     if (end <= start || start < VMA_BASE || end > VMA_LIMIT) {
         return false;
     }
-    if (space->count >= VMA_MAX) {
+    if (space->count >= space->limit) {
         return false;
     }
 
@@ -119,7 +120,7 @@ bool vma_space_remove(struct vma_space *space, uint64_t start, uint64_t length) 
             break;
         }
     }
-    if (space->count + splits > VMA_MAX) {
+    if (space->count + splits > space->limit) {
         return false;
     }
 
@@ -213,10 +214,43 @@ struct vma_entry *vma_space_protect(struct vma_space *space, uint64_t start,
     }
 
     struct vma_entry *entry = vma_space_find(space, start);
-    if (entry == NULL || entry->start > start || entry->end < end) {
-        /* mprotect must be asked of an area that already owns every page. */
-        return NULL;
+    if (!entry) return NULL;
+
+    /* Walk the full range before changing it. Adjacent private pieces may
+     * have been split by an earlier mprotect. Never join device mappings. */
+    uint32_t first = (uint32_t)(entry - space->entries), last = first;
+    while (space->entries[last].end < end) {
+        if (last + 1 == space->count || !(entry->flags & VMA_LAZY) ||
+            space->entries[last].end != space->entries[last + 1].start ||
+            (space->entries[last + 1].flags ^ entry->flags) & ~VMA_RESERVED)
+            return NULL;
+        last++;
     }
+    struct vma_entry head = *entry, tail = space->entries[last];
+    uint32_t left = start > head.start, right = end < tail.end;
+    uint32_t after = first + left + 1 + right;
+    uint32_t count = after + (space->count - last - 1);
+    if (count > space->limit) return NULL;
+    if (count > space->count) {
+        for (uint32_t i = space->count; i > last + 1; i--)
+            space->entries[i - 1 + (count - space->count)] = space->entries[i - 1];
+    } else if (count < space->count) {
+        for (uint32_t i = last + 1; i < space->count; i++)
+            space->entries[after + (i - last - 1)] = space->entries[i];
+    }
+    space->count = count;
+    if (left) {
+        entry->end = start;
+        entry++;
+    }
+    if (right) {
+        entry[1] = tail;
+        entry[1].start = end;
+    }
+    *entry = head;
+    entry->start = start;
+    entry->end = end;
     entry->prot = prot & (VMM_WRITABLE | VMM_NO_EXECUTE);
+    entry->flags &= ~VMA_RESERVED;
     return entry;
 }

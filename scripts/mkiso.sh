@@ -18,10 +18,15 @@ cd "$(dirname "$0")/.."
 BUILD_DIR="build"
 if [ "${1:-}" = firefox-test ]; then BUILD_DIR=build/firefox-test; fi
 if [ "${1:-}" = web-test ]; then BUILD_DIR=build/web-test; set -- live; fi
+MODE="${1:-}"
+if [ "$MODE" = firefox-run ] || [ "$MODE" = firefox-desktop ]; then
+    BUILD_DIR=build/firefox-run
+    set -- live
+fi
 ISO="$BUILD_DIR/echos.iso"
 ISO_ROOT="$BUILD_DIR/iso_root"
 KERNEL="$BUILD_DIR/echos.elf"
-if [ "$BUILD_DIR" = build/web-test ]; then KERNEL=build/echos.elf; fi
+if [ "$BUILD_DIR" = build/web-test ] || [ "$BUILD_DIR" = build/firefox-run ]; then KERNEL=build/echos.elf; fi
 if [ "${1:-}" = live ]; then
     ISO="$BUILD_DIR/echOS-Live.iso"
     ISO_ROOT="$BUILD_DIR/live_root"
@@ -54,6 +59,10 @@ timeout: 1
     module_path: boot():/boot/live.img
     cmdline: echos.live=1 echos.gfx=1
 CONF
+    if [ "$MODE" = firefox-run ]; then
+        ISO="$BUILD_DIR/runtime-test.iso"
+        sed -i 's/echos.gfx=1/echos.gnutest=1/' "$ISO_ROOT/boot/limine.conf"
+    fi
 else
     cp boot/limine.conf "$ISO_ROOT/boot/limine.conf"
 fi

@@ -5,6 +5,8 @@
 #include <limine.h>
 #include <echos/types.h>
 
+#define USER_SPACE_LIMIT (1ULL << 47) /* the lower canonical half */
+
 #define VMM_PAGE_SIZE        4096ULL
 #define VMM_HUGE_PAGE_SIZE   (2ULL * 1024 * 1024)
 
@@ -192,6 +194,8 @@ bool vmm_space_clone_cow(uint64_t dst, uint64_t src);
  * when the page is not mapped. The TLB is invalidated when `space` is the one
  * loaded in CR3.
  */
+/* Swap two prevalidated, populated user pages in the same space. */
+void vmm_space_swap_pages(uint64_t space, uint64_t a, uint64_t b);
 bool vmm_space_unmap_page(uint64_t space, uint64_t virtual);
 
 /*

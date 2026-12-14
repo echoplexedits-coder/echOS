@@ -25,9 +25,11 @@ size=${ECHOS_DISK_MIB:-64}
 case "$size" in 64|128|256|512|1024|2048) ;; *) echo "Unsupported disk size in MiB" >&2; exit 1;; esac
 
 IMAGE="build/testdisk.img"
+if [ "${1:-}" = firefox-run ]; then IMAGE=build/firefox-run/live.img; fi
 if [ "${1:-}" = live ]; then IMAGE="build/live.img"; fi
 CONTENT="build/testdisk-hello.txt"
 BIN="build/user/bin"
+if [ "${1:-}" = firefox-run ]; then BIN=build/firefox-run/user/bin; fi
 if [ "${1:-}" = web-test ]; then
     BIN=build/web-test/user/bin
     IMAGE=build/web-test/live.img

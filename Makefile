@@ -273,3 +273,23 @@ test-web-unit:
 .PHONY: test-live-package
 test-live-package:
 	@python3 scripts/test-live-package.py
+
+# Optional, local only. Distribution images must never depend on these files.
+FIREFOX_ELF ?= /usr/lib/firefox-esr/firefox-esr
+.PHONY: firefox-iso test-firefox-runtime
+firefox-iso: kernel tools
+	@test -f "$(FIREFOX_ELF)" || { echo 'Set FIREFOX_ELF to the actual Firefox ESR executable'; exit 1; }
+	@mkdir -p build/firefox-run
+	@ECHOS_DISK_MIB=256 scripts/mk-testdisk.sh firefox-run
+	@python3 scripts/install-firefox.py "$(FIREFOX_ELF)"
+	@scripts/mkiso.sh firefox-desktop
+
+test-firefox-runtime: firefox-iso
+	@$(HOST_CC) -std=c17 -Wall -Wextra -O2 -fPIE -pie -pthread tests/firefox-runtime.c -ldl -o build/firefox-run/probe
+	@mcopy -oi build/firefox-run/live.img build/firefox-run/probe ::BIN/PROBE.GNU
+	@scripts/mkiso.sh firefox-run
+	@python3 scripts/test-firefox-runtime.py
+
+.PHONY: firefox-vmware
+firefox-vmware: firefox-iso
+	@python3 scripts/package-firefox.py

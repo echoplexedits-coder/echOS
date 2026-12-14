@@ -447,7 +447,6 @@ static uint64_t user_spaces;
 static uint64_t user_frames;
 static uint64_t user_tables;
 
-#define USER_SPACE_LIMIT (1ULL << 47) /* the lower canonical half */
 
 static uint64_t *space_root(uint64_t space) {
     return (uint64_t *)(space + hhdm_base);
@@ -708,6 +707,16 @@ bool vmm_space_is_writable(uint64_t space, uint64_t virtual) {
     return (flags & VMM_WRITABLE) != 0;
 }
 
+void vmm_space_swap_pages(uint64_t space, uint64_t a, uint64_t b) {
+    uint64_t *left = space_leaf_slot(space, a);
+    uint64_t *right = space_leaf_slot(space, b);
+    uint64_t saved = *left;
+    *left = *right;
+    *right = saved;
+    vmm_space_invalidate(space, a);
+    vmm_space_invalidate(space, b);
+}
+
 bool vmm_space_unmap_page(uint64_t space, uint64_t virtual) {
     uint64_t *slot = space_leaf_slot(space, virtual);
     if (slot == NULL || (*slot & VMM_PRESENT) == 0) {
@@ -746,10 +755,15 @@ bool vmm_space_protect_page(uint64_t space, uint64_t virtual, uint64_t flags) {
      * correct and cheaper outcome. This is what mprotect(PROT_WRITE) after a
      * child exits relies on.
      */
-    if ((flags & VMM_WRITABLE) != 0 && (*slot & VMM_COW) != 0) {
+    if ((flags & VMM_WRITABLE) && !(*slot & (VMM_SHARED | VMM_FOREIGN))) {
         uint64_t shared = *slot & ENTRY_ADDRESS_MASK;
         if (pmm_frame_refcount(shared) > 1) {
+            /* A private page that was read-only at fork has no COW bit,
+             * but granting write access still requires a private copy. */
+            uint64_t previous = *slot;
+            *slot |= VMM_COW;
             if (!vmm_space_resolve_cow(space, virtual)) {
+                *slot = previous;
                 return false;
             }
             slot = space_leaf_slot(space, virtual);

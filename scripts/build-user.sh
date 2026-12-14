@@ -16,6 +16,7 @@ cd "$(dirname "$0")/.."
 CC="${CC:-cc}"
 LD="${LD:-ld}"
 OUT="build/user"
+if [ "${1:-}" = firefox-run ]; then OUT="build/firefox-run/user"; fi
 if [ "${1:-}" = web-test ]; then OUT="build/web-test/user"; fi
 BIN="$OUT/bin"
 

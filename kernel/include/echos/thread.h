@@ -98,6 +98,8 @@ struct thread {
      * of the thread's own stack so a ring 3 -> ring 0 transition lands there.
      */
     uint64_t space;
+    uint64_t clear_tid, futex_addr;
+    uint64_t fs_base; /* x86-64 user TLS, switched with the address space */
     void (*on_reap)(void *owner); /* called once the thread has been reaped */
     void *owner;
 };

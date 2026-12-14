@@ -461,6 +461,7 @@ void schedule(void) {
          */
         fpu_save(prev);
         fpu_restore(next);
+        if (prev->fs_base != next->fs_base) gdt_set_fs_base(next->fs_base);
         context_switch(prev, next);
         fpu_restore(prev);
     }

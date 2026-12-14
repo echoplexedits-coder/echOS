@@ -52,6 +52,7 @@
  */
 
 #define PROCESS_MAX 32
+#define GNU_STACK_SIZE (512ULL * 1024)
 #define PROCESS_NAME_MAX 32
 #define PROCESS_ARG_MAX 8
 #define PROCESS_ENV_MAX 8
@@ -89,6 +90,19 @@ struct user_regs {
     uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
     uint64_t rip, rflags;
 };
+
+/* Experimental x86-64 glibc runtime. */
+#define PROCESS_WORKERS 4
+const char *process_exec_path(const struct process *process);
+uint64_t process_brk(struct process *process, uint64_t requested);
+bool process_group_exiting(const struct process *p);
+int64_t process_clone_worker(struct process *p, const struct user_regs *regs,
+                             uint64_t tls, uint32_t *parent_tid, uint64_t clear_tid);
+void process_thread_leaving(struct process *p, struct thread *self);
+uint64_t process_stack_size(const struct process *p);
+bool process_has_workers(struct process *p);
+uint32_t process_tid(struct process *p);
+unsigned process_futex_wake(struct process *p, uint64_t addr, unsigned count);
 
 /* What to run, and with which initial stack contents. */
 struct process_spec {

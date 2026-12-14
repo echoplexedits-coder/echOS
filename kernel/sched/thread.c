@@ -1,6 +1,8 @@
 /* EchOS — kernel threads (Milestone 7) */
 
 #include <echos/thread.h>
+#include <echos/process.h>
+#include <echos/irq.h>
 #include <echos/scheduler.h>
 #include <echos/heap.h>
 #include <echos/pit.h>
@@ -50,6 +52,7 @@ struct thread *thread_create_pending(const char *name, void (*entry)(void *arg),
     thread->stack_size = THREAD_STACK_SIZE;
     thread->priority = THREAD_PRIORITY_DEFAULT;
     thread->fpu_valid = false;
+    thread->fs_base = 0;
 
     /*
      * The stack grows downward. context_switch() pushes the restore values
@@ -87,8 +90,10 @@ struct thread *thread_create(const char *name, void (*entry)(void *arg),
 }
 
 void thread_exit(void) {
+    irq_save_disable();
     struct thread *self = thread_current();
     if (self != NULL) {
+        if (self->owner && self->space) process_thread_leaving(self->owner, self);
         self->state = THREAD_DEAD;
         thread_finished++;
     }

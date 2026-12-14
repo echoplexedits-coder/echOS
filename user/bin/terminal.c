@@ -23,6 +23,7 @@
 #include <echos/datetime.h>
 #include <echos/unistd.h>
 #include <echos/errno.h>
+#include <echos/signal.h>
 #include <echos/runtime.h>
 #include <echos/string.h>
 
@@ -501,6 +502,96 @@ static void command_uname(void) {
     screen_line(line);
 }
 
+/* Only the private runtime image carries Firefox. Keep the command
+ * asynchronous and display the executable's own stdout and stderr. */
+static int firefox_pid, firefox_output = -1;
+static char firefox_line[LINE_MAX];
+static unsigned firefox_used;
+
+static void command_firefox(int argc, char **argv) {
+    if (argc > 2 || (argc == 2 && strcmp(argv[1], "--version"))) {
+        screen_line("Usage  firefox --version");
+        return;
+    }
+    if (firefox_pid) {
+        screen_line("Firefox is already starting.");
+        return;
+    }
+    int file = open("/BIN/FIREFOX.GNU", O_RDONLY);
+    if (file < 0) {
+        screen_line("Firefox requires the optional runtime image (make firefox-iso).");
+        return;
+    }
+    close(file);
+    int fds[2];
+    if (pipe(fds) < 0) {
+        screen_line("Could not open the Firefox output pipe.");
+        return;
+    }
+    int pid = fork();
+    if (!pid) {
+        close(fds[0]);
+        if (dup2(fds[1], 1) < 0 || dup2(fds[1], 2) < 0) exit(126);
+        close(fds[1]);
+        char *const args[] = {"/BIN/FIREFOX.GNU", "--version", NULL};
+        execv(args[0], args);
+        exit(127);
+    }
+    close(fds[1]);
+    if (pid < 0) {
+        close(fds[0]);
+        screen_line("Could not start Firefox.");
+        return;
+    }
+    firefox_output = fds[0];
+    firefox_pid = pid;
+    firefox_used = 0;
+    screen_line("Loading Firefox to check its version...");
+}
+
+static void firefox_flush(void) {
+    firefox_line[firefox_used] = 0;
+    screen_line(firefox_line);
+    printf("Terminal   : %s\n", firefox_line);
+    firefox_used = 0;
+}
+
+static bool firefox_update(void) {
+    if (!firefox_pid) return false;
+    bool dirty = false;
+    if (firefox_output >= 0) {
+        if (!(poll(POLL_PIPE, firefox_output, 0) & POLL_PIPE)) return false;
+        char buffer[256];
+        int got = read(firefox_output, buffer, sizeof(buffer));
+        if (got > 0) {
+            for (int i = 0; i < got; i++) {
+                char ch = buffer[i];
+                if (ch != '\n') firefox_line[firefox_used++] = ch;
+                if (ch == '\n' || firefox_used == sizeof(firefox_line) - 1) {
+                    firefox_flush();
+                    dirty = true;
+                }
+            }
+            return dirty;
+        }
+        close(firefox_output);
+        firefox_output = -1;
+        if (firefox_used) {
+            firefox_flush();
+            dirty = true;
+        }
+    }
+    uint64_t result;
+    int done = waitpid_flags(firefox_pid, &result, ECHOS_WNOHANG);
+    if (!done) return dirty;
+    if (done < 0 || !ECHOS_WEXITED(result) || ECHOS_WEXITSTATUS(result))
+        screen_line("Firefox startup failed. Check the runtime image and VM memory.");
+    else
+        printf("Terminal   : Firefox version check passed\n");
+    firefox_pid = 0;
+    return true;
+}
+
 static void command_linux(void) {
     int pid = fork();
     if (!pid) {
@@ -521,6 +612,7 @@ static void command_linux(void) {
 
 static void command_help(void) {
     screen_line("EchOS terminal commands");
+    screen_line("  firefox --version   check the optional Firefox runtime");
     screen_line("  linux          run the Linux dynamic linker demo");
     screen_line("  ls [path]      list a directory through the VFS");
     screen_line("  cd [path]      change directory      pwd   print it");
@@ -569,6 +661,8 @@ static void run_command(const char *line) {
     const char *command = argv[0];
     if (!strcmp(command, "linux")) {
         command_linux();
+    } else if (!strcmp(command, "firefox")) {
+        command_firefox(argc, argv);
     } else if (!strcmp(command, "ls")) {
         command_ls(argc > 1 ? argv[1] : NULL);
     } else if (!strcmp(command, "cd")) {
@@ -787,8 +881,12 @@ int main(int argc, char **argv, char **envp) {
             }
             handle_event(&event);
         }
+        if (firefox_update()) full = true;
         if (full) redraw();
         else if (dirty) draw_prompt(true);
-        (void)poll(POLL_WINDOW, -1, ECHOS_TIMER_HZ * 5);
+        if (firefox_output >= 0)
+            (void)poll(POLL_WINDOW | POLL_PIPE, firefox_output, ECHOS_TIMER_HZ);
+        else
+            (void)poll(POLL_WINDOW, -1, firefox_pid ? 1 : ECHOS_TIMER_HZ * 5);
     }
 }
