@@ -55,6 +55,8 @@ int64_t pipe_write(struct pipe *pipe, const void *buffer, uint64_t length);
 uint64_t pipe_live_count(void);
 
 /* Bytes waiting to be read, for diagnostics and tests. */
+bool pipe_has_readers(const struct pipe *pipe);
+bool pipe_has_writers(const struct pipe *pipe);
 bool pipe_read_ready(const struct pipe *pipe);
 uint64_t pipe_pending(const struct pipe *pipe);
 

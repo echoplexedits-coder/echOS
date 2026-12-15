@@ -249,7 +249,7 @@ static bool build_initial_stack(uint64_t space, const struct elf_image *image,
     struct {
         uint64_t key;
         uint64_t value;
-    } auxv[12];
+    } auxv[16];
     uint64_t auxv_count = 0;
     if (gnu) {
         uint64_t seed[2];
@@ -263,6 +263,13 @@ static bool build_initial_stack(uint64_t space, const struct elf_image *image,
         auxv[auxv_count++].value = builder.cursor;
         auxv[auxv_count].key = 17; /* AT_CLKTCK */
         auxv[auxv_count++].value = timer_frequency();
+        /* Unprivileged single-user ABI, with no set-ID transitions. */
+        for (unsigned key = 11; key <= 14; key++) {
+            auxv[auxv_count].key = key; /* UID, EUID, GID, EGID */
+            auxv[auxv_count++].value = GNU_USER_ID;
+        }
+        auxv[auxv_count].key = 23; /* AT_SECURE */
+        auxv[auxv_count++].value = 0;
     }
     if (image->phdr_address != 0) {
         auxv[auxv_count].key = AT_PHDR;

@@ -29,6 +29,8 @@ def boot(mode, desktop=False, window=False):
                 text = log.read_text(errors="replace")
                 if vm.poll() is not None or re.search(r"PANIC|User fault|EXCEPTION", text):
                     break
+                if window and "no DISPLAY environment variable specified" in text:
+                    raise RuntimeError(f"Firefox requires a display server. See {log}")
                 if marker in text:
                     return text
                 time.sleep(0.2)
@@ -41,7 +43,7 @@ def boot(mode, desktop=False, window=False):
                     if f"GNU test {label} status=0\n" not in text:
                         raise RuntimeError(text[-1300:])
                 for marker in ("Mozilla SQLite 3.", "glibc mapping, TLS and pthread join passed",
-                               "pipe round trip passed", "libstdc++.so.6 => /LIB/",
+                               "packet boundaries and sender credentials passed", "pipe round trip passed", "libstdc++.so.6 => /LIB/",
                                "libm.so.6 => /LIB/", "libgcc_s.so.1 => /LIB/",
                                "libc.so.6 => /LIB/"):
                     if marker not in text:

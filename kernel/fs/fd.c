@@ -18,6 +18,9 @@
 #include <echos/pipe.h>
 #include <echos/console_input.h>
 #include <echos/process.h>
+#include <echos/heap.h>
+#include <echos/scheduler.h>
+#include <echos/signal.h>
 #include <echos/irq.h>
 #include <echos/kprintf.h>
 #include <echos/types.h>
@@ -29,6 +32,120 @@
  * descriptor behind: the number must return to zero after every run.
  */
 static uint64_t open_files;
+/* A pair owns two receive queues. References include dup, fork and
+ * sleeping operations. The caller holds interrupts disabled. */
+#define PACKET_DEPTH 4
+struct packet_end {
+    unsigned refs, head, count;
+    uint32_t status;
+    bool passcred;
+    struct packet_end *peer;
+    struct packet_pair *pair;
+    struct {
+        uint32_t length, pid;
+        unsigned char bytes[SYS_IO_MAX];
+    } packets[PACKET_DEPTH];
+};
+
+struct packet_pair {
+    struct packet_end ends[2];
+};
+
+static void packet_drop(struct packet_end *end) {
+    if (--end->refs) return;
+    scheduler_wake_all((uintptr_t)end);
+    scheduler_wake_all((uintptr_t)end->peer);
+    if (!end->peer->refs) kfree(end->pair);
+}
+
+static int64_t packet_io(struct packet_end *end, void *buffer, size_t length,
+                         bool send, uint32_t *sender) {
+    struct packet_end *queue = send ? end->peer : end;
+    unsigned char *data = buffer;
+    if (length > SYS_IO_MAX) return -ECHOS_EINVAL;
+    while (send ? queue->count == PACKET_DEPTH : queue->count == 0) {
+        if (!end->peer->refs) return send ? -ECHOS_EPIPE : 0;
+        if ((end->status & FD_NONBLOCK) || process_has_workers(process_current()))
+            return -ECHOS_EAGAIN;
+        if (signal_interrupts_syscall(process_current())) return -ECHOS_EINTR;
+        scheduler_block((uintptr_t)queue);
+    }
+    if (send && !queue->refs) return -ECHOS_EPIPE;
+    unsigned index = queue->head;
+    if (send) {
+        index = (index + queue->count++) % PACKET_DEPTH;
+        queue->packets[index].length = length;
+        queue->packets[index].pid = process_pid(process_current());
+        for (size_t i = 0; i < length; i++) queue->packets[index].bytes[i] = data[i];
+    } else {
+        if (sender) *sender = queue->packets[index].pid;
+        if (length > queue->packets[index].length) length = queue->packets[index].length;
+        for (size_t i = 0; i < length; i++) data[i] = queue->packets[index].bytes[i];
+        queue->head = (index + 1) % PACKET_DEPTH;
+        queue->count--;
+    }
+    scheduler_wake_all((uintptr_t)queue);
+    return length;
+}
+
+bool fd_packet_credentials(struct file_descriptor *fd, int setting) {
+    if (setting >= 0) fd->packet->passcred = setting != 0;
+    return fd->packet->passcred;
+}
+
+int64_t fd_packet_receive(struct file_descriptor *fd, void *buffer,
+                          size_t length, uint32_t *sender) {
+    return packet_io(fd->packet, buffer, length, false, sender);
+}
+
+int fd_socketpair(struct fd_table *table, int *fds, uint32_t flags) {
+    unsigned count = 0;
+    for (int i = 0; i < ECHOS_FD_MAX && count < 2; i++)
+        if (table->entries[i].kind == FD_UNUSED) fds[count++] = i;
+    if (count < 2) return -ECHOS_ENOMEM;
+    struct packet_pair *pair = kcalloc(1, sizeof(*pair));
+    if (!pair) return -ECHOS_ENOMEM;
+    for (unsigned i = 0; i < 2; i++) {
+        struct packet_end *end = &pair->ends[i];
+        end->refs = 1;
+        end->pair = pair;
+        end->peer = &pair->ends[1 - i];
+        end->status = O_RDWR | (flags & FD_NONBLOCK);
+        table->entries[fds[i]] = (struct file_descriptor){
+            .kind = FD_PACKET, .packet = end, .flags = flags & FD_CLOEXEC
+        };
+    }
+    table->open_count += 2;
+    return 0;
+}
+
+/* Linux POLLIN, POLLOUT, POLLERR, POLLHUP and POLLNVAL. */
+uint16_t fd_ready_events(const struct file_descriptor *fd) {
+    if (!fd) return 32;
+    switch (fd->kind) {
+        case FD_PIPE_READ:
+            return (pipe_pending(fd->pipe) ? 1 : 0) | (pipe_has_writers(fd->pipe) ? 0 : 16);
+        case FD_PIPE_WRITE:
+            return !pipe_has_readers(fd->pipe) ? 8 :
+                   pipe_pending(fd->pipe) < PIPE_CAPACITY ? 4 : 0;
+        case FD_PACKET:
+            return (fd->packet->count ? 1 : 0) |
+                   (!fd->packet->peer->refs ? 16 :
+                    fd->packet->peer->count < PACKET_DEPTH ? 4 : 0);
+        case FD_FILE: return 5;
+        case FD_CONSOLE_OUT: return 4;
+        default: return 32;
+    }
+}
+
+int fd_packet_flags(struct file_descriptor *fd, bool set, uint32_t flags) {
+    if (!set) return fd->packet->status;
+    if (flags & ~(FD_NONBLOCK | O_ACCMODE)) return -ECHOS_EINVAL;
+    fd->packet->status = O_RDWR | (flags & FD_NONBLOCK);
+    return 0;
+}
+
+
 
 void fd_table_init(struct fd_table *table) {
     if (table == NULL) {
@@ -55,6 +172,8 @@ void fd_table_init(struct fd_table *table) {
  */
 static void fd_acquire_entry(struct file_descriptor *descriptor) {
     switch (descriptor->kind) {
+        case FD_PACKET:
+            descriptor->packet->refs++; break;
         case FD_FILE:
             open_files++;
             break;
@@ -71,6 +190,8 @@ static void fd_acquire_entry(struct file_descriptor *descriptor) {
 
 static void fd_release_entry(struct file_descriptor *descriptor) {
     switch (descriptor->kind) {
+        case FD_PACKET:
+            packet_drop(descriptor->packet); break;
         case FD_FILE:
             if (open_files != 0) {
                 open_files--;
@@ -291,10 +412,14 @@ int64_t fd_read(struct file_descriptor *descriptor, void *buffer,
     }
 
     switch (descriptor->kind) {
+        case FD_PACKET:
+            return packet_io(descriptor->packet, buffer, length, false, NULL);
         case FD_CONSOLE_IN:
             flush_prompt();
             return console_input_read(buffer, length);
         case FD_PIPE_READ:
+            if ((descriptor->flags & FD_NONBLOCK) && !pipe_read_ready(descriptor->pipe))
+                return -ECHOS_EAGAIN;
             return pipe_read(descriptor->pipe, buffer, length);
         case FD_FILE:
             if ((descriptor->flags & O_ACCMODE) == O_WRONLY) {
@@ -390,6 +515,8 @@ int64_t fd_write(struct file_descriptor *descriptor, const void *buffer,
     }
 
     switch (descriptor->kind) {
+        case FD_PACKET:
+            return packet_io(descriptor->packet, (void *)buffer, length, true, NULL);
         case FD_CONSOLE_OUT: {
             /*
              * The console writes text, so the copy stops at the first NUL
@@ -415,6 +542,8 @@ int64_t fd_write(struct file_descriptor *descriptor, const void *buffer,
             return (int64_t)written;
         }
         case FD_PIPE_WRITE:
+            if ((descriptor->flags & FD_NONBLOCK) && pipe_has_readers(descriptor->pipe) && pipe_pending(descriptor->pipe) == PIPE_CAPACITY)
+                return -ECHOS_EAGAIN;
             return pipe_write(descriptor->pipe, buffer, length);
         case FD_FILE: {
             if (descriptor->flags == 0 ||
@@ -474,7 +603,7 @@ bool fd_readable(const struct file_descriptor *descriptor) {
     if (descriptor->kind == FD_FILE) {
         return (descriptor->flags & O_ACCMODE) != O_WRONLY;
     }
-    return descriptor->kind == FD_CONSOLE_IN ||
+    return descriptor->kind == FD_PACKET || descriptor->kind == FD_CONSOLE_IN ||
            descriptor->kind == FD_PIPE_READ ||
            descriptor->kind == FD_DIRECTORY;
 }
@@ -486,7 +615,7 @@ bool fd_writable(const struct file_descriptor *descriptor) {
     if (descriptor->kind == FD_FILE) {
         return (descriptor->flags & O_ACCMODE) != O_RDONLY;
     }
-    return descriptor->kind == FD_CONSOLE_OUT ||
+    return descriptor->kind == FD_PACKET || descriptor->kind == FD_CONSOLE_OUT ||
            descriptor->kind == FD_PIPE_WRITE;
 }
 

@@ -30,11 +30,13 @@ enum fd_kind {
     FD_FILE,
     FD_PIPE_READ,
     FD_PIPE_WRITE,
+    FD_PACKET,
     FD_DIRECTORY,
 };
 
 struct pipe;
 
+#define FD_NONBLOCK 0x800u
 #define FD_CLOEXEC 0x80000u /* Linux O_CLOEXEC */
 
 struct file_descriptor {
@@ -43,6 +45,7 @@ struct file_descriptor {
     uint64_t offset;       /* read/write position, for files */
     uint64_t dir_index;    /* next entry, for directories */
     uint32_t flags;        /* O_* flags for FD_FILE */
+    struct packet_end *packet;
     struct pipe *pipe;     /* FD_PIPE_READ / FD_PIPE_WRITE */
 };
 
@@ -73,6 +76,12 @@ int fd_open(struct fd_table *table, const struct vfs_node *node,
 int fd_opendir(struct fd_table *table, const struct vfs_node *node);
 
 /* Create a pipe and install its two ends; fds[0] reads, fds[1] writes. */
+bool fd_packet_credentials(struct file_descriptor *fd, int setting);
+int64_t fd_packet_receive(struct file_descriptor *fd, void *buffer,
+                          size_t length, uint32_t *sender);
+int fd_socketpair(struct fd_table *table, int *fds, uint32_t flags);
+uint16_t fd_ready_events(const struct file_descriptor *fd);
+int fd_packet_flags(struct file_descriptor *fd, bool set, uint32_t flags);
 int fd_pipe(struct fd_table *table, int *fds);
 
 /* The descriptor at `fd`, or NULL when the slot is unused or out of range. */

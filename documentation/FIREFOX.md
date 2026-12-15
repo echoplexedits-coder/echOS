@@ -8,10 +8,9 @@ kernel, host browser or remote display is involved.
 
 The tested build printed `Mozilla Firefox 153.8.0esr` and exited with status
 zero. This proves command-line startup through the Firefox libraries,
-including `libxul.so`. A browser window, page rendering and a Firefox profile
-are still out of scope for this runtime. The built-in Browser remains the
-way to read web pages. A separate experiment with `--help` faulted in user
-space during further startup. Only the version command is exposed.
+including `libxul.so`. The experimental `firefox --window` command reaches the
+display check. Use the built-in Browser for web pages while Firefox display
+integration is under development.
 
 ## Build a local image
 
@@ -150,7 +149,19 @@ and 56 for the linker. These counts vary across builds.
 Run `make test-firefox-window` with the same FIREFOX_ELF setting to
 build a separate 512 MiB filesystem with application.ini, platform.ini
 and both omni.ja archives. The probe types `firefox --window` into Aurora
-Terminal and requests about:blank. It currently fails with a user-mode
-page fault before a Firefox window is registered. Inspect
-`build/firefox-run/window.log` for the guest trace. This experimental
-target is separate from the passing version check.
+Terminal and requests about:blank. Firefox ESR 153.8 now exits with status 1
+and reports `no DISPLAY environment variable specified`. The test fails
+immediately on this diagnostic and still requires a Firefox window registered
+with Aurora to pass. See `build/firefox-run/window.log`.
+
+The Linux ABI provides bounded AF_UNIX SOCK_SEQPACKET pairs, single-buffer
+recvmsg with sender credentials, nonblocking wakeup pipes, and poll/ppoll
+for pipes and packet pairs. Signal masks in ppoll are unsupported. Packet
+operations that would block with worker threads return EAGAIN. The runtime
+probe checks these IPC primitives and the glibc identity and security
+auxiliary vector entries.
+
+GTK still needs a display backend connected to Aurora. Setting DISPLAY
+alone cannot provide an X server. A Wayland implementation would also need
+Unix stream transport, descriptor passing and shared buffers, plus an Aurora
+bridge for presentation, input and window lifetime.

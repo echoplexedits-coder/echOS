@@ -251,3 +251,11 @@ uint64_t pipe_pending(const struct pipe *pipe) {
 bool pipe_read_ready(const struct pipe *pipe) {
     return pipe && (pipe_pending(pipe) || !pipe->writers);
 }
+
+bool pipe_has_readers(const struct pipe *pipe) {
+    return pipe && pipe->readers;
+}
+
+bool pipe_has_writers(const struct pipe *pipe) {
+    return pipe && pipe->writers;
+}

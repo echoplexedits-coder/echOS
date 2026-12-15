@@ -53,6 +53,7 @@
 
 #define PROCESS_MAX 32
 #define GNU_STACK_SIZE (512ULL * 1024)
+#define GNU_USER_ID 1000u
 #define PROCESS_NAME_MAX 32
 #define PROCESS_ARG_MAX 8
 #define PROCESS_ENV_MAX 8

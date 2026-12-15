@@ -1579,6 +1579,86 @@ static int64_t linux_readlink(struct process *p, struct interrupt_frame *f) {
                ? (int64_t)len : -ECHOS_EFAULT;
 }
 
+/* Linux x86-64 recvmsg for a single connected packet and one iovec. */
+static int64_t linux_recvmsg(struct process *p, struct interrupt_frame *f) {
+    struct file_descriptor *fd = fd_lookup(process_fd_table(p), f->rdi);
+    if (!fd || fd->kind != FD_PACKET) return -ECHOS_EBADF;
+    if (f->rdx) return -ECHOS_ENOSYS;
+    struct {
+        uint64_t name, namelen, iov, count, control, capacity, flags;
+    } msg;
+    struct { uint64_t base, size; } vec;
+    struct {
+        uint64_t length;
+        uint32_t level, type, pid, uid, gid, padding;
+    } cred = {28, 1, 2, 0, GNU_USER_ID, GNU_USER_ID, 0};
+    uint64_t space = process_space(p);
+    if (!copy_from_user(space, f->rsi, &msg, sizeof(msg))) return -ECHOS_EFAULT;
+    if (msg.count != 1 || msg.name) return -ECHOS_ENOSYS;
+    if (!copy_from_user(space, msg.iov, &vec, sizeof(vec))) return -ECHOS_EFAULT;
+    if (!vec.size || vec.size > SYS_IO_MAX) return -ECHOS_EINVAL;
+    if (!user_prepare_write(space, vec.base, vec.size) ||
+        !user_prepare_write(space, f->rsi, sizeof(msg))) return -ECHOS_EFAULT;
+    bool pass = fd_packet_credentials(fd, -1);
+    bool deliver = pass && msg.capacity >= cred.length;
+    uint64_t length = msg.capacity < sizeof(cred) ? cred.length : sizeof(cred);
+    if (deliver && !user_prepare_write(space, msg.control, length)) return -ECHOS_EFAULT;
+    uint8_t *data = process_io_buffer(p);
+    int64_t got = fd_packet_receive(fd, data, SYS_IO_MAX, &cred.pid);
+    if (got <= 0) return got;
+    msg.flags = pass && !deliver ? 8 : 0; /* MSG_CTRUNC */
+    if ((uint64_t)got > vec.size) {
+        got = vec.size;
+        msg.flags |= 32; /* MSG_TRUNC */
+    }
+    msg.capacity = deliver ? length : 0;
+    msg.namelen = 0;
+    if (deliver && !copy_to_user(space, msg.control, &cred, length)) return -ECHOS_EFAULT;
+    if (!copy_to_user(space, vec.base, data, got) ||
+        !copy_to_user(space, f->rsi, &msg, sizeof(msg))) return -ECHOS_EFAULT;
+    return got;
+}
+
+static int64_t linux_poll(struct process *p, struct interrupt_frame *f) {
+    struct poll_item { int32_t fd; uint16_t events, returned; };
+    struct poll_item items[ECHOS_FD_MAX];
+    if (f->rsi > ECHOS_FD_MAX) return -ECHOS_EINVAL;
+    uint64_t space = process_space(p), bytes = f->rsi * sizeof(*items);
+    uint64_t hz = timer_frequency(), timeout = ~0ULL;
+    if (f->rax == 271) {
+        if (f->r10) return -ECHOS_ENOSYS; /* signal masks */
+        if (f->rdx) {
+            struct { int64_t sec, nsec; } ts;
+            if (!copy_from_user(space, f->rdx, &ts, sizeof(ts))) return -ECHOS_EFAULT;
+            if (ts.sec < 0 || ts.nsec < 0 || ts.nsec >= 1000000000) return -ECHOS_EINVAL;
+            if ((uint64_t)ts.sec < ~0ULL / hz)
+                timeout = ts.sec * hz + (ts.nsec * hz + 999999999) / 1000000000;
+        }
+    } else if ((int32_t)f->rdx >= 0) {
+        timeout = ((uint32_t)f->rdx * hz + 999) / 1000;
+    }
+    if (bytes && !copy_from_user(space, f->rdi, items, bytes)) return -ECHOS_EFAULT;
+    uint64_t start = timer_ticks();
+    for (;;) {
+        int ready = 0;
+        for (unsigned i = 0; i < f->rsi; i++) {
+            struct poll_item *item = &items[i];
+            item->returned = 0;
+            if (item->fd < 0) continue;
+            struct file_descriptor *fd = fd_lookup(process_fd_table(p), item->fd);
+            uint16_t mask = fd_ready_events(fd);
+            item->returned = mask & (item->events | 0x38);
+            if (item->returned) ready++;
+        }
+        if (ready || timer_ticks() - start >= timeout) {
+            if (bytes && !copy_to_user(space, f->rdi, items, bytes)) return -ECHOS_EFAULT;
+            return ready;
+        }
+        if (process_group_exiting(p) || signal_interrupts_syscall(p)) return -ECHOS_EINTR;
+        thread_sleep_ticks(1);
+    }
+}
+
 static int64_t linux_special(struct process *p, struct interrupt_frame *f) {
     uint64_t space = process_space(p);
     switch (f->rax) {
@@ -1613,9 +1693,42 @@ static int64_t linux_special(struct process *p, struct interrupt_frame *f) {
             return process_clone_worker(p, &regs, f->r8,
                                         (uint32_t *)(uintptr_t)f->rdx, f->r10);
         }
+        case 7: case 271: return linux_poll(p, f);
+        case 47: return linux_recvmsg(p, f);
+        case 54: { /* setsockopt(SOL_SOCKET, SO_PASSCRED) */
+            struct file_descriptor *fd = fd_lookup(process_fd_table(p), f->rdi);
+            if (!fd || fd->kind != FD_PACKET) return -ECHOS_EBADF;
+            if (f->rsi != 1 || f->rdx != 16 || f->r8 != 4) return -ECHOS_ENOSYS;
+            int option;
+            if (!copy_from_user(space, f->r10, &option, sizeof(option))) return -ECHOS_EFAULT;
+            fd_packet_credentials(fd, option != 0);
+            return 0;
+        }
+        case 53: { /* socketpair(AF_UNIX, SOCK_SEQPACKET) */
+            if (f->rdi != 1 || f->rdx || (f->rsi & ~((uint64_t)FD_NONBLOCK | FD_CLOEXEC)) != 5)
+                return -ECHOS_ENOSYS;
+            int pair[2];
+            int error = fd_socketpair(process_fd_table(p), pair, f->rsi);
+            if (error) return error;
+            if (copy_to_user(space, f->r10, pair, sizeof(pair))) return 0;
+            fd_close(process_fd_table(p), pair[0]);
+            fd_close(process_fd_table(p), pair[1]);
+            return -ECHOS_EFAULT;
+        }
         case 72: { /* fcntl descriptor flags */
             struct file_descriptor *fd = fd_lookup(process_fd_table(p), f->rdi);
             if (!fd) return -ECHOS_EBADF;
+            if (fd->kind == FD_PIPE_READ || fd->kind == FD_PIPE_WRITE) {
+                if (f->rsi == 3)
+                    return (fd->flags & FD_NONBLOCK) | (fd->kind == FD_PIPE_WRITE ? O_WRONLY : O_RDONLY);
+                if (f->rsi == 4) {
+                    if (f->rdx & ~(uint64_t)(FD_NONBLOCK | O_ACCMODE)) return -ECHOS_EINVAL;
+                    fd->flags = (fd->flags & ~FD_NONBLOCK) | (f->rdx & FD_NONBLOCK);
+                    return 0;
+                }
+            }
+            if (fd->kind == FD_PACKET && (f->rsi == 3 || f->rsi == 4))
+                return fd_packet_flags(fd, f->rsi == 4, f->rdx);
             if (f->rsi == 1) return (fd->flags & FD_CLOEXEC) != 0;
             if (f->rsi != 2 || f->rdx > 1) return -ECHOS_ENOSYS;
             fd->flags = (fd->flags & ~FD_CLOEXEC) | (f->rdx ? FD_CLOEXEC : 0);
@@ -1623,9 +1736,10 @@ static int64_t linux_special(struct process *p, struct interrupt_frame *f) {
         }
         case 22: return sys_pipe(space, p, f->rdi, 0);
         case 293:
-            if (f->rsi & ~(uint64_t)FD_CLOEXEC) return -ECHOS_EINVAL;
+            if (f->rsi & ~(uint64_t)(FD_CLOEXEC | FD_NONBLOCK)) return -ECHOS_EINVAL;
             return sys_pipe(space, p, f->rdi, f->rsi);
         case 89: return linux_readlink(p, f);
+        case 102: case 104: case 107: case 108: return GNU_USER_ID;
         case 186: return process_tid(p);
         case 218:
             thread_current()->clear_tid = f->rdi;
@@ -1743,7 +1857,7 @@ void syscall_dispatch(struct interrupt_frame *frame) {
         if (frame->error == 1 && (number == 0 || number == 1 || number == 20)) {
             struct file_descriptor *fd = fd_lookup(process_fd_table(process), frame->rdi);
             if (fd && fd->kind != FD_FILE && fd->kind != FD_CONSOLE_OUT &&
-                fd->kind != FD_PIPE_WRITE && fd->kind != FD_PIPE_READ) refused = true;
+                fd->kind != FD_PIPE_WRITE && fd->kind != FD_PIPE_READ && fd->kind != FD_PACKET) refused = true;
         }
         if (refused) {
             frame->rax = -ECHOS_ENOSYS;

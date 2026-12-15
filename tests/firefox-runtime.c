@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <poll.h>
 #include <sched.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -14,6 +15,7 @@
 #include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/random.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -41,7 +43,48 @@ static void *pipe_worker(void *arg) {
     return (void *)(intptr_t)(read(fd, &ch, 1) == 1 && ch == 'X');
 }
 
+static int check_packets(void) {
+    int pair[2], enabled = 1;
+    CHECK(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair));
+    CHECK(!setsockopt(pair[1], SOL_SOCKET, SO_PASSCRED, &enabled, sizeof(enabled)));
+    CHECK(!fcntl(pair[1], F_SETFL, O_NONBLOCK));
+    char bytes[16];
+    CHECK(read(pair[1], bytes, sizeof(bytes)) < 0 && errno == EAGAIN);
+    CHECK(write(pair[0], "first", 5) == 5);
+    CHECK(write(pair[0], "second", 6) == 6);
+    struct iovec vec = {bytes, sizeof(bytes)};
+    union { struct cmsghdr align; char data[CMSG_SPACE(sizeof(struct ucred))]; } control;
+    struct msghdr msg = {.msg_iov = &vec, .msg_iovlen = 1,
+        .msg_control = control.data, .msg_controllen = sizeof(control.data)};
+    CHECK(recvmsg(pair[1], &msg, 0) == 5 && !memcmp(bytes, "first", 5));
+    struct cmsghdr *hdr = CMSG_FIRSTHDR(&msg);
+    CHECK(hdr && hdr->cmsg_level == SOL_SOCKET && hdr->cmsg_type == SCM_CREDENTIALS);
+    struct ucred cred;
+    memcpy(&cred, CMSG_DATA(hdr), sizeof(cred));
+    CHECK(cred.pid == getpid() && cred.uid == getuid() && cred.gid == getgid());
+    CHECK(read(pair[1], bytes, 3) == 3 && !memcmp(bytes, "sec", 3));
+    CHECK(write(pair[1], "ok", 2) == 2 && read(pair[0], bytes, sizeof(bytes)) == 2);
+    CHECK(!close(pair[0]) && !read(pair[1], bytes, sizeof(bytes)));
+    CHECK(!close(pair[1]));
+    puts("packet boundaries and sender credentials passed");
+    return 0;
+}
+
 int main(void) {
+    CHECK(!check_packets());
+    errno = 0;
+    CHECK(getauxval(AT_SECURE) == 0 && !errno);
+    CHECK(getauxval(AT_EUID) == geteuid());
+    int wake[2];
+    CHECK(!pipe2(wake, O_CLOEXEC | O_NONBLOCK));
+    char byte;
+    CHECK(read(wake[0], &byte, 1) < 0 && errno == EAGAIN);
+    struct pollfd item = {wake[0], POLLIN, 0};
+    CHECK(poll(&item, 1, 0) == 0);
+    CHECK(write(wake[1], "W", 1) == 1);
+    CHECK(ppoll(&item, 1, NULL, NULL) == 1 && item.revents == POLLIN);
+    CHECK(read(wake[0], &byte, 1) == 1 && byte == 'W');
+    CHECK(!close(wake[0]) && !close(wake[1]));
     unsigned char seed[16];
     CHECK(getauxval(AT_RANDOM) && getauxval(AT_BASE) && getauxval(AT_ENTRY));
     CHECK(getrandom(seed, sizeof(seed), 0) == sizeof(seed));
