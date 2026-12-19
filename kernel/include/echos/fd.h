@@ -79,7 +79,8 @@ int fd_opendir(struct fd_table *table, const struct vfs_node *node);
 bool fd_packet_credentials(struct file_descriptor *fd, int setting);
 int64_t fd_packet_receive(struct file_descriptor *fd, void *buffer,
                           size_t length, uint32_t *sender);
-int fd_socketpair(struct fd_table *table, int *fds, uint32_t flags);
+bool fd_packet_is_stream(const struct file_descriptor *fd);
+int fd_socketpair(struct fd_table *table, int *fds, uint32_t flags, bool stream);
 uint16_t fd_ready_events(const struct file_descriptor *fd);
 int fd_packet_flags(struct file_descriptor *fd, bool set, uint32_t flags);
 int fd_pipe(struct fd_table *table, int *fds);

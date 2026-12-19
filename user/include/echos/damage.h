@@ -56,4 +56,8 @@ bool damage_add(struct damage_list *list, struct gfx_rect rect,
  */
 uint32_t damage_merge(const struct damage_list *list, struct gfx_rect *out);
 
+/* Map surface coordinates to the window's on-screen rectangle. */
+struct gfx_rect damage_scale_client(struct gfx_rect area, int32_t source_width,
+                                    int32_t source_height, struct gfx_rect target);
+
 #endif

@@ -264,6 +264,14 @@ test-web: kernel tools test-web-unit
 	@python3 scripts/test-web.py
 
 .PHONY: test-web-unit
+.PHONY: test-calculator
+test-calculator:
+	@mkdir -p $(BUILD_DIR)
+	@$(HOST_CC) -std=c17 -O2 -ffunction-sections -fdata-sections -Derrno=echos_test_errno \
+		-Iuser/include -Iinclude tests/unit/test_calculator.c \
+		-Wl,--gc-sections -o $(BUILD_DIR)/test-calculator
+	@$(BUILD_DIR)/test-calculator
+
 test-web-unit:
 	@mkdir -p $(BUILD_DIR)
 	$(HOST_CC) -std=c17 -O2 -Wall -Wextra -fno-builtin -Iuser/include -Iinclude \

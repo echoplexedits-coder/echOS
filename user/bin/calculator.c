@@ -33,7 +33,7 @@ static struct gx_window *window;
 /* The value is scaled by 1000, so 12.345 is 12345. */
 static int64_t accumulator;
 static int64_t entry;
-static int32_t entry_scale; /* 1000, 100, 10, 1 while typing a fraction */
+static int32_t entry_scale; /* 1000: integer, 10000: decimal point, 100/10/1: fraction */
 static bool entering;
 static char operation;      /* '+', '-', '*', '/', 0 */
 static bool fresh_result;
@@ -121,14 +121,14 @@ static void compute(void) {
     } else if (operation == '-') {
         accumulator -= entry;
     } else if (operation == '*') {
-        int64_t left = accumulator / 1000;
-        int64_t right = entry / 1000;
-        if (left != 0 && (right > 1000000000LL / (left > 0 ? left : -left) ||
-                          right < -1000000000LL / (left > 0 ? left : -left))) {
+        int64_t whole = accumulator / 1000;
+        int64_t magnitude = whole < 0 ? -whole : whole;
+        int64_t operand = entry < 0 ? -entry : entry;
+        if (magnitude && operand > 999999999999LL / magnitude) {
             error = true;
             return;
         }
-        accumulator = left * right * 1000 + (accumulator % 1000) * entry / 1000;
+        accumulator = whole * entry + (accumulator % 1000) * entry / 1000;
     } else if (operation == '/') {
         if (entry == 0) {
             error = true;
@@ -146,6 +146,7 @@ static void press_digit(int32_t digit) {
         error = false;
         accumulator = 0;
         entry = 0;
+        entry_scale = 1000;
         operation = 0;
     }
     if (fresh_result) {
@@ -155,16 +156,17 @@ static void press_digit(int32_t digit) {
     }
     entering = true;
     if (entry_scale == 1000) {
-        if (entry > 99999999999LL || entry < -99999999999LL) {
+        int64_t magnitude = entry < 0 ? -entry : entry;
+        if (magnitude > (999999999999LL - (int64_t)digit * 1000) / 10) {
             return;
         }
-        entry = entry * 10 + digit;
+        entry = entry * 10 + (int64_t)digit * (entry < 0 ? -1000 : 1000);
     } else {
         if (entry_scale == 1) {
             return;
         }
-        entry_scale /= 10;
-        entry += (int64_t)digit * entry_scale;
+        entry_scale = entry_scale == 10000 ? 100 : entry_scale / 10;
+        entry += (int64_t)digit * entry_scale * (entry < 0 ? -1 : 1);
     }
 }
 
@@ -172,9 +174,14 @@ static void press_dot(void) {
     if (error) {
         return;
     }
+    if (fresh_result || !entering) {
+        entry = 0;
+        entry_scale = 1000;
+        fresh_result = false;
+    }
     entering = true;
     if (entry_scale == 1000) {
-        entry_scale = 100;
+        entry_scale = 10000;
     }
 }
 
@@ -184,11 +191,10 @@ static void press_operator(char which) {
     }
     if (operation != 0 && entering) {
         compute();
+        if (error) return;
+    } else if (entering) {
+        accumulator = entry;
     }
-    if (!entering) {
-        entry = accumulator;
-    }
-    accumulator = entering ? entry : accumulator;
     operation = which;
     entering = false;
     fresh_result = true;
@@ -228,21 +234,19 @@ static void press_clear(void) {
 
 static void press_backspace(void) {
     if (error) {
-        error = false;
-        entry = 0;
+        press_clear();
         return;
     }
     if (!entering) {
         return;
     }
     if (entry_scale == 1000) {
-        entry /= 10;
+        entry = entry / 10000 * 1000;
+    } else if (entry_scale == 10000) {
+        entry_scale = 1000;
     } else {
-        entry -= entry % entry_scale;
-        entry_scale *= 10;
-        if (entry_scale > 1000) {
-            entry_scale = 1000;
-        }
+        entry -= ((entry / entry_scale) % 10) * entry_scale;
+        entry_scale = entry_scale == 100 ? 10000 : entry_scale * 10;
     }
 }
 
@@ -254,9 +258,10 @@ static void press_percent(void) {
     if (entering) {
         entry = value / 100;
     } else {
-        accumulator = value / 100;
+        entry = value / 100;
     }
     entering = true;
+    fresh_result = false;
 }
 
 /* ---- drawing ------------------------------------------------------------ */
@@ -372,7 +377,7 @@ static void press_key_index(int32_t index) {
         case 4:
         case 5:
         case 6:
-            press_digit(index - 4);
+            press_digit(index + 3);
             break;
         case 7:
             press_operator('*');
@@ -380,7 +385,7 @@ static void press_key_index(int32_t index) {
         case 8:
         case 9:
         case 10:
-            press_digit(index - 5);
+            press_digit(index - 4);
             break;
         case 11:
             press_operator('-');
@@ -388,7 +393,7 @@ static void press_key_index(int32_t index) {
         case 12:
         case 13:
         case 14:
-            press_digit(index - 8);
+            press_digit(index - 11);
             break;
         case 15:
             press_operator('+');
@@ -425,11 +430,13 @@ static void handle_event(const struct gx_event *event) {
             press_operator('*');
         } else if (ch == '/') {
             press_operator('/');
+        } else if (ch == '%') {
+            press_percent();
         } else if (ch == '=' || event->key == 0x1C) {
             press_equals();
         } else if (event->key == 0x0E) {
             press_backspace();
-        } else if (ch == 'c') {
+        } else if (ch == 'c' || ch == 'C' || event->key == 0x01) {
             press_clear();
         } else if (ch == 'q') {
             exit(0);

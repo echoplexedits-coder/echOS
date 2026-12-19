@@ -1579,6 +1579,21 @@ static int64_t linux_readlink(struct process *p, struct interrupt_frame *f) {
                ? (int64_t)len : -ECHOS_EFAULT;
 }
 
+/* A connected Unix socket can send one buffer without ancillary data. */
+static int64_t linux_sendmsg(struct process *p, struct interrupt_frame *f) {
+    struct file_descriptor *fd = fd_lookup(process_fd_table(p), f->rdi);
+    if (!fd || fd->kind != FD_PACKET) return -ECHOS_EBADF;
+    if (f->rdx & ~0x4000ULL) return -ECHOS_ENOSYS; /* MSG_NOSIGNAL */
+    struct { uint64_t name, namelen, iov, count, control, capacity, flags; } msg;
+    struct { uint64_t base, size; } vec;
+    uint64_t space = process_space(p);
+    if (!copy_from_user(space, f->rsi, &msg, sizeof(msg))) return -ECHOS_EFAULT;
+    if (msg.name || msg.capacity || msg.count != 1) return -ECHOS_ENOSYS;
+    if (!copy_from_user(space, msg.iov, &vec, sizeof(vec))) return -ECHOS_EFAULT;
+    if (vec.size > SYS_WRITE_MAX) return -ECHOS_EINVAL;
+    return sys_write(space, p, f->rdi, vec.base, vec.size);
+}
+
 /* Linux x86-64 recvmsg for a single connected packet and one iovec. */
 static int64_t linux_recvmsg(struct process *p, struct interrupt_frame *f) {
     struct file_descriptor *fd = fd_lookup(process_fd_table(p), f->rdi);
@@ -1604,7 +1619,9 @@ static int64_t linux_recvmsg(struct process *p, struct interrupt_frame *f) {
     uint64_t length = msg.capacity < sizeof(cred) ? cred.length : sizeof(cred);
     if (deliver && !user_prepare_write(space, msg.control, length)) return -ECHOS_EFAULT;
     uint8_t *data = process_io_buffer(p);
-    int64_t got = fd_packet_receive(fd, data, SYS_IO_MAX, &cred.pid);
+    /* Stream reads must leave bytes beyond the caller's buffer queued. */
+    size_t limit = fd_packet_is_stream(fd) ? vec.size : SYS_IO_MAX;
+    int64_t got = fd_packet_receive(fd, data, limit, &cred.pid);
     if (got <= 0) return got;
     msg.flags = pass && !deliver ? 8 : 0; /* MSG_CTRUNC */
     if ((uint64_t)got > vec.size) {
@@ -1694,6 +1711,7 @@ static int64_t linux_special(struct process *p, struct interrupt_frame *f) {
                                         (uint32_t *)(uintptr_t)f->rdx, f->r10);
         }
         case 7: case 271: return linux_poll(p, f);
+        case 46: return linux_sendmsg(p, f);
         case 47: return linux_recvmsg(p, f);
         case 54: { /* setsockopt(SOL_SOCKET, SO_PASSCRED) */
             struct file_descriptor *fd = fd_lookup(process_fd_table(p), f->rdi);
@@ -1704,11 +1722,12 @@ static int64_t linux_special(struct process *p, struct interrupt_frame *f) {
             fd_packet_credentials(fd, option != 0);
             return 0;
         }
-        case 53: { /* socketpair(AF_UNIX, SOCK_SEQPACKET) */
-            if (f->rdi != 1 || f->rdx || (f->rsi & ~((uint64_t)FD_NONBLOCK | FD_CLOEXEC)) != 5)
+        case 53: { /* socketpair(AF_UNIX, SOCK_STREAM or SOCK_SEQPACKET) */
+            uint64_t type = f->rsi & ~((uint64_t)FD_NONBLOCK | FD_CLOEXEC);
+            if (f->rdi != 1 || f->rdx || (type != 1 && type != 5))
                 return -ECHOS_ENOSYS;
             int pair[2];
-            int error = fd_socketpair(process_fd_table(p), pair, f->rsi);
+            int error = fd_socketpair(process_fd_table(p), pair, f->rsi, type == 1);
             if (error) return error;
             if (copy_to_user(space, f->r10, pair, sizeof(pair))) return 0;
             fd_close(process_fd_table(p), pair[0]);

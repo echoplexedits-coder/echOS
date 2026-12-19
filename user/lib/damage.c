@@ -8,6 +8,20 @@
 
 #include <echos/damage.h>
 
+struct gfx_rect damage_scale_client(struct gfx_rect area, int32_t source_width,
+                                    int32_t source_height, struct gfx_rect target) {
+    if (source_width <= 0 || source_height <= 0 || target.w <= 0 || target.h <= 0 ||
+        area.x < 0 || area.y < 0 || area.w <= 0 || area.h <= 0 ||
+        area.x > source_width - area.w || area.y > source_height - area.h)
+        return target;
+    int64_t x0 = (int64_t)area.x * target.w / source_width;
+    int64_t y0 = (int64_t)area.y * target.h / source_height;
+    int64_t x1 = ((int64_t)(area.x + area.w) * target.w + source_width - 1) / source_width;
+    int64_t y1 = ((int64_t)(area.y + area.h) * target.h + source_height - 1) / source_height;
+    return (struct gfx_rect){target.x + (int32_t)x0, target.y + (int32_t)y0,
+                             (int32_t)(x1 - x0), (int32_t)(y1 - y0)};
+}
+
 void damage_reset(struct damage_list *list) {
     if (list == NULL) {
         return;

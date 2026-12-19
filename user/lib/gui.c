@@ -304,9 +304,15 @@ static void queue_event(const struct echos_gfx_msg *message) {
         inbox[inbox_count-1].event.type == ECHOS_GFX_EV_MOVE)
         inbox_count--;
     if (inbox_count >= GX_INBOX) {
-        /* A full inbox drops the event rather than overwriting one the
-         * application has not read yet. */
-        return;
+        /* Preserve clicks, keys and close requests when pointer motion fills
+         * the queue. Evict one stale move without reordering other events. */
+        if ((message->flags & 0xffu) == ECHOS_GFX_EV_MOVE) return;
+        uint32_t move = 0;
+        while (move < inbox_count && inbox[move].event.type != ECHOS_GFX_EV_MOVE)
+            move++;
+        if (move == inbox_count) return;
+        for (uint32_t i = move + 1; i < inbox_count; i++) inbox[i - 1] = inbox[i];
+        inbox_count--;
     }
     struct inbox_event *slot = &inbox[inbox_count++];
     slot->window = message->window;

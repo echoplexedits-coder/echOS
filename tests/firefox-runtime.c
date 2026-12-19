@@ -70,8 +70,36 @@ static int check_packets(void) {
     return 0;
 }
 
+static int check_streams(void) {
+    int pair[2];
+    char bytes[8];
+    CHECK(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair));
+    CHECK(write(pair[0], "hello", 5) == 5);
+    CHECK(read(pair[1], bytes, 2) == 2 && !memcmp(bytes, "he", 2));
+    CHECK(read(pair[1], bytes, sizeof(bytes)) == 3 && !memcmp(bytes, "llo", 3));
+    CHECK(write(pair[0], "world", 5) == 5);
+    struct iovec vec = {bytes, 2};
+    struct msghdr msg = {.msg_iov = &vec, .msg_iovlen = 1};
+    CHECK(recvmsg(pair[1], &msg, 0) == 2 && !memcmp(bytes, "wo", 2));
+    CHECK(!(msg.msg_flags & MSG_TRUNC));
+    CHECK(read(pair[1], bytes, sizeof(bytes)) == 3 && !memcmp(bytes, "rld", 3));
+    vec.iov_base = "send";
+    vec.iov_len = 4;
+    CHECK(sendmsg(pair[0], &msg, MSG_NOSIGNAL) == 4);
+    CHECK(read(pair[1], bytes, sizeof(bytes)) == 4 && !memcmp(bytes, "send", 4));
+    CHECK(read(pair[1], bytes, sizeof(bytes)) == -1 && errno == EAGAIN);
+    CHECK(write(pair[0], "xy", 2) == 2);
+    CHECK(!close(pair[0]));
+    CHECK(read(pair[1], bytes, sizeof(bytes)) == 2 && !memcmp(bytes, "xy", 2));
+    CHECK(read(pair[1], bytes, sizeof(bytes)) == 0);
+    CHECK(!close(pair[1]));
+    puts("Unix stream socket pairs passed");
+    return 0;
+}
+
 int main(void) {
     CHECK(!check_packets());
+    CHECK(!check_streams());
     errno = 0;
     CHECK(getauxval(AT_SECURE) == 0 && !errno);
     CHECK(getauxval(AT_EUID) == geteuid());

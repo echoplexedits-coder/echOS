@@ -1254,15 +1254,9 @@ static void handle_message(uint32_t pid, const struct echos_gfx_msg *message) {
                 else {
                     struct gfx_rect r = client_rect(w);
                     /* Zero dimensions retain the legacy full-client present. */
-                    if (message->x >= 0 && message->y >= 0 &&
-                        message->width > 0 && message->height > 0 &&
-                        message->x <= r.w - message->width &&
-                        message->y <= r.h - message->height) {
-                        r.x += message->x;
-                        r.y += message->y;
-                        r.w = message->width;
-                        r.h = message->height;
-                    }
+                    r = damage_scale_client((struct gfx_rect){message->x, message->y,
+                                               message->width, message->height},
+                                            w->client_width, w->client_height, r);
                     damage_add(&damage, r, (struct gfx_rect){0,0,screen.width,screen.height}, 0);
                 }
             }

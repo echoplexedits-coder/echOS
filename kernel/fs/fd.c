@@ -38,7 +38,8 @@ static uint64_t open_files;
 struct packet_end {
     unsigned refs, head, count;
     uint32_t status;
-    bool passcred;
+    bool passcred, stream;
+    unsigned offset;
     struct packet_end *peer;
     struct packet_pair *pair;
     struct {
@@ -63,6 +64,7 @@ static int64_t packet_io(struct packet_end *end, void *buffer, size_t length,
     struct packet_end *queue = send ? end->peer : end;
     unsigned char *data = buffer;
     if (length > SYS_IO_MAX) return -ECHOS_EINVAL;
+    if (!length && end->stream) return 0;
     while (send ? queue->count == PACKET_DEPTH : queue->count == 0) {
         if (!end->peer->refs) return send ? -ECHOS_EPIPE : 0;
         if ((end->status & FD_NONBLOCK) || process_has_workers(process_current()))
@@ -79,10 +81,15 @@ static int64_t packet_io(struct packet_end *end, void *buffer, size_t length,
         for (size_t i = 0; i < length; i++) queue->packets[index].bytes[i] = data[i];
     } else {
         if (sender) *sender = queue->packets[index].pid;
-        if (length > queue->packets[index].length) length = queue->packets[index].length;
-        for (size_t i = 0; i < length; i++) data[i] = queue->packets[index].bytes[i];
-        queue->head = (index + 1) % PACKET_DEPTH;
-        queue->count--;
+        size_t available = queue->packets[index].length - queue->offset;
+        if (length > available) length = available;
+        for (size_t i = 0; i < length; i++) data[i] = queue->packets[index].bytes[queue->offset + i];
+        queue->offset += length;
+        if (!queue->stream || queue->offset == queue->packets[index].length) {
+            queue->head = (index + 1) % PACKET_DEPTH;
+            queue->count--;
+            queue->offset = 0;
+        }
     }
     scheduler_wake_all((uintptr_t)queue);
     return length;
@@ -98,7 +105,11 @@ int64_t fd_packet_receive(struct file_descriptor *fd, void *buffer,
     return packet_io(fd->packet, buffer, length, false, sender);
 }
 
-int fd_socketpair(struct fd_table *table, int *fds, uint32_t flags) {
+bool fd_packet_is_stream(const struct file_descriptor *fd) {
+    return fd->packet->stream;
+}
+
+int fd_socketpair(struct fd_table *table, int *fds, uint32_t flags, bool stream) {
     unsigned count = 0;
     for (int i = 0; i < ECHOS_FD_MAX && count < 2; i++)
         if (table->entries[i].kind == FD_UNUSED) fds[count++] = i;
@@ -108,6 +119,7 @@ int fd_socketpair(struct fd_table *table, int *fds, uint32_t flags) {
     for (unsigned i = 0; i < 2; i++) {
         struct packet_end *end = &pair->ends[i];
         end->refs = 1;
+        end->stream = stream;
         end->pair = pair;
         end->peer = &pair->ends[1 - i];
         end->status = O_RDWR | (flags & FD_NONBLOCK);

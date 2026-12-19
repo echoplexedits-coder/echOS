@@ -177,6 +177,15 @@ int main(void) {
     check(damage_merge(&list, out) == DAMAGE_MAX / 2,
           "DAMAGE_MAX/2 regions are kept separate");
 
+    struct gfx_rect target = {100, 50, 200, 150};
+    struct gfx_rect mapped = damage_scale_client((struct gfx_rect){10, 20, 5, 8},
+                                                  100, 100, target);
+    check(rect_is(mapped, 120, 80, 10, 12), "damage scales to a zoomed window");
+    mapped = damage_scale_client((struct gfx_rect){1, 1, 1, 1}, 3, 3,
+                                  (struct gfx_rect){0, 0, 5, 5});
+    check(rect_is(mapped, 1, 1, 3, 3), "fractional scaling covers changed pixels");
+    mapped = damage_scale_client((struct gfx_rect){99, 0, 2, 1}, 100, 100, target);
+    check(rect_is(mapped, 100, 50, 200, 150), "invalid damage repaints the full window");
     printf("%d damage checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }
